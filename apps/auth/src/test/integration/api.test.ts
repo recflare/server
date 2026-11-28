@@ -2480,6 +2480,31 @@ describe('auth worker routes', () => {
 		expect(await res.json()).toEqual([4343])
 	})
 
+	test('GET /role/screenshare?id= filters on the staff screenshare grant', async () => {
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(JSON.stringify({ accountId: 4545, username: 'SharePlayer', hasScreenshare: true }))
+			.run()
+		const res = await exports.default.fetch(`${ORIGIN}/role/screenshare?id=42&id=4545&id=99999`)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual([4545])
+		const none = await exports.default.fetch(`${ORIGIN}/role/screenshare?id=42`)
+		expect(await none.json()).toEqual([])
+		// 100+ ids arrive as a POSTed form body instead of a query string — same answer.
+		const posted = await exports.default.fetch(`${ORIGIN}/role/screenshare`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/x-www-form-urlencoded' },
+			body: 'id=42&id=4545&id=99999',
+		})
+		expect(posted.status).toBe(200)
+		expect(await posted.json()).toEqual([4545])
+		const one = await exports.default.fetch(`${ORIGIN}/role/screenshare`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/x-www-form-urlencoded' },
+			body: 'id=4545',
+		})
+		expect(await one.json()).toEqual([4545])
+	})
+
 	// The single lookup keeps its own shape — the bulk form must not have changed it.
 	test('GET /role/developer/:id is still a bare boolean, not an array', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
@@ -2596,6 +2621,7 @@ describe('auth worker routes', () => {
 			'GET /role/developer/{id}',
 			'GET /role/moderator',
 			'GET /role/moderator/{id}',
+			'GET /role/screenshare',
 			'GET /role/screenshare/{id}',
 			'POST /account/me/2fa/disable',
 			'POST /account/me/2fa/email',
@@ -2611,6 +2637,9 @@ describe('auth worker routes', () => {
 			'POST /connect/device/deny',
 			'POST /connect/deviceauthorization',
 			'POST /connect/token',
+			'POST /role/developer',
+			'POST /role/moderator',
+			'POST /role/screenshare',
 		])
 
 		// Every operation carries a summary — a path present but undescribed is not

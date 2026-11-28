@@ -414,10 +414,17 @@ async function roleAnswer(
  * against its own list. One round trip however many ids are named: `getAccountsByIds` splits
  * the read across statements when it exceeds D1's bound-parameter limit.
  */
-async function roleFilterAnswer(c: Context<App>, role: 'developer' | 'moderator') {
+async function roleFilterAnswer(c: Context<App>, role: 'developer' | 'moderator' | 'screenshare') {
 	// `queries` and not `query`: the ids arrive as a REPEATED parameter, and `query` would
 	// collapse them to the first and silently answer about one player out of the set.
 	const asked = c.req.queries('id') ?? []
+	// The client switches VERB on the id count: under 100 ids it GETs with the query string,
+	// at 100 or more it POSTs the same repeated `id=` as a form body and expects the same
+	// array back. `all: true` for the reason `queries` is used above.
+	if (c.req.method === 'POST') {
+		const body = await c.req.parseBody({ all: true }).catch(() => ({}) as Record<string, unknown>)
+		for (const v of [body.id].flat()) if (typeof v === 'string') asked.push(v)
+	}
 	const ids = [...new Set(asked.map((v) => Number.parseInt(v, 10)).filter(Number.isInteger))]
 	logger.info(`${role} role filter`, { asked: asked.length, ids: ids.length })
 	if (ids.length === 0) return c.json([])
@@ -2543,6 +2550,9 @@ const app = new Hono<App>()
 	.get('/role/developer', describeRoute(roleFilter('developer')), (c) =>
 		roleFilterAnswer(c, 'developer')
 	)
+	.post('/role/developer', describeRoute(roleFilter('developer', 'post')), (c) =>
+		roleFilterAnswer(c, 'developer')
+	)
 
 	// Moderator role lookup, mirroring developer (bare boolean, 404 for unknown player).
 	// Operator-granted only (via `runx admin grant-moderator`); the flag also rides in
@@ -2555,10 +2565,21 @@ const app = new Hono<App>()
 	.get('/role/moderator', describeRoute(roleFilter('moderator')), (c) =>
 		roleFilterAnswer(c, 'moderator')
 	)
+	.post('/role/moderator', describeRoute(roleFilter('moderator', 'post')), (c) =>
+		roleFilterAnswer(c, 'moderator')
+	)
 
 	// Studio queries each room owner's screenshare role before validating video players.
 	.get('/role/screenshare/:id', describeRoute(roleLookup('screenshare')), (c) =>
 		roleAnswer(c, 'screenshare', c.req.param('id'))
+	)
+
+	// Screenshare's bulk form (`/role/screenshare?id=205`), kept in step with developer's above.
+	.get('/role/screenshare', describeRoute(roleFilter('screenshare')), (c) =>
+		roleFilterAnswer(c, 'screenshare')
+	)
+	.post('/role/screenshare', describeRoute(roleFilter('screenshare', 'post')), (c) =>
+		roleFilterAnswer(c, 'screenshare')
 	)
 
 	// @guess Oculus nonce. The client asks for this before a Meta login; the exact shape

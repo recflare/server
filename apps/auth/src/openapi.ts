@@ -401,7 +401,10 @@ export function roleLookup(role: 'developer' | 'moderator' | 'screenshare') {
  * array of ints. Not the single lookup's boolean — a different question, so a different shape;
  * the two live side by side because the client asks both ways.
  */
-export function roleFilter(role: 'developer' | 'moderator') {
+export function roleFilter(
+	role: 'developer' | 'moderator' | 'screenshare',
+	verb: 'get' | 'post' = 'get'
+) {
 	return {
 		tags: ['Roles'],
 		summary: `Which of these players have the ${role} role`,
@@ -413,8 +416,15 @@ export function roleFilter(role: 'developer' | 'moderator') {
 			`answer, as is an id matching no account — neither is an error, and a query naming no ` +
 			`ids answers \`[]\`. Results keep the order the query asked in, and a repeated id ` +
 			`yields at most one entry.\n\n` +
-			`The role is off by default and granted only by an operator via ` +
-			`\`runx admin grant-${role}\`.`,
+			`The client picks the VERB by how many ids it asks about: under 100 it GETs with the ` +
+			`query string, at 100 or more it POSTs the same repeated \`id=\` as an ` +
+			`\`application/x-www-form-urlencoded\` body. Both answer the same array` +
+			(verb === 'post' ? ', and this is the POST form.' : '.') +
+			`\n\n` +
+			(role === 'screenshare'
+				? 'The role is off by default and requires an explicit staff grant on the Studio Access page.'
+				: `The role is off by default and granted only by an operator via ` +
+					`\`runx admin grant-${role}\`.`),
 		parameters: [
 			{
 				name: 'id',
