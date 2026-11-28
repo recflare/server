@@ -278,6 +278,28 @@ describe('auth worker routes', () => {
 		])
 	})
 
+	// Android has no verifiable platform identity at all, so the WHOLE platform is stubbed:
+	// any id answers a canned password-required entry echoing that id, GET or POST.
+	test.each(['GET', 'POST'])(
+		'%s /cachedlogin/forplatformid/6/:id returns the canned Android entry for any id',
+		async (method) => {
+			const res = await exports.default.fetch(
+				`${ORIGIN}/cachedlogin/forplatformid/6/g1234567890`,
+				{ method }
+			)
+			expect(res.status).toBe(200)
+			expect(await res.json()).toEqual([
+				{
+					platform: 6,
+					platformId: 'g1234567890',
+					accountId: 1,
+					lastLoginTime: '2026-07-19T17:13:29.225Z',
+					requirePassword: true,
+				},
+			])
+		}
+	)
+
 	// Only Steam (0) and Meta (1) can be verified — Steam by its signed platform_auth
 	// ticket, Meta by validating its nonce with Meta. Every OTHER platform is rejected
 	// on the platform-authenticated grants: we won't bind or authorize an identity we

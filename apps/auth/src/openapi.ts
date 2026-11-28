@@ -95,7 +95,8 @@ export const CachedLogin = z.object({
 })
 
 /**
- * The stubbed Oculus cached login served to sideloaded APKs. Same shape as `CachedLogin`,
+ * The stubbed cached login served to sideloaded Oculus APKs and to every Android (platform
+ * 6) lookup. Same shape as `CachedLogin`,
  * but `requirePassword` is true — with no Meta SDK there is nothing to prove platform
  * ownership with, so the client falls through to username/password.
  */

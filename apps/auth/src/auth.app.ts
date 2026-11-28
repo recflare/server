@@ -203,6 +203,26 @@ const FAKE_OCULUS_CACHED_LOGIN = {
 } as const
 
 /**
+ * The canned entry served for EVERY Android (Google Play, platform 6) cached-login lookup.
+ * Nothing can prove a Google Play identity here — `verifyPlatformProof` answers
+ * `unsupported` for it, so no such id is ever linked and the picker could only ever be
+ * empty, which strands the client on its platform login screen. Same remedy as the
+ * sideloaded Oculus build, but for the whole platform rather than one placeholder id:
+ * echo the id the client asked about with `requirePassword: true`, and it falls through
+ * to username/password. The entry is not redeemable — a `cached_login` grant for
+ * platform 6 is refused like any other unverifiable platform.
+ */
+function fakeAndroidCachedLogin(platformId: string) {
+	return {
+		platform: PlatformType.GooglePlay,
+		platformId,
+		accountId: 1,
+		lastLoginTime: FAKE_OCULUS_CACHED_LOGIN.lastLoginTime,
+		requirePassword: true,
+	} as const
+}
+
+/**
  * Signup caps, enforced on create_account only (never on login — an existing account
  * always stays reachable, however many accounts its owner has since accumulated).
  *
@@ -1097,6 +1117,9 @@ const app = new Hono<App>()
 				'APKs: with no Meta SDK they have no real identity to ask about and stall on an',
 				'empty picker. It consults nothing and returns one canned, non-redeemable entry',
 				'with `requirePassword: true`, sending the build to username/password login.',
+				'Platform `6` (Google Play / Android) is stubbed the same way for EVERY id — no',
+				'Android identity can be verified, so each lookup answers one canned,',
+				'non-redeemable `requirePassword: true` entry echoing the id asked about.',
 				'Older clients GET this; the 20250424.01 build POSTs it with a',
 				'`deviceId` / `platformAuth` / `time` form body attesting the platform session.',
 				'That body is accepted and ignored — both methods answer identically from the',
@@ -1121,7 +1144,7 @@ const app = new Hono<App>()
 			responses: {
 				200: json(
 					CachedLogin.or(FakeCachedLogin).array(),
-					'Matching accounts; `[]` if none. The canned entry for `1/1`.'
+					'Matching accounts; `[]` if none. The canned entry for `1/1` and for any `6/:id`.'
 				),
 			},
 		}),
@@ -1142,6 +1165,11 @@ const app = new Hono<App>()
 			// their pickers.
 			if (platformInt === PlatformType.Oculus && id === SIDELOAD_PLATFORM_ID) {
 				return c.json([FAKE_OCULUS_CACHED_LOGIN])
+			}
+			// ANDROID: every id, not one placeholder. No Google Play identity is verifiable, so
+			// none is ever linked and there are no genuine links for this to shadow.
+			if (platformInt === PlatformType.GooglePlay) {
+				return c.json([fakeAndroidCachedLogin(id)])
 			}
 			// Listed straight from the link table, which is also what the `cached_login`
 			// grant authorizes against — so the picker can't offer an account the grant
