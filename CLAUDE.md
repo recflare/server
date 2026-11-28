@@ -346,9 +346,18 @@ inconsistency here without checking the client first.
   `PrefabGuid` and a custom shirt as `UgcOutfitData.CustomAvatarItemId`. Ownership is decided
   on the BASE ASSET (first descriptor field, which is `PrefabGuid`) — not the colour — because
   the v2 forms carry no colour and the forms must agree; the free default catalog and the
-  custom-clothing base items count as owned. `CustomizationSettings` has only been observed
-  as its header (`AvatarVersion`, `AvatarBodyType`); any v2-shaped selections inside it are
-  stripped wherever they sit. A document is re-encoded only when something was removed.
+  custom-clothing base items count as owned. `CustomizationSettings.OutfitSelections` is
+  `[{ RawBodyPart, AvatarItem: { AvatarItemId, CustomAvatarItemId, … } }]`, `AvatarItemId`
+  being the base asset again. The 2025 client names each worn item TWICE — as a custom avatar
+  item in the top-level `Selections` array and by the legacy base asset it replaced in every
+  older form — so a legacy item and its custom replacement are one thing, owned if either is
+  (`addLegacyEquivalents`, over the storefront dumps' legacy pairs): a player who bought the
+  Bog Monster set as custom items has no `inventory` row for the legacy ids their own outfit
+  names. `Selections` also names the counterparts of FREE default items by custom ids no
+  table here holds; such an id is not-for-sale, not stolen. `runx admin outfit-scan` applies
+  both; `POST /outfits/bulk` does NOT yet (it has neither the pairs nor the lookup), so it
+  still strips those. A legacy entry with no base (`,,0`) is a custom-only item's slot and
+  is kept. A document is re-encoded only when something was removed.
 - Accessibility is sent as the `RoomAccessibility` enum NAME on
   `rooms` `PUT /rooms/:id/subrooms/:sid/accessibility` (`accessibility=Private`), not the
   ordinal the room-level `/rooms/:id/accessibility` takes. The enum has five members

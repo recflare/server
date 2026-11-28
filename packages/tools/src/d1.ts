@@ -80,12 +80,15 @@ async function runD1(worker: string, extraArgs: string[], remote: boolean): Prom
 		const id = await getRemoteD1Id()
 		const src = await fs.readFile(path.join(workerDir, 'wrangler.jsonc'), 'utf8')
 		const generated = src.replace(/("database_id"\s*:\s*")[^"]*(")/, `$1${id}$2`)
-		const genPath = path.join(workerDir, 'wrangler.generated.jsonc')
+		// Named per process: two CLIs running at once (a long scan, and anything else) would
+		// otherwise share one file, and the first to finish a statement deletes it under the other.
+		const genName = `wrangler.generated.${process.pid}.jsonc`
+		const genPath = path.join(workerDir, genName)
 		await fs.writeFile(genPath, generated)
 		cleanup = () => fs.remove(genPath)
 		// `--yes` because wrangler asks for confirmation before touching the deployed database
 		// and a swallowed prompt looks exactly like a hang.
-		args.push('--config', 'wrangler.generated.jsonc', '--remote', '--yes')
+		args.push('--config', genName, '--remote', '--yes')
 	} else {
 		args.push('--local')
 	}

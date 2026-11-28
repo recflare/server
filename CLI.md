@@ -196,6 +196,48 @@ total, the largest and the median (`--limit <n>`, default 50). With `--account <
 `--username <name>` it lists that player's missing items instead: name, custom avatar item
 id, and the inventory row that earns each one.
 
+### `outfit-scan` — find outfits naming items their owner doesn't own
+
+```sh
+bun runx admin outfit-scan                       # local, every slot
+bun runx admin outfit-scan --remote
+bun runx admin outfit-scan --remote --slot 0     # worn outfits only
+bun runx admin outfit-scan --remote --username alice   # alice's unowned items, by slot
+bun runx admin outfit-scan --remote > unowned.tsv       # account, username, slots, kind, id, name
+bun runx admin outfit-scan --remote --summary    # ranked items and players instead
+bun runx admin outfit-scan --remote --json > scan.json
+```
+
+Read-only. Nothing on the save path checks that a player owns what they save into an outfit, so
+this walks every `outfit` row and lists what each names that its owner does not own. The verdict
+is the one `POST /outfits/bulk` strips by (`unownedOutfitItems` beside `restrictOutfitToOwned`
+in `@repo/domain`), so what the scan lists is exactly what other players are not shown: a baked
+item is owned when its BASE ASSET is on any `inventory` row of theirs or in the free default
+catalog (`default-avatar-items.json`, `default-base-avatar-items.json` — what every account
+has), a custom item when bought (`inventory_custom`) or made.
+
+A baked item and the custom avatar item that replaced it count as ONE thing, owned if either
+is — the same `LegacyAvatarItemDesc` ↔ `DownloadableAvatarItemId` pairs `cai-grant-legacy`
+reads from the storefront dumps. The 2025 client saves each worn item both ways (the custom id
+in `Selections`, the legacy base asset in the older forms), so a set bought as custom items
+would otherwise read as three unowned legacy items. A custom id `custom_avatar_item` has no
+row for is not judged at all: it cannot be bought here, and that client names the counterparts
+of free default items by ids this server never loaded. The summary counts them and `--json`
+lists them under `unknownCustomItems`.
+
+By default it prints one tab-separated row per (player, unowned item), in account order:
+account id, username, the slots that name the item, kind (`item` baked / `custom`), id, name.
+Rows go to stdout and progress to stderr, so `> unowned.tsv` captures just the list. `(not in
+catalog)` means a baked id no catalog row sells; a baked item's name is one colour of its
+base, `(+n)` for the others.
+
+`--summary` prints two ranked tables instead: the unowned items by how many players wear them,
+then the players by how many they wear (`--limit <n>` each, default 50). Read the item table
+first: an item many players "don't own" is more likely a free or granted item missing from the
+default catalog than a hundred edited saves. `--account` / `--username` lists one player's
+items per slot; `--json` prints every finding as one document. An outfit whose stored document
+doesn't parse is counted and skipped.
+
 ### `lookup` — print an account
 
 ```sh

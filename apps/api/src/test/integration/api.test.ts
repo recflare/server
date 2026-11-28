@@ -4,12 +4,14 @@ import { beforeAll, beforeEach, describe, expect, test } from 'vitest'
 
 import {
 	ACCOUNT_IP_SCHEMA_DDL,
+	addLegacyEquivalents,
 	addXp,
 	applyLevelUps,
 	AUDIT_LOG_SCHEMA_DDL,
 	createImage,
 	GAME_VERSION,
 	getImageByName,
+	getOwnedOutfitItemsByAccounts,
 	grantInvention,
 	IMAGE_SCHEMA_DDL,
 	INVENTORY_INVENTION_SCHEMA_DDL,
@@ -24,12 +26,14 @@ import {
 	PROGRESSION_SCHEMA_DDL,
 	recordAccountIp,
 	RELATIONSHIP_SCHEMA_DDL,
+	restrictOutfitToOwned,
 	ROOM_INSTANCE_SCHEMA_DDL,
 	ROOM_SCHEMA_DDL,
 	seedRoomWithSubRooms,
 	setOutfit,
 	SUBROOM_SCHEMA_DDL,
 	SUPPORTED_GAME_VERSIONS,
+	unownedOutfitItems,
 } from '@repo/domain'
 
 import '../../api.app'
@@ -2533,6 +2537,47 @@ describe('public endpoints', () => {
 			CustomAvatarItems: [],
 		})
 		expect(outfits['303']).toEqual(allFree)
+
+		// The admin scan (`runx admin outfit-scan`) reports by the same walker: each thing the
+		// bulk read stripped, once, however many of the outfit's forms name it.
+		const owned = await getOwnedOutfitItemsByAccounts(env.DB, [301], new Set([free, base]))
+		expect(unownedOutfitItems(saved, owned.get(301)!)).toEqual([
+			{ kind: 'item', id: unowned },
+			{ kind: 'custom', id: unownedCustom.toLowerCase() },
+		])
+		expect(unownedOutfitItems(allFree, owned.get(301)!)).toEqual([])
+
+		// The 2025 client names one worn item twice: as a custom avatar item in `Selections`
+		// and by the legacy base asset it replaced everywhere else (observed on a player who
+		// bought the Bog Monster set as custom items and owned no legacy row for it). Owning
+		// either side of a storefront pair is owning both; a legacy entry with no base
+		// (`,,0`, the slot of a custom-only item) and a null id name nothing.
+		const legacyHood = '20b424a9-861a-4d39-a583-22d7b7348c14'
+		const customHood = '4c7decc2-688c-438b-9c8e-803f83324cb8'
+		const paired = {
+			LegacyData: { SelectionsV1: `${legacyHood},,0;,,0` },
+			CustomizationSettings: JSON.stringify({
+				AvatarVersion: 10,
+				OutfitSelections: [
+					{ RawBodyPart: 1, AvatarItem: { AvatarItemId: legacyHood, CustomAvatarItemId: null } },
+					{ RawBodyPart: 1, AvatarItem: { AvatarItemId: null, CustomAvatarItemId: customHood } },
+				],
+			}),
+			Selections: [{ CustomAvatarItemId: customHood, BodyPart: 0 }],
+		}
+		const pairs: Array<[string, string]> = [[legacyHood, customHood]]
+		const has = (bases: string[], customItemIds: string[]) =>
+			addLegacyEquivalents({ bases: new Set(bases), customItemIds: new Set(customItemIds) }, pairs)
+		expect(unownedOutfitItems(paired, has([], [customHood]))).toEqual([])
+		expect(unownedOutfitItems(paired, has([legacyHood], []))).toEqual([])
+		// Owning neither, it is unowned in every form — `CustomizationSettings` included.
+		expect(unownedOutfitItems(paired, has([], []))).toEqual([
+			{ kind: 'item', id: legacyHood },
+			{ kind: 'custom', id: customHood },
+		])
+		expect(restrictOutfitToOwned(paired, has([], [])).CustomizationSettings).toBe(
+			JSON.stringify({ AvatarVersion: 10, OutfitSelections: [] })
+		)
 
 		// The owner's own read is untouched: what they saved is what they get back.
 		const mine = await exports.default.fetch(`${ORIGIN}/outfits/me`, {

@@ -18,11 +18,20 @@ import {
 	legacyGrantPreviewStatements,
 	legacyGrantStatements,
 } from '../../../../apps/econ/src/legacy-avatar-item-grants'
+import {
+	addLegacyEquivalents,
+	outfitItemBase,
+	unownedOutfitItems,
+} from '../../../../packages/domain/src/outfit-ownership'
 import { execSql, execSqlFile, readRootEnv, resolveRemote, sqlStr, target } from '../d1'
 import { hashPassword } from '../password'
 import { getRepoRoot } from '../path'
 
 import type { LegacyGrantPreviewRow } from '../../../../apps/econ/src/legacy-avatar-item-grants'
+import type {
+	OwnedOutfitItems,
+	UnownedOutfitItem,
+} from '../../../../packages/domain/src/outfit-ownership'
 import type { D1ExecResult } from '../d1'
 
 /**
@@ -41,6 +50,7 @@ import type { D1ExecResult } from '../d1'
  *   runx admin reload-plus     <amount> [--dry-run] [--remote]
  *   runx admin cai-load        [--file <export.json>] [--dry-run] [--remote]
  *   runx admin cai-grant-legacy [--dry-run [--account <id> | --username <name>]] [--remote]
+ *   runx admin outfit-scan     [--account <id> | --username <name>] [--slot <n>] [--json] [--remote]
  */
 
 /**
@@ -435,6 +445,26 @@ const caiLoad = new Command('cai-load')
 	})
 
 /**
+ * The `LegacyAvatarItemDesc` → `DownloadableAvatarItemId` pairs the committed storefront dumps
+ * list, read fresh on every run so a changed dump needs no regeneration.
+ */
+async function readLegacyAvatarItemMap(): Promise<{
+	map: Map<string, string>
+	storefronts: string[]
+}> {
+	const storefrontsDir = path.join(getRepoRoot(), STOREFRONTS_DIR)
+	const names = (await fs.readdir(storefrontsDir)).filter((n) => /^sf.*\.json$/.test(n))
+	const storefronts: unknown[] = []
+	for (const name of names) {
+		const text = await fs.readFile(path.join(storefrontsDir, name), 'utf8')
+		storefronts.push(JSON.parse(text.replace(/^\uFEFF/, '')) as unknown)
+	}
+	const map = legacyAvatarItemMap(storefronts)
+	if (map.size === 0) throw new Error(`no LegacyAvatarItemDesc pairs in ${STOREFRONTS_DIR}`)
+	return { map, storefronts: names }
+}
+
+/**
  * Grant every player the custom avatar item that replaced an avatar item they own: an
  * `inventory` row whose descriptor a storefront dump lists as a `LegacyAvatarItemDesc` earns
  * its `DownloadableAvatarItemId` in `inventory_custom`, when `custom_avatar_item` holds it (so
@@ -458,15 +488,7 @@ const caiGrantLegacy = new Command('cai-grant-legacy')
 		if (onePlayer && !opts.dryRun) {
 			throw new Error('--account / --username only narrow a --dry-run; the grant covers everyone')
 		}
-		const storefrontsDir = path.join(getRepoRoot(), STOREFRONTS_DIR)
-		const names = (await fs.readdir(storefrontsDir)).filter((n) => /^sf.*\.json$/.test(n))
-		const storefronts: unknown[] = []
-		for (const name of names) {
-			const text = await fs.readFile(path.join(storefrontsDir, name), 'utf8')
-			storefronts.push(JSON.parse(text.replace(/^\uFEFF/, '')) as unknown)
-		}
-		const map = legacyAvatarItemMap(storefronts)
-		if (map.size === 0) throw new Error(`no LegacyAvatarItemDesc pairs in ${STOREFRONTS_DIR}`)
+		const { map, storefronts: names } = await readLegacyAvatarItemMap()
 		const statements = legacyGrantStatements(map)
 		console.log(
 			`${map.size} legacy → custom avatar item pairs from ${names.length} storefronts, as ${statements.length} statement(s), against ${target(remote)}`
@@ -569,6 +591,403 @@ const caiGrantLegacy = new Command('cai-grant-legacy')
 		console.log(chalk.green(`✓ ${granted} custom avatar item(s) granted on ${target(remote)}`))
 	})
 
+/**
+ * The catalogs every player owns without buying anything — the same two files `api` builds
+ * `FREE_ITEM_BASES` from for `POST /outfits/bulk` (apps/api/src/routes/avatar.ts). Keep the
+ * two lists the same, or the scan reports items the bulk read lets through.
+ */
+const FREE_AVATAR_ITEM_FILES = [
+	'apps/econ/static/default-avatar-items.json',
+	'apps/econ/static/default-base-avatar-items.json',
+]
+
+/** Outfit rows read per `wrangler d1 execute`; each carries a whole outfit document. */
+const OUTFIT_SCAN_PAGE = 500
+
+/** Ids named per name-lookup statement, well inside what one `--command` carries. */
+const OUTFIT_SCAN_NAME_CHUNK = 200
+
+/** An unowned item as the scan reports it: where it was found, and what it is called. */
+interface OutfitScanFinding extends UnownedOutfitItem {
+	accountId: number
+	slot: number
+}
+
+/**
+ * Find the outfits that name something their owner does not own. Read-only.
+ *
+ * The verdict is `unownedOutfitItems` from the domain package — the walker `POST /outfits/bulk`
+ * strips with — so what this lists is exactly what other players are NOT shown. Ownership is
+ * the same three reads too: `inventory` reduced to the base asset, `inventory_custom`, and the
+ * custom items the player made, over the free default catalog everyone has.
+ *
+ * Two things keep a 2025 outfit from reading as stolen. A baked item and the custom avatar
+ * item that replaced it count as one (the storefront dumps' legacy pairs, the ones
+ * `cai-grant-legacy` grants by): that client names the same worn item both ways. And a custom
+ * id `custom_avatar_item` has no row for is not judged — it cannot be bought here, and the
+ * client names the counterparts of free default items by ids this server never loaded.
+ */
+const outfitScan = new Command('outfit-scan')
+	.description('List the saved outfits that name items their owner does not own (read-only)')
+	.option('--account <id>', "List one player's unowned items instead of the summary")
+	.option('--username <name>', 'The same, by username')
+	.option('--slot <n>', 'Scan one outfit slot only (0 is the worn outfit); default: every slot')
+	.option(
+		'--summary',
+		'Rank the items and the players in two tables instead of listing rows',
+		false
+	)
+	.option('--limit <n>', 'With --summary: how many items and players it lists', '50')
+	.option('--json', 'Print every finding as JSON instead', false)
+	.option('--local', 'Target the local dev database (the default).', false)
+	.option('--remote', 'Target the deployed database instead of the local dev database.', false)
+	.action(async (opts) => {
+		const remote = resolveRemote(opts)
+		const limit = Number(opts.limit)
+		if (!Number.isInteger(limit) || limit < 1) throw new Error('--limit must be a positive integer')
+		let slot: number | undefined
+		if (opts.slot != null) {
+			slot = Number(opts.slot)
+			if (!Number.isInteger(slot) || slot < 0)
+				throw new Error('--slot must be a non-negative integer')
+		}
+		// Progress and the closing count go to stderr, leaving stdout the findings alone, so
+		// the rows (or the --json document) redirect cleanly to a file.
+		const say = (line: string) => console.error(line)
+
+		let accountId: number | undefined
+		if (opts.account != null || opts.username != null) {
+			const { where, label } = whereClause(opts.account, opts.username)
+			const found = (
+				await execSql<{ account_id: number }>(
+					`SELECT account_id FROM account WHERE ${where}`,
+					remote
+				)
+			).results[0]
+			if (!found) throw new Error(`no account found for ${label} on ${target(remote)}`)
+			accountId = found.account_id
+		}
+
+		const freeBases = new Set<string>()
+		for (const file of FREE_AVATAR_ITEM_FILES) {
+			const text = await fs.readFile(path.join(getRepoRoot(), file), 'utf8')
+			const items = JSON.parse(text.replace(/^\uFEFF/, '')) as Array<{ AvatarItemDesc: string }>
+			for (const item of items) freeBases.add(outfitItemBase(item.AvatarItemDesc))
+		}
+		const legacyPairs = [...(await readLegacyAvatarItemMap()).map]
+		say(
+			`scanning outfits on ${target(remote)} (${freeBases.size} free base items, ${legacyPairs.length} legacy ↔ custom pairs)`
+		)
+
+		const filters = [
+			accountId !== undefined ? `account_id = ${accountId}` : '',
+			slot !== undefined ? `set_id = ${slot}` : '',
+		].filter(Boolean)
+		const findings: OutfitScanFinding[] = []
+		const scannedAccounts = new Set<number>()
+		let scanned = 0
+		let unreadable = 0
+		/** Custom ids outfits name that `custom_avatar_item` has no row for, and who names them. */
+		const unknownCustom = new Map<string, Set<number>>()
+		let cursor: { account_id: number; set_id: number } | undefined
+		for (;;) {
+			const where = [
+				...filters,
+				cursor ? `(account_id, set_id) > (${cursor.account_id}, ${cursor.set_id})` : '',
+			].filter(Boolean)
+			const page = (
+				await execSql<{ account_id: number; set_id: number; avatar: string }>(
+					`SELECT account_id, set_id, avatar FROM outfit
+					 ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+					 ORDER BY account_id, set_id LIMIT ${OUTFIT_SCAN_PAGE}`,
+					remote,
+					'econ'
+				)
+			).results
+			if (page.length === 0) break
+			cursor = page[page.length - 1]
+
+			// What this page's players own. Bought items are reduced to the base asset in SQL
+			// (first comma-separated field) so a large inventory crosses as a few short rows.
+			const ids = [...new Set(page.map((row) => row.account_id))].join(', ')
+			const owned = new Map<number, OwnedOutfitItems>()
+			const ownedBy = (id: number): OwnedOutfitItems => {
+				let entry = owned.get(id)
+				if (!entry) {
+					entry = { bases: new Set(freeBases), customItemIds: new Set() }
+					owned.set(id, entry)
+				}
+				return entry
+			}
+			// Two reads, one per worker that owns the tables: the deployed database is one, but
+			// locally each worker keeps its own and a statement can only see its owner's tables.
+			const ownership = [
+				...(
+					await execSql<{ account_id: number; kind: string; value: string | null }>(
+						`SELECT DISTINCT account_id, 'item' AS kind,
+							substr(avatar_item_desc, 1, instr(avatar_item_desc || ',', ',') - 1) AS value
+						 FROM inventory WHERE account_id IN (${ids})
+						 UNION ALL
+						 SELECT account_id, 'custom', custom_avatar_item_id
+						 FROM inventory_custom WHERE account_id IN (${ids})`,
+						remote,
+						'econ'
+					)
+				).results,
+				...(
+					await execSql<{ account_id: number; kind: string; value: string | null }>(
+						`SELECT creator_account_id AS account_id, 'custom' AS kind,
+							custom_avatar_item_id AS value
+						 FROM custom_avatar_item WHERE creator_account_id IN (${ids})`,
+						remote,
+						'api'
+					)
+				).results,
+			]
+			for (const row of ownership) {
+				if (typeof row.value !== 'string') continue
+				if (row.kind === 'item') ownedBy(row.account_id).bases.add(outfitItemBase(row.value))
+				else ownedBy(row.account_id).customItemIds.add(row.value.toLowerCase())
+			}
+
+			// Everyone on the page gets the free set and the pairing, bought anything or not.
+			for (const id of new Set(page.map((row) => row.account_id))) {
+				addLegacyEquivalents(ownedBy(id), legacyPairs)
+			}
+
+			const pageFindings: OutfitScanFinding[] = []
+			for (const row of page) {
+				scanned++
+				scannedAccounts.add(row.account_id)
+				let outfit: Record<string, unknown>
+				try {
+					outfit = JSON.parse(row.avatar) as Record<string, unknown>
+				} catch {
+					unreadable++
+					continue
+				}
+				for (const item of unownedOutfitItems(outfit, ownedBy(row.account_id))) {
+					pageFindings.push({ ...item, accountId: row.account_id, slot: row.set_id })
+				}
+			}
+
+			// A custom id with no row here is set aside rather than reported: see the note above.
+			const flaggedCustom = [
+				...new Set(pageFindings.filter((f) => f.kind === 'custom').map((f) => f.id)),
+			]
+			const exists = new Set<string>()
+			for (let i = 0; i < flaggedCustom.length; i += OUTFIT_SCAN_NAME_CHUNK) {
+				const chunk = flaggedCustom.slice(i, i + OUTFIT_SCAN_NAME_CHUNK)
+				const rows = (
+					await execSql<{ id: string }>(
+						`SELECT lower(custom_avatar_item_id) AS id FROM custom_avatar_item
+						 WHERE lower(custom_avatar_item_id) IN (${chunk.map((id) => `'${sqlStr(id)}'`).join(', ')})`,
+						remote,
+						'api'
+					)
+				).results
+				for (const r of rows) exists.add(r.id)
+			}
+			for (const finding of pageFindings) {
+				if (finding.kind === 'custom' && !exists.has(finding.id)) {
+					const who = unknownCustom.get(finding.id) ?? new Set<number>()
+					who.add(finding.accountId)
+					unknownCustom.set(finding.id, who)
+				} else findings.push(finding)
+			}
+			if (page.length < OUTFIT_SCAN_PAGE) break
+			say(chalk.dim(`  … ${scanned} outfits, ${findings.length} unowned item(s) so far`))
+		}
+
+		// Group both ways: by item (how widespread is it — a widely worn "unowned" item is more
+		// likely a free item missing from the default catalog than theft) and by player.
+		const key = (item: UnownedOutfitItem) => `${item.kind}:${item.id}`
+		const byItem = new Map<string, { item: UnownedOutfitItem; accounts: Set<number> }>()
+		const byAccount = new Map<number, OutfitScanFinding[]>()
+		for (const finding of findings) {
+			const entry = byItem.get(key(finding)) ?? {
+				item: { kind: finding.kind, id: finding.id },
+				accounts: new Set<number>(),
+			}
+			entry.accounts.add(finding.accountId)
+			byItem.set(key(finding), entry)
+			const list = byAccount.get(finding.accountId) ?? []
+			list.push(finding)
+			byAccount.set(finding.accountId, list)
+		}
+		const rankedItems = [...byItem.values()].sort(
+			(a, b) => b.accounts.size - a.accounts.size || a.item.id.localeCompare(b.item.id)
+		)
+		const rankedAccounts = [...byAccount].sort(
+			([a, x], [b, y]) => new Set(y.map(key)).size - new Set(x.map(key)).size || a - b
+		)
+
+		// Names for what will be printed: everything under --json or for one player, else the
+		// rows the summary shows. The ids come out of player-saved documents, hence `sqlStr`.
+		const everything = opts.json || accountId !== undefined || !opts.summary
+		const namedItems = everything ? rankedItems : rankedItems.slice(0, limit)
+		const namedAccounts = everything ? rankedAccounts : rankedAccounts.slice(0, limit)
+		const names = new Map<string, string>()
+		const chunks = <T>(list: T[]): T[][] => {
+			const out: T[][] = []
+			for (let i = 0; i < list.length; i += OUTFIT_SCAN_NAME_CHUNK)
+				out.push(list.slice(i, i + OUTFIT_SCAN_NAME_CHUNK))
+			return out
+		}
+		const inList = (list: string[]) => list.map((id) => `'${sqlStr(id)}'`).join(', ')
+		const idsOf = (kind: UnownedOutfitItem['kind']) =>
+			namedItems.filter((entry) => entry.item.kind === kind).map((entry) => entry.item.id)
+		for (const chunk of chunks(idsOf('item'))) {
+			// The catalog sells one base in several colours as separate rows; any one names it.
+			const rows = (
+				await execSql<{ base: string; name: string; n: number }>(
+					`SELECT base, MIN(friendly_name) AS name, COUNT(*) AS n FROM (
+						SELECT lower(substr(item_key, 1, instr(item_key || ',', ',') - 1)) AS base,
+							friendly_name
+						FROM catalog WHERE kind = 'avatar_item'
+					 ) WHERE base IN (${inList(chunk)}) GROUP BY base`,
+					remote,
+					'econ'
+				)
+			).results
+			for (const r of rows)
+				names.set(`item:${r.base}`, r.n > 1 ? `${r.name} (+${r.n - 1})` : r.name)
+		}
+		for (const chunk of chunks(idsOf('custom'))) {
+			const rows = (
+				await execSql<{ id: string; name: string; creator: number }>(
+					`SELECT lower(custom_avatar_item_id) AS id, json_extract(data, '$.Name') AS name,
+						creator_account_id AS creator
+					 FROM custom_avatar_item WHERE lower(custom_avatar_item_id) IN (${inList(chunk)})`,
+					remote,
+					'api'
+				)
+			).results
+			for (const r of rows) names.set(`custom:${r.id}`, `${r.name} (by ${r.creator})`)
+		}
+		// A baked item with no name is in no catalog row: nothing this server sells.
+		const nameOf = (item: UnownedOutfitItem) => names.get(key(item)) ?? '(not in catalog)'
+
+		const usernames = new Map<number, string>()
+		for (const chunk of chunks(namedAccounts.map(([id]) => id))) {
+			const rows = (
+				await execSql<{ account_id: number; username: string | null }>(
+					`SELECT account_id, json_extract(data, '$.username') AS username FROM account
+					 WHERE account_id IN (${chunk.join(', ')})`,
+					remote
+				)
+			).results
+			for (const r of rows) usernames.set(r.account_id, r.username ?? '')
+		}
+
+		const summary =
+			`${scanned} outfit(s) of ${scannedAccounts.size} player(s) scanned: ` +
+			`${byItem.size} distinct unowned item(s) on ${byAccount.size} player(s)` +
+			(unknownCustom.size > 0
+				? `; ${unknownCustom.size} custom id(s) this server has no record of were not judged`
+				: '') +
+			(unreadable > 0 ? `; ${unreadable} outfit(s) did not parse and were skipped` : '')
+
+		if (opts.json) {
+			console.log(
+				JSON.stringify(
+					{
+						scannedOutfits: scanned,
+						scannedAccounts: scannedAccounts.size,
+						unreadableOutfits: unreadable,
+						unknownCustomItems: [...unknownCustom]
+							.map(([id, who]) => ({ id, accounts: [...who].sort((a, b) => a - b) }))
+							.sort((a, b) => b.accounts.length - a.accounts.length),
+						items: rankedItems.map(({ item, accounts }) => ({
+							...item,
+							name: names.get(key(item)) ?? null,
+							accounts: [...accounts].sort((a, b) => a - b),
+						})),
+						accounts: rankedAccounts.map(([id, list]) => ({
+							accountId: id,
+							username: usernames.get(id) ?? null,
+							unowned: list.map(({ slot, kind, id: itemId }) => ({ slot, kind, id: itemId })),
+						})),
+					},
+					null,
+					2
+				)
+			)
+			say(summary)
+			return
+		}
+
+		if (accountId !== undefined) {
+			const table = new Table({ head: ['slot', 'kind', 'id', 'name'] })
+			for (const f of findings.sort((a, b) => a.slot - b.slot || key(a).localeCompare(key(b)))) {
+				table.push([String(f.slot), f.kind, f.id, nameOf(f)])
+			}
+			if (findings.length > 0) console.log(table.toString())
+			say(summary)
+			return
+		}
+
+		// The default: one tab-separated row per (player, unowned item), in account order —
+		// account, username, the slots that name it, kind, id, name. Plain rows rather than a
+		// table so the list greps, sorts and redirects.
+		if (!opts.summary) {
+			for (const [id, list] of [...byAccount].sort(([a], [b]) => a - b)) {
+				const slotsByItem = new Map<string, { item: UnownedOutfitItem; slots: number[] }>()
+				for (const f of list) {
+					const entry = slotsByItem.get(key(f)) ?? { item: f, slots: [] }
+					entry.slots.push(f.slot)
+					slotsByItem.set(key(f), entry)
+				}
+				for (const { item, slots } of slotsByItem.values()) {
+					console.log(
+						[
+							id,
+							usernames.get(id) ?? '',
+							[...new Set(slots)].sort((a, b) => a - b).join(','),
+							item.kind,
+							item.id,
+							nameOf(item),
+						].join('\t')
+					)
+				}
+			}
+			say(summary)
+			return
+		}
+
+		if (rankedItems.length > 0) {
+			const items = new Table({ head: ['kind', 'id', 'name', 'players'] })
+			for (const { item, accounts } of namedItems) {
+				items.push([item.kind, item.id, nameOf(item), String(accounts.size)])
+			}
+			console.log(items.toString())
+			const players = new Table({ head: ['account', 'username', 'slots', 'unowned items'] })
+			for (const [id, list] of namedAccounts) {
+				const slots = [...new Set(list.map((f) => f.slot))].sort((a, b) => a - b)
+				players.push([
+					String(id),
+					usernames.get(id) ?? '',
+					slots.join(', '),
+					String(new Set(list.map(key)).size),
+				])
+			}
+			console.log(players.toString())
+		}
+		console.log(
+			summary +
+				(rankedItems.length > limit || rankedAccounts.length > limit
+					? ` (top ${limit} of each shown; --limit for more)`
+					: '')
+		)
+		if (rankedItems.length > 0) {
+			console.log(
+				chalk.cyan(
+					"--account <id> / --username <name> lists one player's items; --json prints everything."
+				)
+			)
+		}
+	})
+
 const lookup = new Command('lookup')
 	.description('Print an account by id or username')
 	.option('--account <id>', 'Account id to look up')
@@ -633,6 +1052,7 @@ export const adminCmd = new Command('admin')
 	.addCommand(reloadPlus)
 	.addCommand(caiLoad)
 	.addCommand(caiGrantLegacy)
+	.addCommand(outfitScan)
 	.addCommand(lookup)
 	.addHelpText(
 		'after',
@@ -654,5 +1074,7 @@ Examples:
   $ runx admin cai-load --remote --file path/to/export.json
   $ runx admin cai-grant-legacy --remote            # owned legacy items → their custom avatar items
   $ runx admin cai-grant-legacy --remote --dry-run --username alice   # what alice would get
+  $ runx admin outfit-scan --remote                 # outfits naming items their owner doesn't own
+  $ runx admin outfit-scan --remote --username alice   # alice's unowned items, by slot
   $ runx admin lookup --username alice --remote`
 	)
