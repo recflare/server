@@ -1802,6 +1802,12 @@ const app = new Hono<App>()
 					resolvedId = (await getAccountByUsername(c.env.DB, postedUsername))?.accountId ?? null
 				}
 				if (resolvedId === null) {
+					// Field NAMES only, never values: this is where a grant this server doesn't
+					// know lands, and the names are how an unimplemented one gets recognised.
+					logger.info('token request named no account', {
+						grantType,
+						fields: Object.keys(body).sort(),
+					})
 					return c.json(
 						{ error: 'invalid_request', error_description: 'account_id or username is required' },
 						400
@@ -2071,6 +2077,50 @@ const app = new Hono<App>()
 			const ok = await setPasswordHash(c.env.DB, id, await hashPassword(newPassword))
 			if (!ok) return c.body(null, 404)
 			return c.json({ success: true })
+		}
+	)
+
+	// STUBS, NOT IMPLEMENTED. Some client calls these two paths (BestHTTP; seen in production,
+	// never in a capture) and nothing is known about what it sends or expects back. They
+	// answer the same 404 they always have, and exist only to record who asks and with which
+	// field NAMES (never values), so the real shapes can be read off the log before anything
+	// is built. They are not what the mobile client's "Remember password" uses — that is a
+	// `cached_login` grant on platform 6, which is deliberately refused: its `platform_auth`
+	// is the bare Play id, not a proof.
+	.post(
+		'/account/me/createlogintoken',
+		describeRoute({
+			tags: ['Account'],
+			summary: 'Unimplemented — logs the request and answers 404',
+			responses: { 404: { description: 'Always' } },
+		}),
+		async (c) => {
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			logger.info('unimplemented: createlogintoken', {
+				accountId: await authedId(c),
+				fields: Object.keys(body).sort(),
+				query: Object.keys(c.req.query()).sort(),
+				contentType: c.req.header('content-type') ?? '',
+			})
+			return c.notFound()
+		}
+	)
+	.delete(
+		'/cachedlogin/current',
+		describeRoute({
+			tags: ['Cached login'],
+			summary: 'Unimplemented — logs the request and answers 404',
+			responses: { 404: { description: 'Always' } },
+		}),
+		async (c) => {
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			logger.info('unimplemented: delete cachedlogin/current', {
+				accountId: await authedId(c),
+				fields: Object.keys(body).sort(),
+				query: Object.keys(c.req.query()).sort(),
+				contentType: c.req.header('content-type') ?? '',
+			})
+			return c.notFound()
 		}
 	)
 

@@ -1807,6 +1807,18 @@ describe('auth worker routes', () => {
 		expect(refreshed.json.refresh_token).not.toBe(refreshToken)
 	})
 
+	// Log-only stubs: they must keep answering the 404 the client has always had.
+	test('the unimplemented login-token paths still answer 404', async () => {
+		const create = await exports.default.fetch(`${ORIGIN}/account/me/createlogintoken`, {
+			method: 'POST',
+		})
+		expect(create.status).toBe(404)
+		const forget = await exports.default.fetch(`${ORIGIN}/cachedlogin/current`, {
+			method: 'DELETE',
+		})
+		expect(forget.status).toBe(404)
+	})
+
 	test('a refreshed token carries the identity bound to the account', async () => {
 		// A Steam-bound account: only a verified ticket writes `platformId`, so seed it
 		// directly rather than posting an (unverified) platform_id on the login.
@@ -2574,6 +2586,7 @@ describe('auth worker routes', () => {
 			)
 		)
 		expect([...documented].sort()).toEqual([
+			'DELETE /cachedlogin/current',
 			'GET /account/me/2fa',
 			'GET /cachedlogin/forplatformid/{platform}/{id}',
 			'GET /eac/challenge',
@@ -2589,6 +2602,7 @@ describe('auth worker routes', () => {
 			'POST /account/me/2fa/totp',
 			'POST /account/me/2fa/totp/confirm',
 			'POST /account/me/changepassword',
+			'POST /account/me/createlogintoken',
 			'POST /account/recoverpassword',
 			'POST /account/resetpassword',
 			'POST /cachedlogin/forplatformid/{platform}/{id}',
