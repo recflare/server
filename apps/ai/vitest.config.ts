@@ -38,6 +38,8 @@ export default defineConfig({
 										return Response.json({ error: { message: 'Incorrect API key provided: ' + key.slice(0, 12) + '****' } }, { status: 401 })
 									}
 									if (key.startsWith('sk-test-norealtime')) return Response.json({ error: { message: 'Missing scopes' } }, { status: 403 })
+									if (key.startsWith('sk-test-quota')) return Response.json({ error: { message: 'You exceeded your current quota' } }, { status: 429 })
+									if (key.startsWith('sk-test-nomodel')) return Response.json({ error: { message: 'The model does not exist' } }, { status: 404 })
 									if (key.startsWith('sk-test-flaky')) return new Response('upstream error', { status: 500 })
 									return Response.json({
 										value: 'ek_test_ephemeral_secret',

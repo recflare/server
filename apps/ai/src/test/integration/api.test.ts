@@ -1,7 +1,12 @@
 import { adminSecretsStore, env, SELF } from 'cloudflare:test'
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
-import { RATE_LIMIT_SCHEMA_DDL, ROOMIE_API_KEY_SCHEMA_DDL } from '@repo/domain'
+import {
+	getRoomieKeyRow,
+	RATE_LIMIT_SCHEMA_DDL,
+	resealRoomieKeyRow,
+	ROOMIE_API_KEY_SCHEMA_DDL,
+} from '@repo/domain'
 
 import '../../ai.app'
 
@@ -374,6 +379,20 @@ const GOOD_KEY = 'sk-test-good-0123456789abcdefghij'
 const REVOKED_KEY = 'sk-test-revoked-0123456789abcdefghij'
 const NO_REALTIME_KEY = 'sk-test-norealtime-0123456789abcdefghij'
 const FLAKY_KEY = 'sk-test-flaky-0123456789abcdefghij'
+const QUOTA_KEY = 'sk-test-quota-0123456789abcdefghij'
+const NO_MODEL_KEY = 'sk-test-nomodel-0123456789abcdefghij'
+
+/** Seal `apiKey` straight into the table for `accountId`, bypassing the save route. */
+async function storeSealed(
+	accountId: number,
+	sealed: { keyVersion: number; iv: Uint8Array; ciphertext: Uint8Array }
+) {
+	await env.DB.prepare(
+		'INSERT OR REPLACE INTO roomie_api_key (account_id, key_version, iv, ciphertext, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, 0)'
+	)
+		.bind(accountId, sealed.keyVersion, sealed.iv, sealed.ciphertext)
+		.run()
+}
 
 const GRANTED = {
 	success: true,
@@ -484,6 +503,18 @@ describe('Roomie API keys', () => {
 		expect(res.status).toBe(502)
 		const status = await SELF.fetch(`${ORIGIN}/roomieai/key`, { headers: await bearer('506') })
 		expect(await status.json()).toMatchObject({ configured: false })
+	})
+
+	it('tells a key with no credit apart from OpenAI being down', async () => {
+		const res = await putKey('509', QUOTA_KEY)
+		expect(res.status).toBe(400)
+		expect(((await res.json()) as { error: string }).error).toMatch(/credit/)
+	})
+
+	it('tells a project without the realtime model apart from OpenAI being down', async () => {
+		const res = await putKey('510', NO_MODEL_KEY)
+		expect(res.status).toBe(400)
+		expect(((await res.json()) as { error: string }).error).toMatch(/model/)
 	})
 
 	it('caps save attempts per account', async () => {
@@ -599,6 +630,83 @@ describe('Roomie conversation with a saved key', () => {
 		const body = JSON.parse(text) as { error: string }
 		expect(body).toMatchObject({ success: false, error_id: '', value: null })
 		expect(body.error).toMatch(/rejected/)
+	})
+
+	it('does not advertise a key whose keyring version is gone', async () => {
+		// Sealed under version 7, which the test keyring (version 1 only) doesn't hold — as
+		// after a rotation that dropped an old entry too early.
+		const other = btoa(String.fromCharCode(...Array.from({ length: 32 }, (_, i) => 100 + i)))
+		const ring = (await parseKeyring(`7:${other}`))!
+		await storeSealed(603, await sealKey(ring, 603, GOOD_KEY))
+		const res = await SELF.fetch(`${ORIGIN}/roomieai/user/access`, {
+			headers: await bearer('603', '20260323.14'),
+		})
+		expect(await res.json()).toMatchObject({
+			success: false,
+			error_id: 'AI.InsufficientRoomieAICreditNoSub',
+		})
+	})
+
+	it('reports an OpenAI quota refusal as such', async () => {
+		const ring = (await parseKeyring(KEYRING))!
+		await storeSealed(604, await sealKey(ring, 604, QUOTA_KEY))
+		const body = (await (await openSession('604')).json()) as { success: boolean; error: string }
+		expect(body.success).toBe(false)
+		expect(body.error).toMatch(/credit/)
+	})
+})
+
+describe('Roomie key re-sealing', () => {
+	it('does not overwrite a key saved after the row it read', async () => {
+		const ring = (await parseKeyring(KEYRING))!
+		await storeSealed(611, await sealKey(ring, 611, GOOD_KEY))
+		const stale = (await getRoomieKeyRow(env.DB, 611))!
+		// A new key lands in between the read and the re-seal.
+		await storeSealed(611, await sealKey(ring, 611, QUOTA_KEY))
+		const wrote = await resealRoomieKeyRow(env.DB, 611, stale, await sealKey(ring, 611, GOOD_KEY))
+		expect(wrote).toBe(false)
+		expect(await openKey(ring, 611, (await getRoomieKeyRow(env.DB, 611))!)).toBe(QUOTA_KEY)
+	})
+
+	it('re-seals when nothing changed in between', async () => {
+		const ring = (await parseKeyring(KEYRING))!
+		await storeSealed(612, await sealKey(ring, 612, GOOD_KEY))
+		const read = (await getRoomieKeyRow(env.DB, 612))!
+		const fresh = await sealKey(ring, 612, GOOD_KEY)
+		expect(await resealRoomieKeyRow(env.DB, 612, read, fresh)).toBe(true)
+		expect(await openKey(ring, 612, (await getRoomieKeyRow(env.DB, 612))!)).toBe(GOOD_KEY)
+	})
+})
+
+// Last: drops the table, then puts it back.
+describe('before the ai migration has run', () => {
+	it('treats a missing roomie_api_key table as no key, everywhere', async () => {
+		await env.DB.prepare('DROP TABLE roomie_api_key').run()
+		try {
+			const access = await SELF.fetch(`${ORIGIN}/roomieai/user/access`, {
+				headers: await bearer('620', '20260323.14'),
+			})
+			expect(access.status).toBe(200)
+			expect(await access.json()).toMatchObject({ success: false })
+
+			const status = await SELF.fetch(`${ORIGIN}/roomieai/key`, { headers: await bearer('620') })
+			expect(status.status).toBe(200)
+			expect(await status.json()).toMatchObject({ configured: false })
+
+			const session = await openSession('620')
+			expect(await session.json()).toMatchObject({ success: false, value: null })
+
+			const save = await putKey('620', GOOD_KEY)
+			expect(save.status).toBe(503)
+
+			const removed = await SELF.fetch(`${ORIGIN}/roomieai/key`, {
+				method: 'DELETE',
+				headers: await bearer('620'),
+			})
+			expect(removed.status).toBe(200)
+		} finally {
+			for (const stmt of ROOMIE_API_KEY_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+		}
 	})
 })
 

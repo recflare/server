@@ -39,16 +39,40 @@ interface RawRow {
 	updated_at: number
 }
 
+/**
+ * True when D1 failed because `roomie_api_key` has not been migrated yet (`just migrate -F ai`).
+ * The read helpers below treat that as "no key on file", so a deploy that ships the code before
+ * the migration leaves keyed Roomie off instead of failing every access check.
+ */
+export function isMissingRoomieKeyTable(err: unknown): boolean {
+	const message = err instanceof Error ? err.message : String(err)
+	return message.toLowerCase().includes('no such table')
+}
+
+/** Run a query, answering `fallback` when the table isn't there yet. */
+async function orIfUnmigrated<T>(query: () => Promise<T>, fallback: T): Promise<T> {
+	try {
+		return await query()
+	} catch (err) {
+		if (isMissingRoomieKeyTable(err)) return fallback
+		throw err
+	}
+}
+
 // D1 returns BLOB columns as number arrays (and some runtimes as ArrayBuffers).
 const bytes = (value: ArrayBuffer | number[]) =>
 	value instanceof ArrayBuffer ? new Uint8Array(value) : Uint8Array.from(value)
 
 /** Whether the account has a key on file. Reads no key material. */
 export async function hasRoomieKey(db: D1Database, accountId: number): Promise<boolean> {
-	const row = await db
-		.prepare('SELECT 1 AS present FROM roomie_api_key WHERE account_id = ?1')
-		.bind(accountId)
-		.first<{ present: number }>()
+	const row = await orIfUnmigrated(
+		() =>
+			db
+				.prepare('SELECT 1 AS present FROM roomie_api_key WHERE account_id = ?1')
+				.bind(accountId)
+				.first<{ present: number }>(),
+		null
+	)
 	return row !== null
 }
 
@@ -57,10 +81,14 @@ export async function roomieKeyUpdatedAt(
 	db: D1Database,
 	accountId: number
 ): Promise<number | null> {
-	const row = await db
-		.prepare('SELECT updated_at FROM roomie_api_key WHERE account_id = ?1')
-		.bind(accountId)
-		.first<{ updated_at: number }>()
+	const row = await orIfUnmigrated(
+		() =>
+			db
+				.prepare('SELECT updated_at FROM roomie_api_key WHERE account_id = ?1')
+				.bind(accountId)
+				.first<{ updated_at: number }>(),
+		null
+	)
 	return row?.updated_at ?? null
 }
 
@@ -69,12 +97,16 @@ export async function getRoomieKeyRow(
 	db: D1Database,
 	accountId: number
 ): Promise<RoomieKeyRow | null> {
-	const row = await db
-		.prepare(
-			'SELECT account_id, key_version, iv, ciphertext, created_at, updated_at FROM roomie_api_key WHERE account_id = ?1'
-		)
-		.bind(accountId)
-		.first<RawRow>()
+	const row = await orIfUnmigrated(
+		() =>
+			db
+				.prepare(
+					'SELECT account_id, key_version, iv, ciphertext, created_at, updated_at FROM roomie_api_key WHERE account_id = ?1'
+				)
+				.bind(accountId)
+				.first<RawRow>(),
+		null
+	)
 	if (row === null) return null
 	return {
 		accountId: row.account_id,
@@ -113,25 +145,38 @@ export async function putRoomieKeyRow(
 /**
  * Re-seal a stored key under a newer encryption-key version (rotation), keeping both
  * timestamps: the player did not change their key.
+ *
+ * Replaces only the row that was read (`previous`: same version and IV), so a save or a
+ * removal that landed in between wins instead of being overwritten with the old key.
+ * True when it wrote.
  */
 export async function resealRoomieKeyRow(
 	db: D1Database,
 	accountId: number,
+	previous: { keyVersion: number; iv: Uint8Array },
 	sealed: { keyVersion: number; iv: Uint8Array; ciphertext: Uint8Array }
-): Promise<void> {
-	await db
+): Promise<boolean> {
+	const result = await db
 		.prepare(
-			'UPDATE roomie_api_key SET key_version = ?2, iv = ?3, ciphertext = ?4 WHERE account_id = ?1'
+			'UPDATE roomie_api_key SET key_version = ?2, iv = ?3, ciphertext = ?4 WHERE account_id = ?1 AND key_version = ?5 AND iv = ?6'
 		)
-		.bind(accountId, sealed.keyVersion, sealed.iv, sealed.ciphertext)
+		.bind(
+			accountId,
+			sealed.keyVersion,
+			sealed.iv,
+			sealed.ciphertext,
+			previous.keyVersion,
+			previous.iv
+		)
 		.run()
+	return (result.meta.changes ?? 0) > 0
 }
 
 /** Forget the account's key. True when one was on file. */
 export async function deleteRoomieKey(db: D1Database, accountId: number): Promise<boolean> {
-	const result = await db
-		.prepare('DELETE FROM roomie_api_key WHERE account_id = ?1')
-		.bind(accountId)
-		.run()
-	return (result.meta.changes ?? 0) > 0
+	const result = await orIfUnmigrated(
+		() => db.prepare('DELETE FROM roomie_api_key WHERE account_id = ?1').bind(accountId).run(),
+		null
+	)
+	return (result?.meta.changes ?? 0) > 0
 }

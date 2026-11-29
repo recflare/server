@@ -7,6 +7,7 @@ import {
 	deleteRoomieKey,
 	getRoomieKeyRow,
 	hasRoomieKey,
+	isMissingRoomieKeyTable,
 	putRoomieKeyRow,
 	resealRoomieKeyRow,
 	roomieKeyUpdatedAt,
@@ -118,8 +119,21 @@ async function keyring(c: Context<App>): Promise<Keyring | null> {
 	}
 }
 
-/** Whether the caller's Roomie runs on their own key: one is on file and can be opened. */
+/**
+ * Whether the caller's Roomie runs on their own key: one is on file AND opens under the
+ * current keyring. A row whose version a rotation has since dropped, or that doesn't decrypt
+ * for this account, is not advertised as usable.
+ */
 async function hasUsableKey(c: Context<App>, accountId: number): Promise<boolean> {
+	const ring = await keyring(c)
+	if (ring === null) return false
+	const row = await getRoomieKeyRow(c.env.DB, accountId)
+	if (row === null || !ring.byVersion.has(row.keyVersion)) return false
+	return (await openKey(ring, accountId, row)) !== null
+}
+
+/** Whether a key is on file at all (opened or not), with keyed Roomie switched on. */
+async function keyOnFile(c: Context<App>, accountId: number): Promise<boolean> {
 	return (await keyring(c)) !== null && (await hasRoomieKey(c.env.DB, accountId))
 }
 
@@ -136,7 +150,13 @@ async function openStoredKey(c: Context<App>, accountId: number): Promise<string
 	if (row === null) return null
 	const apiKey = await openKey(ring, accountId, row)
 	if (apiKey !== null && row.keyVersion !== ring.current.version) {
-		await resealRoomieKeyRow(c.env.DB, accountId, await sealKey(ring, accountId, apiKey))
+		// Best effort: the key opened, so the session goes ahead even if this write fails —
+		// the row is simply re-sealed on a later use.
+		try {
+			await resealRoomieKeyRow(c.env.DB, accountId, row, await sealKey(ring, accountId, apiKey))
+		} catch {
+			// nothing to do
+		}
 	}
 	return apiKey
 }
@@ -196,7 +216,23 @@ const sessionRefusal = (error: string) => ({ success: false, error, error_id: ''
 const MINT_REFUSALS: Record<Exclude<MintResult, { ok: true }>['reason'], string> = {
 	rejected: 'OpenAI rejected your API key. Update it on your RecFlare account page.',
 	forbidden: 'Your OpenAI API key is not allowed to use the Realtime API. Check its permissions.',
+	model: 'Your OpenAI project cannot use the Realtime model this server asks for.',
+	quota: 'Your OpenAI account is out of credit or over its rate limit. Check billing on OpenAI.',
 	unavailable: 'OpenAI could not be reached. Please try again later.',
+}
+
+/** What the website shows when OpenAI turned a key down at save time, by why. */
+const KEY_SAVE_REFUSALS: Record<
+	Exclude<Exclude<MintResult, { ok: true }>['reason'], 'unavailable'>,
+	string
+> = {
+	rejected: 'OpenAI rejected this key. Check that it was copied whole and is still active.',
+	forbidden:
+		'This key is not allowed to use the Realtime API. Give it that permission, or use another key.',
+	model:
+		'This key’s OpenAI project cannot use the Realtime model this server uses. Check the project’s model access.',
+	quota:
+		'OpenAI says this key’s account is out of credit or over its rate limit. Add credit on OpenAI, then try again.',
 }
 
 const app = new Hono<App>()
@@ -514,7 +550,7 @@ const app = new Hono<App>()
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
 
-			if (!(await hasUsableKey(c, id))) {
+			if (!(await keyOnFile(c, id))) {
 				return c.json(sessionRefusal('Realtime AI sessions are not available on this server'))
 			}
 			const { allowed } = await takeRateLimit(
@@ -665,19 +701,16 @@ const app = new Hono<App>()
 						502
 					)
 				}
-				return c.json(
-					{
-						error:
-							check.reason === 'rejected'
-								? 'OpenAI rejected this key. Check that it was copied whole and is still active.'
-								: 'This key is not allowed to use the Realtime API. Give it that permission, or use another key.',
-					},
-					400
-				)
+				return c.json({ error: KEY_SAVE_REFUSALS[check.reason] }, 400)
 			}
 
 			const now = Math.floor(Date.now() / 1000)
-			await putRoomieKeyRow(c.env.DB, id, await sealKey(ring, id, apiKey), now)
+			try {
+				await putRoomieKeyRow(c.env.DB, id, await sealKey(ring, id, apiKey), now)
+			} catch (err) {
+				if (!isMissingRoomieKeyTable(err)) throw err
+				return c.json({ error: 'Roomie API keys are not enabled on this server.' }, 503)
+			}
 			return c.json({
 				available: true,
 				configured: true,

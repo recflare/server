@@ -136,9 +136,28 @@ export type MintResult =
 	/**
 	 * `rejected`: OpenAI refused the key itself (revoked, mistyped). `forbidden`: the key is
 	 * valid but may not use Realtime (a restricted key without that permission, or a project
-	 * without access). `unavailable`: OpenAI couldn't be reached or failed on its side.
+	 * without access). `model`: OpenAI turned the request down (400/404/422) — the configured
+	 * realtime model doesn't exist or this key's project can't use it. `quota`: 429, the key's
+	 * account is out of credit or over its rate limit. `unavailable`: OpenAI couldn't be
+	 * reached, timed out, or failed on its side (5xx).
 	 */
-	| { ok: false; reason: 'rejected' | 'forbidden' | 'unavailable'; status: number }
+	| {
+			ok: false
+			reason: 'rejected' | 'forbidden' | 'model' | 'quota' | 'unavailable'
+			status: number
+	  }
+
+/** How long to wait for OpenAI before calling it unavailable (ms). */
+const MINT_TIMEOUT_MS = 10_000
+
+/** Why OpenAI turned a mint down, by its status. */
+function mintFailure(status: number): Exclude<MintResult, { ok: true }>['reason'] {
+	if (status === 401) return 'rejected'
+	if (status === 403) return 'forbidden'
+	if (status === 429) return 'quota'
+	if (status === 400 || status === 404 || status === 422) return 'model'
+	return 'unavailable'
+}
 
 /**
  * Mint an ephemeral Realtime client secret with `apiKey` (`POST /v1/realtime/client_secrets`).
@@ -151,22 +170,25 @@ export async function mintClientSecret(
 	apiKey: string,
 	model: string
 ): Promise<MintResult> {
+	const url = 'https://api.openai.com/v1/realtime/client_secrets'
+	const init: RequestInit = {
+		method: 'POST',
+		headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+		body: JSON.stringify({
+			expires_after: { anchor: 'created_at', seconds: CLIENT_SECRET_TTL_SECONDS },
+			session: { type: 'realtime', model },
+		}),
+		signal: AbortSignal.timeout(MINT_TIMEOUT_MS),
+	}
 	let res: Response
 	try {
-		res = await (fetcher ?? { fetch }).fetch('https://api.openai.com/v1/realtime/client_secrets', {
-			method: 'POST',
-			headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
-			body: JSON.stringify({
-				expires_after: { anchor: 'created_at', seconds: CLIENT_SECRET_TTL_SECONDS },
-				session: { type: 'realtime', model },
-			}),
-		})
+		// The global fetch is called bare: workerd throws "Illegal invocation" when it is
+		// invoked as a method of some other object (`{ fetch }.fetch(...)`).
+		res = await (fetcher ? fetcher.fetch(url, init) : fetch(url, init))
 	} catch {
 		return { ok: false, reason: 'unavailable', status: 0 }
 	}
-	if (res.status === 401) return { ok: false, reason: 'rejected', status: res.status }
-	if (res.status === 403) return { ok: false, reason: 'forbidden', status: res.status }
-	if (!res.ok) return { ok: false, reason: 'unavailable', status: res.status }
+	if (!res.ok) return { ok: false, reason: mintFailure(res.status), status: res.status }
 	const body = (await res.json().catch(() => null)) as {
 		value?: unknown
 		session?: { id?: unknown }
