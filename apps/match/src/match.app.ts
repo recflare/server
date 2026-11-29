@@ -72,8 +72,9 @@ import {
 	withOnError,
 } from '@repo/hono-helpers'
 import {
+	can,
 	generatePhotonAuthToken,
-	isStaff,
+	PERMISSIONS,
 	validateAndGetAccountId,
 	validateAndGetRoles,
 	validateAndGetVersion,
@@ -3830,7 +3831,7 @@ const app = new Hono<App>()
 			if (accountId === null || roles === null) return c.json({ error: 'Unauthorized' }, 401)
 
 			const roomId = Number.parseInt(c.req.param('roomId'), 10)
-			const staff = isStaff(roles)
+			const staff = await can(roles, PERMISSIONS.ROOMS_MODERATE)
 			if (!staff) {
 				const room = await getRoomById(c.env.DB, roomId)
 				if (!room) return c.json({ error: 'No such room' }, 404)

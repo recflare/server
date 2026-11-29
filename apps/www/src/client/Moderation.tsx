@@ -5,7 +5,7 @@ import remarkGfm from 'remark-gfm'
 import { PlatformType } from '@repo/domain/src/enums'
 
 import { KickReportCategory } from '../../../notify/src/notification-payloads'
-import { accountIdForUsername, call, isAdmin, useAction, usernamesFor, where } from './api'
+import { accountIdForUsername, call, isStaff, useAction, usernamesFor, where } from './api'
 
 import type { ReactNode } from 'react'
 import type { ReportKind } from '../../../api/src/reports-db'
@@ -24,7 +24,7 @@ import type { PublicAccount } from './api'
  * unreadable, and joining names on the server would tie those reads to a table another
  * worker owns.
  *
- * The `isAdmin()` gate below is cosmetic. It decodes the token's `role` claim without
+ * The `isStaff()` gate below is cosmetic. It decodes the token's `role` claim without
  * verifying it, because a page holds no signing key — faking it reveals a table that
  * every endpoint behind it answers 403 to. `requireStaff` is the real gate.
  */
@@ -636,7 +636,7 @@ export function ModerationPage({
 
 	// A signed-in player who isn't staff. Told plainly rather than shown a sign-in form:
 	// signing in again would change nothing, and a 404 would just make them wonder.
-	if (!isAdmin()) {
+	if (!isStaff()) {
 		return (
 			<main className="shell">
 				<section className="card">

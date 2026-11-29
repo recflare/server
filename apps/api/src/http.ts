@@ -1,5 +1,6 @@
 import {
-	isStaff,
+	can,
+	PERMISSIONS,
 	validateAndGetAccountId,
 	validateAndGetPlus,
 	validateAndGetRoles,
@@ -33,7 +34,7 @@ export async function authedRoles(c: Context<App>): Promise<string[] | null> {
  * of someone else's photo or invention — so each such use should also write an audit row.
  */
 export async function authedStaff(c: Context<App>): Promise<boolean> {
-	return isStaff(await authedRoles(c))
+	return can(await authedRoles(c), PERMISSIONS.CONTENT_MODERATE)
 }
 
 /**

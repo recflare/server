@@ -7,7 +7,7 @@ import {
 	writeAuditLog,
 } from '@repo/domain'
 import { logger } from '@repo/hono-helpers'
-import { validateAndGetAccountId, validateAndGetRoles } from '@repo/jwt'
+import { can, PERMISSIONS, validateAndGetAccountId, validateAndGetRoles } from '@repo/jwt'
 
 import { TOKENS_CURRENCY_TYPE } from '../../api/src/custom-avatar-items-load'
 import { hasStudioAccess } from '../../auth/src/platform-db'
@@ -104,7 +104,7 @@ export async function avatarUploadAllowed(
 		return false
 	}
 	if (!DEVELOPER_SLOTS.has(slot)) return true
-	return (await validateAndGetRoles(c.req.raw, secret))?.includes('developer') === true
+	return can(await validateAndGetRoles(c.req.raw, secret), PERMISSIONS.AVATAR_DEV_SLOTS)
 }
 
 /** BodyType values the client wears an item by; 4 is "body-agnostic". */

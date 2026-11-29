@@ -107,7 +107,8 @@ import {
 	withOnError,
 } from '@repo/hono-helpers'
 import {
-	isStaff as hasStaffRole,
+	can,
+	PERMISSIONS,
 	validateAndGetAccountId,
 	validateAndGetBuild,
 	validateAndGetPlus,
@@ -572,13 +573,13 @@ async function maxRoomsFor(c: Context<App>): Promise<number> {
  */
 async function isStaff(c: Context<App>): Promise<boolean> {
 	const roles = await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get())
-	return hasStaffRole(roles)
+	return can(roles, PERMISSIONS.ROOMS_MODERATE)
 }
 
 /** Whether the caller's token carries the `developer` role — narrower than {@link isStaff}. */
 async function isDeveloper(c: Context<App>): Promise<boolean> {
 	const roles = await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get())
-	return roles?.includes('developer') ?? false
+	return can(roles, PERMISSIONS.ROOMS_DELETE)
 }
 
 /**

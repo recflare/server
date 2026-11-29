@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react'
 
-import { isStaff } from '@repo/jwt/src/roles'
+import { isStaff as tokenIsStaff } from '@repo/jwt/src/roles'
 
 /**
  * The SPA's worker plumbing: the session token, where the workers live, and the one
@@ -114,22 +114,32 @@ export function tokenAccountId(): number | null {
 }
 
 /**
- * Whether the session token carries an admin role. Decodes the `role` claim WITHOUT
- * verifying it — a page holds no signing key, and faking one here only reveals buttons
- * whose endpoints reject the same token. A malformed token reads as "not admin".
+ * Whether the session token carries ANY staff role (admin, developer or moderator). Decodes
+ * the `role` claim WITHOUT verifying it — a page holds no signing key, and faking one here only
+ * reveals buttons whose endpoints reject the same token. A malformed token reads as "not staff".
  */
-export function isAdmin(): boolean {
+export function isStaff(): boolean {
 	// Only decides whether to SHOW the staff controls; every worker behind them checks the
 	// verified token against the same `STAFF_ROLES`.
-	return isStaff(tokenRoles())
+	return tokenIsStaff(tokenRoles())
 }
 
 /**
- * Whether the session token carries the `developer` role — the staff gifts are narrowed to
- * it (www's `requireDeveloper`). Cosmetic in the same way as {@link isAdmin}.
+ * Whether the session token carries the `developer` role — the dev-only staff powers are
+ * narrowed to it (www's `requirePermission`). An admin inherits it, so its token carries
+ * `developer` too. Cosmetic in the same way as {@link isStaff}.
  */
 export function isDeveloper(): boolean {
 	return tokenRoles().includes('developer')
+}
+
+/**
+ * Whether the session token carries the `admin` role — the top of the staff hierarchy, the
+ * only role that may grant Developer from the panel. Cosmetic like the others; the server
+ * re-checks. Admins also read as developer and staff (the token carries every inherited role).
+ */
+export function isAdmin(): boolean {
+	return tokenRoles().includes('admin')
 }
 
 /**

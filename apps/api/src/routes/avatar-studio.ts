@@ -11,6 +11,8 @@ import {
 	publishAvatarSave,
 } from '@repo/domain'
 
+import { can, PERMISSIONS } from '@repo/jwt'
+
 import { parseMultipart } from '../../../studio/src/multipart'
 import { getCustomAvatarItem, toQuestCustomAvatarItem } from '../custom-avatar-items-db'
 import { TOKENS_CURRENCY_TYPE } from '../custom-avatar-items-load'
@@ -45,7 +47,7 @@ async function allowed(c: Context<App>, accountId: number, slot: number) {
 	const roles = await authedRoles(c)
 	return (
 		roles?.includes('betastudio') &&
-		(![104, 203].includes(slot) || roles.includes('developer')) &&
+		(![104, 203].includes(slot) || (await can(roles, PERMISSIONS.AVATAR_DEV_SLOTS))) &&
 		((await avatarStudioFlags(c.env.DB, accountId)) & avatarItemAccessBit(slot)) !== 0
 	)
 }

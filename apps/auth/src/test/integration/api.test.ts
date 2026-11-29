@@ -781,6 +781,41 @@ describe('auth worker routes', () => {
 		expect(payload.role).not.toContain('betastudio')
 	})
 
+	test('a developer token inherits moderator even without the moderator flag', async () => {
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					accountId: 9092,
+					username: 'DevOnlyPlayer',
+					passwordHash: await hashPassword(LOGIN_PASSWORD),
+					isDeveloper: true,
+				})
+			)
+			.run()
+		const payload = await tokenFor(`account_id=9092&password=${LOGIN_PASSWORD}`)
+		// admin ⊃ developer ⊃ moderator: a developer carries moderator too.
+		expect(payload.role).toContain('developer')
+		expect(payload.role).toContain('moderator')
+		expect(payload.role).not.toContain('admin')
+	})
+
+	test('an admin token carries admin, developer and moderator', async () => {
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					accountId: 9093,
+					username: 'AdminTokenPlayer',
+					passwordHash: await hashPassword(LOGIN_PASSWORD),
+					isAdmin: true,
+				})
+			)
+			.run()
+		const payload = await tokenFor(`account_id=9093&password=${LOGIN_PASSWORD}`)
+		expect(payload.role).toEqual(
+			expect.arrayContaining(['gameClient', 'admin', 'developer', 'moderator'])
+		)
+	})
+
 	// RecFlare Studio treats the role claim `betastudio` as permission to upload.
 	// It is stamped from the account's hasStudio flag on every mint path — password,
 	// refresh, and the Studio device grant — and a refresh after a revoke drops it. A
@@ -2490,16 +2525,36 @@ describe('auth worker routes', () => {
 		expect(await res.json()).toEqual([4242])
 	})
 
-	test('GET /role/moderator?id= filters on the moderator flag alone', async () => {
+	test('GET /role/moderator?id= includes developers and admins (the hierarchy)', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
 			.bind(JSON.stringify({ accountId: 4343, username: 'ModPlayer', isModerator: true }))
 			.run()
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
 			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer', isDeveloper: true }))
 			.run()
-		// The two roles are independent flags: a developer is not implicitly a moderator.
-		const res = await exports.default.fetch(`${ORIGIN}/role/moderator?id=4242&id=4343&id=42`)
-		expect(await res.json()).toEqual([4343])
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(JSON.stringify({ accountId: 4240, username: 'AdminRolePlayer', isAdmin: true }))
+			.run()
+		// admin ⊃ developer ⊃ moderator: a developer and an admin both read as moderators, in
+		// query order; a plain account (42) does not.
+		const res = await exports.default.fetch(
+			`${ORIGIN}/role/moderator?id=4242&id=4343&id=4240&id=42`
+		)
+		expect(await res.json()).toEqual([4242, 4343, 4240])
+	})
+
+	test('GET /role/* is hierarchy-aware: an admin reads as developer and moderator', async () => {
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(JSON.stringify({ accountId: 4240, username: 'AdminRolePlayer', isAdmin: true }))
+			.run()
+		expect(await (await exports.default.fetch(`${ORIGIN}/role/admin/4240`)).json()).toBe(true)
+		expect(await (await exports.default.fetch(`${ORIGIN}/role/developer/4240`)).json()).toBe(true)
+		expect(await (await exports.default.fetch(`${ORIGIN}/role/moderator/4240`)).json()).toBe(true)
+		// A plain developer is not an admin.
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer', isDeveloper: true }))
+			.run()
+		expect(await (await exports.default.fetch(`${ORIGIN}/role/admin/4242`)).json()).toBe(false)
 	})
 
 	test('GET /role/screenshare?id= filters on the staff screenshare grant', async () => {
@@ -2639,6 +2694,8 @@ describe('auth worker routes', () => {
 			'GET /eac/challenge',
 			'GET /oculus/nonce',
 			'GET /privileges/me/restrictions',
+			'GET /role/admin',
+			'GET /role/admin/{id}',
 			'GET /role/developer',
 			'GET /role/developer/{id}',
 			'GET /role/moderator',
