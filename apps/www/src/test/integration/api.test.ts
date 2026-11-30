@@ -61,6 +61,7 @@ import {
 	recordFirstRoles,
 	unlinkPlatform,
 } from '../../../../auth/src/platform-db'
+import { insertMessage, SCHEMA_DDL as MESSAGE_SCHEMA_DDL } from '../../../../chat/src/message-db'
 import {
 	BALANCE_SCHEMA_DDL,
 	CurrencyType,
@@ -159,6 +160,8 @@ beforeAll(async () => {
 	for (const stmt of NOTIFICATION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Read by the report search, which names a photo report's image.
 	for (const stmt of IMAGE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// And `message` (owned by `chat`), which it reads for a chat report's reported message.
+	for (const stmt of MESSAGE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// `balance` and `received_gift` are owned by `econ`; a staff token gift writes both.
 	for (const stmt of BALANCE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of RECEIVED_GIFT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -1468,6 +1471,52 @@ it('flags only the AI moderation bot’s report details as markdown', async () =
 		(await (await staffGet(`/api/staff/reports/${id}`, 8110)).json()) as Record<string, unknown>
 	expect((await read(bot.id)).details_markdown).toBe(true)
 	expect((await read(player.id)).details_markdown).toBe(false)
+})
+
+// A chat report carries a message id and usually no words of the reporter's, so the row
+// alone tells a moderator nothing about what was said. Every report read joins the message
+// on: the text out of the client's envelope, and null where there is no message to show.
+it('serves a chat report with the message it is against', async () => {
+	const sender = 8260
+	const message = await insertMessage(env.DB, {
+		chatThreadId: 77,
+		senderPlayerId: sender,
+		contents: JSON.stringify({ Type: 0, Version: 1, Data: 'you are all terrible' }),
+	})
+	const plain = await insertMessage(env.DB, {
+		chatThreadId: 77,
+		senderPlayerId: sender,
+		contents: 'not an envelope',
+	})
+	const base = { reporterPlayerId: 8261, reportedPlayerId: sender }
+	const chat = await createReport(env.DB, { ...base, chatMessageId: message.chatMessageId })
+	const raw = await createReport(env.DB, { ...base, chatMessageId: plain.chatMessageId })
+	const gone = await createReport(env.DB, { ...base, chatMessageId: 999_999 })
+	const player = await createReport(env.DB, base)
+
+	type Row = { id: number; chat_message: unknown }
+	const expected = {
+		text: 'you are all terrible',
+		time_sent: message.timeSent,
+		chat_thread_id: 77,
+	}
+	const one = (await (await staffGet(`/api/staff/reports/${chat.id}`, 8110)).json()) as Row
+	expect(one.chat_message).toEqual(expected)
+
+	const search = (await (
+		await staffGet(`/api/staff/reports?reportedPlayerId=${sender}`, 8110)
+	).json()) as { reports: Row[] }
+	const byId = new Map(search.reports.map((r) => [r.id, r.chat_message]))
+	expect(byId.get(chat.id)).toEqual(expected)
+	// Contents that aren't the envelope are the text themselves.
+	expect(byId.get(raw.id)).toMatchObject({ text: 'not an envelope' })
+	expect(byId.get(gone.id)).toBeNull()
+	expect(byId.get(player.id)).toBeNull()
+
+	const history = (await (await staffGet(`/api/staff/players/${sender}`, 8110)).json()) as {
+		reports: Row[]
+	}
+	expect(history.reports.find((r) => r.id === chat.id)?.chat_message).toEqual(expected)
 })
 
 // For the frivolous ones. The whole row goes into the audit log, so it can be put back.
@@ -3771,9 +3820,7 @@ it('lets staff add, list, and remove studio upload access', async () => {
 	await updateAccount(env.DB, 8110, { username: 'Moderator' })
 
 	expect((await devPost('/api/staff/studio-access', 8110, {})).status).toBe(400)
-	expect((await devPost('/api/staff/studio-access', 8110, { username: 'Nobody' })).status).toBe(
-		404
-	)
+	expect((await devPost('/api/staff/studio-access', 8110, { username: 'Nobody' })).status).toBe(404)
 	expect(
 		(
 			await devPost('/api/staff/studio-access', 8110, {
@@ -3999,9 +4046,9 @@ it('manages staff roles with per-role permissions: dev grants mod, admin grants 
 		)
 
 	// Signed out is a 401; a moderator cannot see the roster or grant anything (route gate).
-	expect((await SELF.fetch('https://example.com/api/staff/staff-roles?role=moderator')).status).toBe(
-		401
-	)
+	expect(
+		(await SELF.fetch('https://example.com/api/staff/staff-roles?role=moderator')).status
+	).toBe(401)
 	expect((await staffGet('/api/staff/staff-roles?role=moderator', 8141, MOD)).status).toBe(403)
 	expect((await rolePut({ role: 'moderator', granted: true }, MOD)).status).toBe(403)
 

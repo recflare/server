@@ -28,7 +28,6 @@ import {
 import { MessageType, PlatformType } from '@repo/domain/src/enums'
 import { intVar, logger } from '@repo/hono-helpers'
 import { can, isStaff, PERMISSIONS, validateAndGetAccountId, validateAndGetRoles } from '@repo/jwt'
-import type { Permission } from '@repo/jwt'
 
 // The report table and the ban policy over it, owned (and migrated) by the `api` worker.
 // Imported rather than reimplemented: the SQL belongs with the table, and `banFromReport`
@@ -53,6 +52,8 @@ import { getWarningsAgainst } from '../../api/src/warnings-db'
 // The platform links, owned by `auth`: a Discord link carries the roles its member held at
 // their claim or the last daily sweep (discord-roles.ts), which is what the role drop reads.
 import { getLinksForAccount, getLinksForPlatform } from '../../auth/src/platform-db'
+// The reported message of a chat report, owned by `chat`: the report row stores only its id.
+import { getMessage } from '../../chat/src/message-db'
 // Balances, owned by `econ`. A staff token gift is the same credit econ's own faucets make.
 import {
 	ALL_PLATFORMS,
@@ -84,6 +85,7 @@ import { refreshDiscordRoles } from './discord-roles'
 
 import type { Context, MiddlewareHandler } from 'hono'
 import type { Account, CuratedRowSlug, GiftContent } from '@repo/domain'
+import type { Permission } from '@repo/jwt'
 import type { CustomAvatarItem } from '../../api/src/custom-avatar-items-db'
 import type { ReportRow, ReportSearch } from '../../api/src/reports-db'
 import type { CatalogRow } from '../../econ/src/catalog-db'
@@ -163,7 +165,6 @@ export function requirePermission(permission: Permission): MiddlewareHandler<App
 		await next()
 	}
 }
-
 
 /** The acting moderator, set by {@link requireStaff}. Only valid behind that middleware. */
 const staffId = (c: Context<App>): number => c.get('staffId')
@@ -490,19 +491,60 @@ async function recordBanAudit(
 const armsFor = (env: Env) => banEvasionMatch(env.BAN_EVASION_MATCH)
 
 /**
- * Reports with the reported photo's `image_name` alongside its `image_id`, so the panel can
- * link to the picture — `img` serves by name, and the row only stores the id. Read whatever
- * the photo's accessibility: one made private after it was reported is still evidence. A
- * photo since deleted gets a null name and the panel shows the bare id.
+ * The text of a chat message, out of the client's envelope
+ * (`{"Type":0,"Version":1,"Data":"…"}`) — `Data` is what the player typed. Contents that
+ * aren't that shape (a hand-posted plain string) are the text themselves.
  */
-async function withImageNames(db: D1Database, reports: ReportRow[]) {
-	const ids = [...new Set(reports.flatMap((r) => (r.image_id == null ? [] : [r.image_id])))]
-	const images = await Promise.all(ids.map((id) => getImageById(db, id)))
-	const names = new Map(ids.map((id, i) => [id, images[i]?.ImageName ?? null]))
-	return reports.map((r) => ({
-		...r,
-		image_name: r.image_id == null ? null : (names.get(r.image_id) ?? null),
-	}))
+function chatMessageText(contents: string): string {
+	try {
+		const envelope = JSON.parse(contents) as { Data?: unknown } | null
+		if (typeof envelope?.Data === 'string') return envelope.Data
+	} catch {
+		// Not JSON: plain text, served as it is.
+	}
+	return contents
+}
+
+/**
+ * Reports with the thing they are against joined on, for the two kinds the row alone can't
+ * show a moderator:
+ *
+ * - `image_name`, the reported photo's key beside its `image_id`, so the panel can link to
+ *   the picture — `img` serves by name, and the row only stores the id. Read whatever the
+ *   photo's accessibility: one made private after it was reported is still evidence. A photo
+ *   since deleted gets a null name and the panel shows the bare id.
+ * - `chat_message`, the reported message beside its `chat_message_id` — what was said, when,
+ *   and in which thread. Without it a chat report is a category and a number: the reporter
+ *   seldom adds words of their own, so the message IS the evidence. `text` is as
+ *   `chat` stored it, which is AFTER the profanity mask — the masked words are not kept
+ *   anywhere. Null for any other kind of report, and for a message that no longer exists.
+ */
+async function withReportTargets(db: D1Database, reports: ReportRow[]) {
+	const imageIds = [...new Set(reports.flatMap((r) => (r.image_id == null ? [] : [r.image_id])))]
+	const messageIds = [
+		...new Set(reports.flatMap((r) => (r.chat_message_id == null ? [] : [r.chat_message_id]))),
+	]
+	const [images, messages] = await Promise.all([
+		Promise.all(imageIds.map((id) => getImageById(db, id))),
+		Promise.all(messageIds.map((id) => getMessage(db, id))),
+	])
+	const names = new Map(imageIds.map((id, i) => [id, images[i]?.ImageName ?? null]))
+	const chat = new Map(messageIds.map((id, i) => [id, messages[i]]))
+	return reports.map((r) => {
+		const message = r.chat_message_id == null ? null : (chat.get(r.chat_message_id) ?? null)
+		return {
+			...r,
+			image_name: r.image_id == null ? null : (names.get(r.image_id) ?? null),
+			chat_message:
+				message === null
+					? null
+					: {
+							text: chatMessageText(message.contents),
+							time_sent: message.timeSent,
+							chat_thread_id: message.chatThreadId,
+						},
+		}
+	})
 }
 
 // ---- Handlers ---------------------------------------------------------------
@@ -527,7 +569,7 @@ export async function searchReportsHandler(c: Context<App>) {
 		skip: intQuery(c, 'skip') ?? 0,
 		take: Math.min(intQuery(c, 'take') ?? 50, MAX_TAKE),
 	})
-	return c.json({ ...page, reports: await withImageNames(c.env.DB, page.reports) })
+	return c.json({ ...page, reports: await withReportTargets(c.env.DB, page.reports) })
 }
 
 /** One report by id — the detail behind a search row. */
@@ -536,7 +578,7 @@ export async function getReportHandler(c: Context<App>) {
 	if (Number.isNaN(id)) return c.json({ error: 'A numeric report id is required' }, 400)
 	const report = await getReportById(c.env.DB, id)
 	if (report === null) return c.json({ error: 'No such report' }, 404)
-	const [withName] = await withImageNames(c.env.DB, [report])
+	const [withName] = await withReportTargets(c.env.DB, [report])
 	return c.json({ ...withName, details_markdown: isAiModerationReport(c.env, report) })
 }
 
@@ -708,7 +750,7 @@ export async function playerHistoryHandler(c: Context<App>) {
 	])
 	return c.json({
 		playerId,
-		reports: await withImageNames(c.env.DB, reports),
+		reports: await withReportTargets(c.env.DB, reports),
 		warnings,
 		activeBan,
 		blockedBy,

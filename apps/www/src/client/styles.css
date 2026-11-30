@@ -2103,6 +2103,16 @@ button.link:not(:disabled):hover {
 	margin: 0 0 20px;
 }
 
+/* The message a chat report is against, on the report's page: the reported player's words,
+   set apart from the reporter's details below. Plain text, line breaks kept. */
+.mod-chat-message {
+	border-left: 3px solid var(--line);
+	padding-left: 12px;
+	margin: 0 0 8px;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
 /* The AI moderation bot's details, rendered as markdown. Long unbroken text (a pasted URL) wraps rather than
    widening the card. */
 .mod-markdown {
