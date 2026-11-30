@@ -157,7 +157,18 @@ export const RealtimeSessionCreateBody = z.object({
 	AIType: z
 		.string()
 		.optional()
-		.describe('Which assistant the client is opening a session for, e.g. `Roomie`'),
+		.describe('Which assistant the client is opening a session for, e.g. `RoomieAI`'),
+	Model: z
+		.string()
+		.optional()
+		.describe(
+			'The OpenAI Realtime model the client will open the session with, e.g. ' +
+				'`gpt-realtime-mini-2025-12-15`. The session secret is minted for it'
+		),
+	Instructions: z.string().optional().describe('The session’s system prompt. Not read'),
+	Voice: z.string().optional().describe('The voice the client will ask for. Not read'),
+	TranscriptionModel: z.string().optional().describe('The transcription model. Not read'),
+	Temperature: z.number().optional().describe('The sampling temperature. Not read'),
 })
 
 /**

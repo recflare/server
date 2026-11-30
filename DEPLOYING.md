@@ -175,8 +175,8 @@ then drop the old entry once every stored key has been re-sealed: each is re-sea
 the current version the next time its player starts Roomie. Losing an entry while rows
 still use it makes those keys unreadable; their players just save them again.
 
-`ROOMIE_REALTIME_MODEL` (an `ai` var, unset by default) names the OpenAI Realtime model the
-session tokens are minted for; unset, it is `gpt-realtime`.
+The OpenAI Realtime model is not configured here: the game names it in each session
+request, and the session token is minted for that model.
 
 **Enable Email Sending** for the domain, so the workers can send the two emails they have:
 `auth`'s password-recovery code ("Forgot password" in the game sends a six-digit code to

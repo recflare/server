@@ -21,8 +21,6 @@ export type Env = SharedHonoEnv & {
 	 * conversation is simply unavailable — keys can't be stored, and stored ones aren't used.
 	 */
 	ROOMIE_KEY_ENCRYPTION_KEY: SecretsStoreSecret
-	/** The OpenAI Realtime model session tokens are minted for. Unset: `gpt-realtime`. */
-	ROOMIE_REALTIME_MODEL?: string
 	/**
 	 * Where OpenAI is reached. Unset in production (plain `fetch` to api.openai.com); the
 	 * tests bind a stub worker here so no request leaves the test.

@@ -125,8 +125,24 @@ export function isOpenAiKeyShape(value: unknown): value is string {
 	return typeof value === 'string' && /^sk-[A-Za-z0-9_-]{20,500}$/.test(value)
 }
 
-/** The realtime model a session token is minted for, unless the operator overrides it. */
-export const DEFAULT_REALTIME_MODEL = 'gpt-realtime'
+/**
+ * The realtime model the 20260323 client asks for. The GAME names the model, in the `Model`
+ * of every `POST /realtime-session/create`, so this is only what a key is checked against
+ * when it is saved (no game request is in hand then) and the fallback for a session request
+ * that names none.
+ */
+export const DEFAULT_REALTIME_MODEL = 'gpt-realtime-mini-2025-12-15'
+
+/**
+ * The model a session request asks for: its `Model` when that is a plausible model name,
+ * otherwise {@link DEFAULT_REALTIME_MODEL}. Only a shape check — the value goes to OpenAI
+ * as the player's own request on the player's own key, and OpenAI decides whether it exists.
+ */
+export function requestedRealtimeModel(model: unknown): string {
+	return typeof model === 'string' && /^[A-Za-z0-9._:-]{1,100}$/.test(model)
+		? model
+		: DEFAULT_REALTIME_MODEL
+}
 
 /** How long a minted session token stays valid for OPENING a session (s). */
 const CLIENT_SECRET_TTL_SECONDS = 600

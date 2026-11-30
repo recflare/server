@@ -414,11 +414,11 @@ async function putKey(sub: string, apiKey: unknown) {
 	})
 }
 
-async function openSession(sub: string) {
+async function openSession(sub: string, body: unknown = { AIType: 'Roomie' }) {
 	return SELF.fetch(`${ORIGIN}/realtime-session/create`, {
 		method: 'POST',
 		headers: { ...(await bearer(sub, '20260323.14')), 'Content-Type': 'application/json' },
-		body: JSON.stringify({ AIType: 'Roomie' }),
+		body: JSON.stringify(body),
 	})
 }
 
@@ -450,7 +450,7 @@ describe('Roomie API keys', () => {
 		const sent = await lastOpenAiRequest()
 		expect(sent?.authorization).toBe(`Bearer ${GOOD_KEY}`)
 		expect(JSON.parse(sent!.body)).toMatchObject({
-			session: { type: 'realtime', model: 'gpt-realtime' },
+			session: { type: 'realtime', model: 'gpt-realtime-mini-2025-12-15' },
 		})
 
 		const status = await SELF.fetch(`${ORIGIN}/roomieai/key`, { headers: await bearer('501') })
@@ -578,6 +578,31 @@ describe('Roomie conversation with a saved key', () => {
 			value: { SessionId: 'sess_test_123', ClientSecret: 'ek_test_ephemeral_secret' },
 		})
 		expect((await lastOpenAiRequest())?.authorization).toBe(`Bearer ${GOOD_KEY}`)
+	})
+
+	it('mints the session for the model the game asks for', async () => {
+		const mintedModel = async (body: unknown) => {
+			expect(
+				((await (await openSession('600', body)).json()) as { success: boolean }).success
+			).toBe(true)
+			const sent = await lastOpenAiRequest()
+			return (JSON.parse(sent!.body) as { session: { model: string } }).session.model
+		}
+		// What the 20260323 client posts; only `Model` is read.
+		expect(
+			await mintedModel({
+				AIType: 'RoomieAI',
+				Model: 'gpt-realtime-2025-08-28',
+				Instructions: 'You are Roomie.',
+				Voice: 'sage',
+				TranscriptionModel: 'gpt-4o-mini-transcribe',
+				Temperature: 0.8,
+			})
+		).toBe('gpt-realtime-2025-08-28')
+		// No model named, or something that isn't a model name: the client's usual one.
+		expect(await mintedModel({ AIType: 'RoomieAI' })).toBe('gpt-realtime-mini-2025-12-15')
+		expect(await mintedModel({ Model: 'not a model\n' })).toBe('gpt-realtime-mini-2025-12-15')
+		expect(await mintedModel({ Model: 42 })).toBe('gpt-realtime-mini-2025-12-15')
 	})
 
 	it('answers a spend report with the full budget', async () => {

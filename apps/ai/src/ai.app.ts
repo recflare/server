@@ -45,6 +45,7 @@ import {
 	mintClientSecret,
 	openKey,
 	parseKeyring,
+	requestedRealtimeModel,
 	sealKey,
 } from './roomie-key'
 
@@ -160,9 +161,6 @@ async function openStoredKey(c: Context<App>, accountId: number): Promise<string
 	}
 	return apiKey
 }
-
-/** The realtime model session tokens are minted for. */
-const realtimeModel = (c: Context<App>) => c.env.ROOMIE_REALTIME_MODEL || DEFAULT_REALTIME_MODEL
 
 /** Sessions one account may open per {@link SESSION_WINDOW_SECONDS}: generous for play, a cap on a loop. */
 const SESSION_LIMIT = 60
@@ -527,6 +525,8 @@ const app = new Hono<App>()
 				'Granted only when the caller has saved their own OpenAI API key (`PUT',
 				'/roomieai/key`): the secret is an EPHEMERAL one minted with that key, good for',
 				'opening a session for a few minutes — never the key itself, which nothing returns.',
+				'It is minted for the `Model` the request names (the game chooses the model, not',
+				'this server).',
 				'Sessions are capped per account per hour.',
 				'',
 				'Otherwise refused, as a 200 with `success: false`, an `error_id` that is an EMPTY',
@@ -536,7 +536,7 @@ const app = new Hono<App>()
 			security: AUTHED,
 			requestBody: jsonBody(
 				RealtimeSessionCreateBody,
-				'Which assistant is being opened. Not read — the answer is the same either way.'
+				'What the client is opening. Only `Model` is read: the session secret is minted for it.'
 			),
 			responses: {
 				200: json(
@@ -570,7 +570,10 @@ const app = new Hono<App>()
 					)
 				)
 			}
-			const minted = await mintClientSecret(c.env.OPENAI, apiKey, realtimeModel(c))
+			// The game names the model it will open the session with; the secret is minted for it.
+			const body = (await c.req.json().catch(() => null)) as { Model?: unknown } | null
+			const model = requestedRealtimeModel(body?.Model)
+			const minted = await mintClientSecret(c.env.OPENAI, apiKey, model)
 			if (!minted.ok) return c.json(sessionRefusal(MINT_REFUSALS[minted.reason]))
 
 			return c.json({
@@ -693,7 +696,7 @@ const app = new Hono<App>()
 			)
 			if (!allowed) return c.json({ error: 'Too many attempts. Please try again in an hour.' }, 429)
 
-			const check = await mintClientSecret(c.env.OPENAI, apiKey, realtimeModel(c))
+			const check = await mintClientSecret(c.env.OPENAI, apiKey, DEFAULT_REALTIME_MODEL)
 			if (!check.ok) {
 				if (check.reason === 'unavailable') {
 					return c.json(
