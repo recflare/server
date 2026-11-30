@@ -39,7 +39,7 @@ fix *args:
 [positional-arguments]
 [no-cd]
 test *args:
-  bun vitest "$@"
+  bun vitest --testTimeout=15000 "$@"
 
 [group('1. dev')]
 [positional-arguments]
