@@ -3,6 +3,12 @@ import { useWorkersLogger } from 'workers-tagged-logger'
 
 import { getAccount, updateAccount } from '@repo/domain/src/accounts-db'
 import { PlatformType } from '@repo/domain/src/enums'
+import {
+	mergePlayerSettings,
+	readPlayerSettings,
+	ROOMIE_ENABLED_SETTING,
+	roomieEnabled,
+} from '@repo/domain/src/player-settings-kv'
 import { countOnlinePlayers } from '@repo/domain/src/presence-db'
 import { getStatSeries } from '@repo/domain/src/stats-db'
 import { intVar, logger, withDefaultCors, withOnError } from '@repo/hono-helpers'
@@ -872,6 +878,30 @@ const app = new Hono<App>()
 	// `rooms` `GET /showcase/:playerId`. Token-checked here for the same reason as the
 	// deletion above: www writes the row, so it decides whose row.
 	.put('/api/account/showcase', setShowcaseHandler)
+
+	// Whether the caller wants Roomie at all: the switch on the account page's Roomie AI
+	// card. Stored as a player setting (`ROOMIE_ENABLED_SETTING`, off unless turned on) that
+	// `api` reads when it serves the game configs, so it takes effect on the player's next
+	// sign-in (the 20260323 build only). Independent of the OpenAI key beside it, which lives
+	// on `ai`: off means no Roomie in the game, companion mode included, whatever key is saved.
+	.get('/api/account/roomie', async (c) => {
+		const accountId = await claimant(c)
+		if (accountId === null) return c.body(null, 401)
+		const settings = await readPlayerSettings(c.env.RECFLARE_PLAYER_SETTINGS, accountId)
+		return c.json({ enabled: roomieEnabled(settings) })
+	})
+	.put('/api/account/roomie', async (c) => {
+		const accountId = await claimant(c)
+		if (accountId === null) return c.body(null, 401)
+		const body = (await c.req.json().catch(() => null)) as { enabled?: unknown } | null
+		if (body === null || typeof body !== 'object' || typeof body.enabled !== 'boolean') {
+			return c.json({ error: 'Expected a JSON body with a boolean `enabled`' }, 400)
+		}
+		await mergePlayerSettings(c.env.RECFLARE_PLAYER_SETTINGS, accountId, {
+			[ROOMIE_ENABLED_SETTING]: String(body.enabled),
+		})
+		return c.json({ enabled: body.enabled })
+	})
 
 	.get('/api/studio-access', studioAccessStatusHandler)
 

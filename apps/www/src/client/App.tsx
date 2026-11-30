@@ -7963,6 +7963,59 @@ interface RoomieKeyStatus {
 	updatedAt: string | null
 }
 
+/**
+ * Whether the player wants Roomie at all (`www`: `/api/account/roomie`, a player setting,
+ * OFF until they turn it on). Off means no Roomie in the game — companion mode included —
+ * whatever key is saved. The game reads it at sign-in, so a change shows the next time
+ * they sign in.
+ */
+function RoomieEnabledToggle() {
+	const [enabled, setEnabled] = useState<boolean | null>(null)
+	const load = useAction()
+	const act = useAction()
+
+	const { run: runLoad } = load
+	useEffect(() => {
+		void runLoad(async () => {
+			const got = await call<{ enabled: boolean }>('/api/account/roomie', { authed: true })
+			setEnabled(got.enabled)
+			return ''
+		})
+	}, [runLoad])
+
+	if (enabled === null) {
+		return load.error ? <p className="error">{load.error}</p> : <p className="muted">Loading…</p>
+	}
+	return (
+		<>
+			<label className="check">
+				<input
+					type="checkbox"
+					checked={enabled}
+					disabled={act.pending}
+					onChange={(e) => {
+						const next = e.target.checked
+						void act.run(async () => {
+							const got = await call<{ enabled: boolean }>('/api/account/roomie', {
+								method: 'PUT',
+								json: { enabled: next },
+								authed: true,
+							})
+							setEnabled(got.enabled)
+							return got.enabled
+								? 'Roomie is on. It’s back the next time you sign in to the game.'
+								: 'Roomie is off. It’s gone the next time you sign in to the game.'
+						})
+					}}
+				/>
+				Enable Roomie in game
+			</label>
+			{act.error && <p className="error">{act.error}</p>}
+			{act.done && <p className="ok">{act.done}</p>}
+		</>
+	)
+}
+
 /** Where the Roomie key lives: on `ai`, called directly like every other worker. */
 const roomieKeyUrl = () => `${where().ai}/roomieai/key`
 
@@ -8063,11 +8116,12 @@ function RoomieKeyForm() {
 		<section className="card">
 			<h2>Roomie AI</h2>
 			<p className="hint">
-				Give Roomie a voice: save your own OpenAI API key and Roomie talks back in game. Usage is
-				billed to your OpenAI account. We recommend a dedicated project key limited to the Realtime
-				API, with a monthly spend limit on that project. A saved key is encrypted and can never be
-				read back — not by you, and not by staff.
+				Roomie is off until you enable it here. Give Roomie a voice: save your own OpenAI API key
+				and Roomie talks back in game. Usage is billed to your OpenAI account. We recommend a
+				dedicated project key limited to the Realtime API, with a monthly spend limit on that
+				project. A saved key is encrypted and can never be read back — not by you, and not by staff.
 			</p>
+			<RoomieEnabledToggle />
 			{body}
 		</section>
 	)
