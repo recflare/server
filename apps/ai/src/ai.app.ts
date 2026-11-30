@@ -20,7 +20,9 @@ import {
 	AUTHED,
 	boolQuery,
 	GameAiAccessDenied,
+	GameAiAccessGranted,
 	GameAiSpendSummaryDenied,
+	GameAiSpendSummaryGranted,
 	HealthResponse,
 	idParam,
 	intQuery,
@@ -36,6 +38,7 @@ import {
 	RoomieKeyError,
 	RoomieKeyPutBody,
 	RoomieKeyStatus,
+	RoomieSpendBody,
 	RoomieUserFacts,
 	UNAUTHORIZED_RESPONSE,
 } from './openapi'
@@ -183,6 +186,29 @@ const ROOMIE_GRANTED = {
 	},
 } as const
 
+/** The Game AI status the 20260323 client is granted: a bare success, PascalCase, no value. */
+const GAME_AI_GRANTED = { Success: true, Error: null, error_id: null } as const
+
+/**
+ * The room spend summary the 20260323 client is granted (`RecNetResultObject<
+ * GameAIRoomSpendSummaryDTO>`, keys as that client declares them — PascalCase, unlike the
+ * lowercase refusal older builds get). Fixed: nothing here meters a room's Game AI spend.
+ * `PromoBalanceStatus` must not be 0 and `AvailableBalance` must be positive, or the client
+ * hides the room's "use Roomie" button.
+ */
+const GAME_AI_SPEND_SUMMARY = {
+	Success: true,
+	Error: null,
+	error_id: null,
+	Value: {
+		GameAIStatus: GAME_AI_GRANTED,
+		PromoBalanceStatus: 2,
+		AmountSpent: 0,
+		AmountSpentSince: null,
+		AvailableBalance: 1000,
+	},
+} as const
+
 /**
  * The caller's Roomie access envelope. With their own key: the full budget, whatever the
  * build. Without one, the 20260323 build (every point release of it) gets the recognized
@@ -259,19 +285,25 @@ const app = new Hono<App>()
 		(c) => c.json({ service: 'ai', status: 'ok' })
 	)
 
-	// Whether the caller may use Game AI in a room. Always refused: no Game AI backend
-	// exists here, so the honest answer for every room is that it doesn't support it.
+	// Whether the caller may use Game AI in a room. No Game AI backend exists here, so older
+	// builds are refused: the honest answer for every room is that it doesn't support it.
+	//
+	// The 20260323 build is GRANTED, to agree with the spend summary below: that client is
+	// told there that the room may use Game AI (which is what shows its "use Roomie" button),
+	// and a refusal here would contradict it. The grant is the bare status the summary's
+	// `GameAIStatus` carries — PascalCase, no value.
 	.get(
 		'/gameai/user/access',
 		describeRoute({
 			tags: ['Game AI', '2025'],
 			summary: 'May the caller use Game AI here?',
 			description: [
-				'Asked before the client offers any Game AI feature in a room. This server hosts no',
-				'Game AI, so it always refuses — with a 200 carrying `success: false`, NOT an HTTP',
-				'error: the client branches on the body, and an error status would read as a failed',
-				'request rather than the “not available here” state this is. `AI.RoomDoesNotSupportGameAI`',
-				'is the reason the client renders.',
+				'Asked before the client offers any Game AI feature in a room. The 20260323 build (any',
+				'point release) is granted, matching the room spend summary that shows its “use',
+				'Roomie” button. This server hosts no Game AI, so every other build is refused — with',
+				'a 200 carrying `success: false`, NOT an HTTP error: the client branches on the body,',
+				'and an error status would read as a failed request rather than the “not available',
+				'here” state this is. `AI.RoomDoesNotSupportGameAI` is the reason the client renders.',
 				'',
 				'`roomId` is accepted and ignored — the answer is the same for every room, and the',
 				'refusal is per-room by nature, so the client asks again for the next one. The token',
@@ -280,7 +312,10 @@ const app = new Hono<App>()
 			security: AUTHED,
 			parameters: [intQuery('roomId', 'The room the client is asking about. Ignored.')],
 			responses: {
-				200: json(GameAiAccessDenied, 'Always a refusal'),
+				200: json(
+					z.union([GameAiAccessGranted, GameAiAccessDenied]),
+					'A grant for the 20260323 build; a refusal for every other'
+				),
 				401: UNAUTHORIZED_RESPONSE,
 			},
 		}),
@@ -288,21 +323,34 @@ const app = new Hono<App>()
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
 
+			const build = await validateAndGetBuild(c.req.raw, await c.env.JWT_SECRET.get())
+			if (build === '20260323') return c.json(GAME_AI_GRANTED)
 			return c.json(GAME_AI_UNSUPPORTED)
 		}
 	)
 
-	// What a room has spent on Game AI. Refused for the same reason as the access check
-	// above, but note the body differs: this one carries an explicit `value: null`.
+	// What a room has spent on Game AI. Older builds are refused for the same reason as the
+	// access check above, but note the body differs: this one carries an explicit `value: null`.
+	//
+	// The 20260323 build is GRANTED, because this is not only a Game AI read there: the client
+	// calls it on room entry (`RoomModel.CacheGameAIRoomSpendSummary`) and binds the room's
+	// "use Roomie" button to what it sets from the answer — `CanAccessGameAI`,
+	// `HasSufficientAIBalance`, `AvailableBalance`. A refusal, a 404 or an empty body leaves
+	// `CanAccessGameAI` false and the button hidden. The button needs `Success: true` at both
+	// levels, a `PromoBalanceStatus` other than 0 and an `AvailableBalance` above zero.
+	// Nothing here meters a room's spend, so the figures are fixed. The client caches the
+	// answer: it has to be relaunched to see a change.
 	.get(
 		'/gameai/room/:roomId{[0-9]+}/spendsummary',
 		describeRoute({
 			tags: ['Game AI', '2025'],
 			summary: 'A room’s Game AI spend summary',
 			description: [
-				'What a room has spent of its Game AI budget. Refused with the same 200-plus-',
-				'`success: false` body as the access check, since a room that cannot use Game AI has',
-				'no spend to summarise.',
+				'What a room has spent of its Game AI budget. The 20260323 build (any point release)',
+				'is granted a fixed summary — nothing spent, a positive balance — because that client',
+				'shows a room’s "use Roomie" button only when this read succeeds. Every other build is',
+				'refused with the same 200-plus-`success: false` body as the access check, since a',
+				'room that cannot use Game AI has no spend to summarise.',
 				'',
 				'The body is NOT identical to the access check’s: it carries `value: null` where that',
 				'one omits the key entirely. The access check answers a yes/no and has nothing to',
@@ -312,7 +360,10 @@ const app = new Hono<App>()
 			security: AUTHED,
 			parameters: [idParam('roomId', 'The room being asked about. Ignored.')],
 			responses: {
-				200: json(GameAiSpendSummaryDenied, 'Always a refusal'),
+				200: json(
+					z.union([GameAiSpendSummaryGranted, GameAiSpendSummaryDenied]),
+					'A fixed summary for the 20260323 build; a refusal for every other'
+				),
 				401: UNAUTHORIZED_RESPONSE,
 			},
 		}),
@@ -320,6 +371,8 @@ const app = new Hono<App>()
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
 
+			const build = await validateAndGetBuild(c.req.raw, await c.env.JWT_SECRET.get())
+			if (build === '20260323') return c.json(GAME_AI_SPEND_SUMMARY)
 			return c.json({ ...GAME_AI_UNSUPPORTED, value: null })
 		}
 	)
@@ -360,22 +413,34 @@ const app = new Hono<App>()
 		}
 	)
 
-	// What a conversation has spent, posted while one runs; the client reads the energy
-	// budget back from the answer. Nothing here meters energy, so the answer is the access
-	// check's — and a 404 here would end the conversation as out of energy.
-	.post(
+	// What a conversation has spent, sent while one runs — a PUT, from the 20260323 client
+	// (`UpdateRoomieAISessionSpend`). Nothing here meters or records energy (the conversation
+	// is billed to the player's own OpenAI key), so the body is not read.
+	//
+	// The REPLY is read, though: the client deserializes the same envelope and `RoomieEnergyDTO`
+	// the access check serves and sets its current energy, max energy and audio state from
+	// `value`. An empty body or `{}` is a Malformed Response on this build, and that or any
+	// `success: false` only fails the cost update — the client keeps the cost and re-sends it
+	// on its next tick, forever. So this ALWAYS answers `success: true`, carrying the access
+	// check's budget: a player with no key is told zero energy here, not handed the no-credit
+	// refusal the access check gives them.
+	.put(
 		'/roomieai/session/spend',
 		describeRoute({
 			tags: ['Roomie AI', '2026'],
 			summary: 'Report a Roomie conversation’s spend',
 			description: [
-				'Posted during a Roomie conversation with what it has used; the client reads the',
-				'remaining budget from the reply. Nothing on this server meters energy, so the body',
-				'is ignored and the answer is the same envelope `GET /roomieai/user/access` serves.',
+				'Sent during a Roomie conversation with what it has used (`RoomieEnergyMode`,',
+				'`SpendSessionId`, `RoomId`, `RoomInstanceId`, `Spend`). Nothing on this server meters',
+				'or records energy, so the body is neither read nor stored. The client sets its energy',
+				'from the reply, so the answer is always a `success: true` envelope carrying the budget',
+				'`GET /roomieai/user/access` reports — zero energy, rather than a refusal, for a player',
+				'without a key. An empty body would be a malformed response to the client.',
 			].join(' '),
 			security: AUTHED,
+			requestBody: jsonBody(RoomieSpendBody, 'What the conversation has used. Not read'),
 			responses: {
-				200: json(RoomieAiAccess, 'The caller’s (unchanged) budget'),
+				200: json(RoomieAiAccess, 'The caller’s (unchanged) budget, always as a success'),
 				401: UNAUTHORIZED_RESPONSE,
 			},
 		}),
@@ -383,7 +448,8 @@ const app = new Hono<App>()
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
 
-			return c.json(await roomieAccess(c, id))
+			const { value } = await roomieAccess(c, id)
+			return c.json({ success: true, error_id: null, error: null, value })
 		}
 	)
 

@@ -86,6 +86,23 @@ describe('GET /gameai/user/access', () => {
 		expect(await res.json()).toEqual(REFUSAL)
 	})
 
+	// The 20260323 client is granted, agreeing with the spend summary that shows its "use
+	// Roomie" button. Any point release of the build, and no other build.
+	it.each(['20260323', '20260323.01', '20260323.14'])('grants the %s client', async (version) => {
+		const res = await SELF.fetch(`${ORIGIN}/gameai/user/access?roomId=78`, {
+			headers: await bearer('42', version),
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({ Success: true, Error: null, error_id: null })
+	})
+
+	it('still refuses the 2025 client', async () => {
+		const res = await SELF.fetch(`${ORIGIN}/gameai/user/access?roomId=78`, {
+			headers: await bearer('42', '20250718.01'),
+		})
+		expect(await res.json()).toEqual(REFUSAL)
+	})
+
 	// `roomId` is optional in the reference signature and ignored here, so both forms and
 	// any room answer identically.
 	it.each(['', '?roomId=1', '?roomId=18446744073709551615'])(
@@ -195,6 +212,37 @@ describe('GET /gameai/room/:roomId/spendsummary', () => {
 			headers: await bearer(),
 		})
 		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({ ...REFUSAL, value: null })
+	})
+
+	// The 20260323 client binds a room's "use Roomie" button to this answer: it needs a
+	// success at both levels, a non-zero PromoBalanceStatus and a positive AvailableBalance.
+	it.each(['20260323', '20260323.01', '20260323.14'])(
+		'grants the %s client a summary its Roomie button accepts',
+		async (version) => {
+			const res = await SELF.fetch(`${ORIGIN}/gameai/room/78/spendsummary`, {
+				headers: await bearer('42', version),
+			})
+			expect(res.status).toBe(200)
+			expect(await res.json()).toEqual({
+				Success: true,
+				Error: null,
+				error_id: null,
+				Value: {
+					GameAIStatus: { Success: true, Error: null, error_id: null },
+					PromoBalanceStatus: 2,
+					AmountSpent: 0,
+					AmountSpentSince: null,
+					AvailableBalance: 1000,
+				},
+			})
+		}
+	)
+
+	it('still refuses the 2025 client', async () => {
+		const res = await SELF.fetch(`${ORIGIN}/gameai/room/78/spendsummary`, {
+			headers: await bearer('42', '20250718.01'),
+		})
 		expect(await res.json()).toEqual({ ...REFUSAL, value: null })
 	})
 
@@ -359,8 +407,8 @@ describe('GET /openapi.json', () => {
 			'GET /roomieai/user/facts',
 			'POST /realtime-session/create',
 			'POST /realtime-session/logs',
-			'POST /roomieai/session/spend',
 			'PUT /roomieai/key',
+			'PUT /roomieai/session/spend',
 		])
 
 		for (const ops of Object.values(spec.paths)) {
@@ -605,14 +653,36 @@ describe('Roomie conversation with a saved key', () => {
 		expect(await mintedModel({ Model: 42 })).toBe('gpt-realtime-mini-2025-12-15')
 	})
 
-	it('answers a spend report with the full budget', async () => {
-		const res = await SELF.fetch(`${ORIGIN}/roomieai/session/spend`, {
-			method: 'POST',
-			headers: { ...(await bearer('600', '20260323.14')), 'Content-Type': 'application/json' },
-			body: '{}',
+	it('answers a spend report with the budget, always as a success', async () => {
+		const spend = async (headers: Record<string, string>) =>
+			SELF.fetch(`${ORIGIN}/roomieai/session/spend`, {
+				method: 'PUT',
+				headers: { ...headers, 'Content-Type': 'application/json' },
+				// What the 20260323 client sends.
+				body: JSON.stringify({
+					RoomieEnergyMode: 0,
+					SpendSessionId: '44611e38-79a5-4362-a369-882d19172bff',
+					RoomId: 78,
+					RoomInstanceId: 2039719,
+					Spend: 0.065330451,
+				}),
+			})
+		const keyed = await spend(await bearer('600', '20260323.14'))
+		expect(keyed.status).toBe(200)
+		expect(await keyed.json()).toEqual(GRANTED)
+
+		// No key: zero energy, but still a success — a refusal or an empty body only makes the
+		// client re-send the same cost forever.
+		const keyless = await spend(await bearer('699', '20260323.14'))
+		expect(keyless.status).toBe(200)
+		expect(await keyless.json()).toEqual({
+			success: true,
+			error_id: null,
+			error: null,
+			value: { MaxEnergyFromSubscriptions: 0, EnergyLeft: 0, OutputAudioEnabled: false },
 		})
-		expect(res.status).toBe(200)
-		expect(await res.json()).toEqual(GRANTED)
+
+		expect((await spend({})).status).toBe(401)
 	})
 
 	it('accepts a session’s logs', async () => {

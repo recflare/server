@@ -111,6 +111,16 @@ export const GameAiAccessDenied = z.object({
 })
 
 /**
+ * The grant the 20260323 client gets: a bare success, PascalCase, with no value. The same
+ * object is the `GameAIStatus` inside that client's spend summary.
+ */
+export const GameAiAccessGranted = z.object({
+	Success: z.literal(true),
+	Error: z.null(),
+	error_id: z.null(),
+})
+
+/**
  * The same refusal, plus an explicit `value: null`. The spend summary carries the key
  * where the access check omits it — the access check answers a yes/no and has nothing to
  * carry, while this one's payload slot exists and is simply empty. Reproduced as the
@@ -118,6 +128,24 @@ export const GameAiAccessDenied = z.object({
  */
 export const GameAiSpendSummaryDenied = GameAiAccessDenied.extend({
 	value: z.null().describe('The spend summary. Null — there is no Game AI spend to report'),
+})
+
+/**
+ * The spend summary the 20260323 client is granted: the room's "use Roomie" button shows
+ * only when this succeeds at both levels with a non-zero `PromoBalanceStatus` and a positive
+ * `AvailableBalance`. PascalCase, as that client declares it. The figures are fixed.
+ */
+export const GameAiSpendSummaryGranted = z.object({
+	Success: z.literal(true),
+	Error: z.null(),
+	error_id: z.null(),
+	Value: z.object({
+		GameAIStatus: GameAiAccessGranted,
+		PromoBalanceStatus: z.int().describe('Must not be 0, or the button is hidden. Always 2'),
+		AmountSpent: z.number().describe('Always 0: nothing meters a room’s spend'),
+		AmountSpentSince: z.null(),
+		AvailableBalance: z.number().describe('Must be positive, or the button is hidden'),
+	}),
 })
 
 /**
@@ -169,6 +197,22 @@ export const RealtimeSessionCreateBody = z.object({
 	Voice: z.string().optional().describe('The voice the client will ask for. Not read'),
 	TranscriptionModel: z.string().optional().describe('The transcription model. Not read'),
 	Temperature: z.number().optional().describe('The sampling temperature. Not read'),
+})
+
+/**
+ * The 20260323 client's spend report (`UpdateRoomieSessionSpendRequestDTO`), as the client
+ * declares it. Documentation only: nothing here reads it.
+ */
+export const RoomieSpendBody = z.object({
+	RoomieEnergyMode: z
+		.number()
+		.int()
+		.optional()
+		.describe('`RoomieEnergyMode`: -1 Undefined, 0 LowEnergy, 1 HighEnergy'),
+	SpendSessionId: z.string().optional().describe('A GUID naming the conversation being billed'),
+	RoomId: z.number().int().optional(),
+	RoomInstanceId: z.number().int().optional(),
+	Spend: z.number().optional().describe('What the conversation has used since the last report'),
 })
 
 /**
