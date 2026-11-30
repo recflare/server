@@ -22,8 +22,9 @@
 	// store_id placeholder is replaced with RECFLARE_SECRETS_STORE at deploy time.
 	//
 	// ROOMIE_KEY_ENCRYPTION_KEY seals the players' Roomie API keys, bound only by this
-	// worker so no other can open one. It must EXIST in the store or the deploy fails; see
-	// DEPLOYING.md for its format and for rotating it.
+	// worker so no other holds it at runtime. Nothing enforces that (it is in the shared
+	// store), so don't bind it elsewhere. It must EXIST in the store or the deploy fails;
+	// see DEPLOYING.md for its format and for rotating it.
 	"secrets_store_secrets": [
 		{
 			"binding": "JWT_SECRET",

@@ -153,9 +153,12 @@ wrangler secrets-store secret create <store-id> --name CLOUD_BUILD_KEY --scopes 
 
 The `ai` worker binds `ROOMIE_KEY_ENCRYPTION_KEY`, the key that seals each player's own
 OpenAI API key for Roomie (saved from the account page; Roomie's voice conversation then
-runs on it, billed to that player). Only `ai` binds it, so no other worker can open a stored
-key, and a copy of the database alone reveals nothing usable. Same rule — it must exist for
-`ai` to deploy. Give it 32 random bytes, base64-encoded:
+runs on it, billed to that player). Only `ai` binds it, so no other worker holds the key at
+runtime, and a copy of the database alone reveals nothing usable. That is a convention of
+the worker configs, not an access control: the secret sits in the store every worker
+already binds, so any worker given the binding could open a stored key — don't add it to
+another. Same rule — it must exist for `ai` to deploy. Give it 32 random bytes,
+base64-encoded:
 
 ```bash
 openssl rand -base64 32   # the value to paste

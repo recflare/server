@@ -16,7 +16,8 @@ export type Env = SharedHonoEnv & {
 	DB: D1Database
 	/**
 	 * The keyring the Roomie API keys are sealed with (see src/roomie-key.ts). Bound by this
-	 * worker ALONE: no other worker can open a stored key. Missing or malformed, Roomie
+	 * worker ALONE, so no other worker holds it at runtime — by convention, not enforcement:
+	 * any worker given the binding could open a stored key. Missing or malformed, Roomie
 	 * conversation is simply unavailable — keys can't be stored, and stored ones aren't used.
 	 */
 	ROOMIE_KEY_ENCRYPTION_KEY: SecretsStoreSecret
