@@ -27,6 +27,8 @@ import progressionEvent14 from '../../static/progression-events/Summer_Party_Eve
 import progressionEvent16 from '../../static/progression-events/Treat_Collection_Challenge_EventId_16.json'
 import progressionEvent17 from '../../static/progression-events/Tricks_Challenge_EventId_17.json'
 import progressionEvent18 from '../../static/progression-events/Yetis_Challenge_EventId_18.json'
+import { can, PERMISSIONS } from '@repo/jwt'
+
 import { authedId, authedRoles, parseFormIds, queryIds, unauthorized } from '../http'
 import {
 	AUTHED,
@@ -528,7 +530,7 @@ export const progressionRoutes = new Hono<App>({ strict: false })
 			// Employee is a selectable staff badge, not a cheer that players can give.
 			if (
 				category === CheerCategory.RecRoomDeveloper &&
-				!(await authedRoles(c))?.includes('developer')
+				!(await can(await authedRoles(c), PERMISSIONS.BADGE_EMPLOYEE))
 			)
 				return cheerResult(c, 'Developer access is required for the employee badge')
 

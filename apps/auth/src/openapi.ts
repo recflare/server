@@ -369,7 +369,7 @@ export const RestrictionDto = z.object({
 	DisplayReason: z.string().nullable().describe('Reason shown to the player. Free text'),
 })
 
-export function roleLookup(role: 'developer' | 'moderator' | 'screenshare') {
+export function roleLookup(role: 'admin' | 'developer' | 'moderator' | 'screenshare') {
 	return {
 		tags: ['Roles'],
 		summary: `Whether a player has the ${role} role`,
@@ -403,7 +403,7 @@ export function roleLookup(role: 'developer' | 'moderator' | 'screenshare') {
  * the two live side by side because the client asks both ways.
  */
 export function roleFilter(
-	role: 'developer' | 'moderator' | 'screenshare',
+	role: 'admin' | 'developer' | 'moderator' | 'screenshare',
 	verb: 'get' | 'post' = 'get'
 ) {
 	return {

@@ -27,7 +27,8 @@ import {
 } from '@repo/domain'
 import { MessageType, PlatformType } from '@repo/domain/src/enums'
 import { intVar, logger } from '@repo/hono-helpers'
-import { isStaff, validateAndGetAccountId, validateAndGetRoles } from '@repo/jwt'
+import { can, isStaff, PERMISSIONS, validateAndGetAccountId, validateAndGetRoles } from '@repo/jwt'
+import type { Permission } from '@repo/jwt'
 
 // The report table and the ban policy over it, owned (and migrated) by the `api` worker.
 // Imported rather than reimplemented: the SQL belongs with the table, and `banFromReport`
@@ -115,7 +116,7 @@ import type { App, Env } from './context'
  * isModerator/isDeveloper flags (see the admin CLI's `grant-moderator` /
  * `grant-developer`). The SPA's `isAdmin()` gate only decides what to SHOW; this is the
  * one that decides anything. The gifts are narrower still — developers only, via
- * {@link requireDeveloper}.
+ * {@link requirePermission}.
  */
 
 /** The notifications hub is a single global DO instance (see the `notify` worker). */
@@ -138,7 +139,7 @@ export const requireStaff: MiddlewareHandler<App> = async (c, next) => {
 	const secret = await c.env.JWT_SECRET.get()
 	const roles = await validateAndGetRoles(c.req.raw, secret)
 	if (roles === null) return c.json({ error: 'Unauthorized' }, 401)
-	if (!isStaff(roles)) return c.json({ error: 'Forbidden' }, 403)
+	if (!(await can(roles, PERMISSIONS.STAFF_ACCESS))) return c.json({ error: 'Forbidden' }, 403)
 
 	const accountId = await validateAndGetAccountId(c.req.raw, secret)
 	// A token that carries a staff role but no integer `sub` can't be attributed to a
@@ -150,15 +151,19 @@ export const requireStaff: MiddlewareHandler<App> = async (c, next) => {
 }
 
 /**
- * Narrows a staff route to developers — the ones that mint currency, items or XP out of
- * nothing, which moderation has no need for. Runs AFTER {@link requireStaff} (it reads the
- * roles that gate stashed), so a missing or invalid token is still that gate's 401 and a
- * moderator without `developer` gets a 403.
+ * Narrows a staff route to callers whose roles grant `permission`, via `@repo/jwt`'s RBAC
+ * policy (so inheritance is honoured: an admin satisfies a developer permission, a developer a
+ * moderator one). Runs AFTER {@link requireStaff} — it reads the roles that gate stashed — so a
+ * missing or invalid token is still that gate's 401, and a staff member without the permission
+ * gets a 403.
  */
-export const requireDeveloper: MiddlewareHandler<App> = async (c, next) => {
-	if (!c.get('staffRoles').includes('developer')) return c.json({ error: 'Forbidden' }, 403)
-	await next()
+export function requirePermission(permission: Permission): MiddlewareHandler<App> {
+	return async (c, next) => {
+		if (!(await can(c.get('staffRoles'), permission))) return c.json({ error: 'Forbidden' }, 403)
+		await next()
+	}
 }
+
 
 /** The acting moderator, set by {@link requireStaff}. Only valid behind that middleware. */
 const staffId = (c: Context<App>): number => c.get('staffId')
@@ -795,7 +800,7 @@ export const DEFAULT_MAX_TOKEN_GIFT = 10_000
  * The most one gift can carry when the caller is a DEVELOPER — ten times the operator's cap,
  * and fixed rather than a knob. A developer is the one seeding a test account, or paying out
  * something that cost more than a thank-you, and the typo guard above is sized for neither.
- * Today every caller is one ({@link requireDeveloper} gates the gift), so this is the cap
+ * Today every caller is one ({@link requirePermission} gates the gift), so this is the cap
  * that binds; `MAX_TOKEN_GIFT` is what a moderator would get were the gift ever opened to
  * them. Still a guard: a stray zero on 100,000 is 1,000,000, which is noticed.
  */
@@ -1956,6 +1961,12 @@ export async function setAccountFlagsHandler(c: Context<App>) {
 	if (Object.keys(wanted).length === 0) {
 		return c.json({ error: `Set at least one of ${ACCOUNT_FLAGS.join(', ')}` }, 400)
 	}
+	if (
+		wanted.isInfluencer !== undefined &&
+		!(await can(c.get('staffRoles'), PERMISSIONS.GRANT_INFLUENCER))
+	) {
+		return c.json({ error: 'Granting Influencer needs staff-role:grant-influencer' }, 403)
+	}
 
 	const username = typeof rawUsername === 'string' ? rawUsername.trim().replace(/^@/, '') : ''
 	const accountId =
@@ -1988,6 +1999,89 @@ export async function setAccountFlagsHandler(c: Context<App>) {
 	await recordPlayerAudit(c, 'set_account_flags', { playerId, ...wanted, changed })
 	logger.info('staff set account flags', { moderatorId: staffId(c), playerId, wanted, changed })
 	return c.json({ accountId: playerId, username: account.username, ...before, ...wanted, changed })
+}
+
+/**
+ * Staff role management — who may make other staff. The two web-grantable roles map to their
+ * account flag and to the permission a caller needs to grant them: a developer may grant
+ * Moderator (`staff-role:grant-moderator`), an admin may also grant Developer
+ * (`staff-role:grant-developer`). The Admin role is never here — it is minted only by an
+ * operator with `runx admin grant-admin`, so there is no web path to escalate to it.
+ */
+const STAFF_ROLE_FLAG = { developer: 'isDeveloper', moderator: 'isModerator' } as const
+type StaffRoleName = keyof typeof STAFF_ROLE_FLAG
+const STAFF_ROLE_PERMISSION: Record<StaffRoleName, Permission> = {
+	developer: PERMISSIONS.GRANT_DEVELOPER,
+	moderator: PERMISSIONS.GRANT_MODERATOR,
+}
+
+/**
+ * The accounts holding one web-grantable staff role, named by `?role=developer|moderator` —
+ * one list per role, lowest id first. Gated at the route by `staff-role:grant-moderator`, so a
+ * developer (who can grant Moderator) or an admin may view either list; viewing is harmless.
+ */
+export async function listStaffRolesHandler(c: Context<App>) {
+	const role = c.req.query('role')
+	if (role !== 'developer' && role !== 'moderator') {
+		return c.json({ error: 'Expected ?role=developer or ?role=moderator' }, 400)
+	}
+	const accounts = await listFlaggedAccounts(c.env.DB, STAFF_ROLE_FLAG[role])
+	return c.json({
+		role,
+		accounts: accounts.map((a) => ({
+			accountId: a.accountId,
+			username: a.username,
+			displayName: a.displayName,
+		})),
+	})
+}
+
+/**
+ * Grant or revoke a web-grantable staff role on a player. The caller must hold the permission
+ * for the SPECIFIC role in the body — a developer setting `developer` gets a 403, an admin may
+ * set either; `admin` is always refused (operator-only). The role takes effect on the player's
+ * NEXT sign-in or token refresh, like the other `role`-claim flags. Idempotent; audited as
+ * `set_staff_role`.
+ */
+export async function setStaffRoleHandler(c: Context<App>) {
+	const playerId = Number.parseInt(c.req.param('id') ?? '', 10)
+	if (!Number.isInteger(playerId) || playerId <= 0) {
+		return c.json({ error: 'Name a player by a positive integer account id in the path' }, 400)
+	}
+	const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+	if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+		return c.json({ error: 'Expected a JSON body' }, 400)
+	}
+	const { role, granted } = body
+	if (typeof granted !== 'boolean') {
+		return c.json({ error: '`granted` must be a boolean' }, 400)
+	}
+	if (role === 'admin') {
+		return c.json(
+			{ error: 'The admin role can only be granted by an operator (runx admin grant-admin).' },
+			403
+		)
+	}
+	if (role !== 'developer' && role !== 'moderator') {
+		return c.json({ error: "`role` must be 'developer' or 'moderator'" }, 400)
+	}
+	if (!(await can(c.get('staffRoles'), STAFF_ROLE_PERMISSION[role]))) {
+		return c.json({ error: 'Forbidden' }, 403)
+	}
+
+	// Read first: `updateAccount` would create the row otherwise, and a role on a non-account
+	// is meaningless.
+	const account = await getAccount(c.env.DB, playerId)
+	if (account === null) return c.json({ error: 'No such player' }, 404)
+
+	const flag = STAFF_ROLE_FLAG[role]
+	const before = account[flag] === true
+	const changed = before !== granted
+	if (changed) await updateAccount(c.env.DB, playerId, { [flag]: granted } as Partial<Account>)
+
+	await recordPlayerAudit(c, 'set_staff_role', { playerId, role, granted, changed })
+	logger.info('staff set staff role', { moderatorId: staffId(c), playerId, role, granted, changed })
+	return c.json({ accountId: playerId, username: account.username, role, granted, changed })
 }
 
 /**

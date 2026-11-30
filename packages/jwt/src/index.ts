@@ -17,3 +17,5 @@ export {
 export type { IdentityAssertion, PhotonAuthClaims } from './jwt'
 export { isStaff, STAFF_ROLES } from './roles'
 export type { StaffRole } from './roles'
+export { can, PERMISSIONS, RBAC_ROLES } from './rbac'
+export type { Permission } from './rbac'

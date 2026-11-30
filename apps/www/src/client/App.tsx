@@ -24,6 +24,7 @@ import {
 	hasToken,
 	isAdmin,
 	isDeveloper,
+	isStaff,
 	setHosts,
 	setToken,
 	tokenAccountId,
@@ -2133,7 +2134,7 @@ function PhotoView({
 	const [error, setError] = useState('')
 	const [saving, setSaving] = useState(false)
 	const [privacyError, setPrivacyError] = useState('')
-	const staff = isAdmin()
+	const staff = isStaff()
 	// The photo as the cheer hook takes it — one tile's worth, so the pill here behaves
 	// exactly as the grid's does.
 	const cheerTarget = useMemo<PublicPhoto[]>(
@@ -2316,7 +2317,7 @@ function ImagePage({
 	navigate: Navigate
 }) {
 	const [deleted, setDeleted] = useState(false)
-	const staff = isAdmin()
+	const staff = isStaff()
 
 	useEffect(() => setDeleted(false), [imageId])
 
@@ -2434,7 +2435,7 @@ function PlayerPage({
 	}
 
 	const created = new Date(account.createdAt)
-	const staff = isAdmin()
+	const staff = isStaff()
 	const editing = staff && edit
 	const own = viewer != null && viewer.accountId === account.accountId
 	const profilePath = `/user/${encodeURIComponent(account.username)}`
@@ -3651,7 +3652,7 @@ function NavBar({
 						{/* Staff only, and cosmetic: the link is hidden for everyone else, but
 						    `/moderation` is a real URL anyone can type — the page and every
 						    endpoint behind it check the token's role themselves. */}
-						{isAdmin() && (
+						{isStaff() && (
 							<Link
 								to="/moderation"
 								navigate={navigate}
@@ -3662,7 +3663,7 @@ function NavBar({
 								Moderation
 							</Link>
 						)}
-						{isAdmin() && (
+						{isDeveloper() && (
 							<Link
 								to="/admin"
 								navigate={navigate}
@@ -4553,8 +4554,8 @@ function AccountPage({
  * is: every staff member gets their own sandbox switch and the Studio access whitelists
  * (a tab per kind); the maintenance notice, the coach message and the token drop are
  * developers only — and
- * `isAdmin()`/`isDeveloper()` only decide what's SHOWN, every endpoint behind a tab checks
- * the token's role itself (`requireStaff`, `requireDeveloper`).
+ * `isStaff()`/`isDeveloper()` only decide what's SHOWN, every endpoint behind a tab checks
+ * the token's role itself (`requireStaff`, `requirePermission`).
  *
  * Gated like /moderation: a session still being checked waits, a signed-out visitor is
  * sent to sign in, and a signed-in player who isn't staff is told so plainly.
@@ -4586,13 +4587,15 @@ function AdminPage({
 			</main>
 		)
 	}
-	if (!isAdmin()) {
+	// Moderators get the moderation tools (/moderation) and nothing else; every tab here is
+	// developer-only, and so is every endpoint behind it.
+	if (!isDeveloper()) {
 		return (
 			<main className="shell">
 				<section className="card">
 					<h1>Admin</h1>
 					<p className="muted">
-						This area is for staff. Your account doesn&apos;t have the moderator or developer role.
+						This area is for developers. Your account doesn&apos;t have the developer role.
 					</p>
 				</section>
 			</main>
@@ -4609,6 +4612,7 @@ function AdminPage({
 /** The admin page's rail and panels; only rendered for staff (see AdminPage). */
 function AdminTabs({ account, navigate }: { account: SelfAccount; navigate: Navigate }) {
 	const developer = isDeveloper()
+	const admin = isAdmin()
 	const sections = [
 		// Developer-only: the broadcasts speak to every player or as the Coach (notify refuses
 		// moderators), and the drop mints tokens (www's route is developer-only).
@@ -4635,13 +4639,20 @@ function AdminTabs({ account, navigate }: { account: SelfAccount; navigate: Navi
 			: []),
 		// The hand-curated discovery rows ("Featured This Week", "Rooms We Love", …).
 		{ id: 'lists', label: 'Curated lists', render: () => <CuratedListsPanel /> },
-		// The two roles a developer hands out, a list each (sandbox players are under Sandbox).
+		// Staff role management. A developer can grant Moderator; the Developer list is shown
+		// only to an admin (and the server enforces `staff-role:grant-developer` regardless).
+		// The Admin role is never here — it is CLI-only (`runx admin grant-admin`).
 		...(developer
 			? [
 					{
-						id: 'moderators',
-						label: 'Moderators',
-						render: () => <AccountFlagPanel flag="isModerator" navigate={navigate} />,
+						id: 'staff-roles',
+						label: 'Staff roles',
+						render: () => (
+							<>
+								<StaffRolesPanel role="moderator" navigate={navigate} />
+								{admin && <StaffRolesPanel role="developer" navigate={navigate} />}
+							</>
+						),
 					},
 					{
 						id: 'influencers',
@@ -4793,7 +4804,7 @@ function RoomPage({
 	// The rooms with a View | Edit pair: the caller's own, and — for staff, who act on rooms
 	// from the edit page — any room at all. `rooms` checks the role itself on every write the
 	// edit page makes, and audits a staff edit to a room they don't manage.
-	const editable = owned ?? (isAdmin() && room ? room : null)
+	const editable = owned ?? (isStaff() && room ? room : null)
 	const replaceEditable = owned ? replaceOwned : setRoom
 	const tabs = (isEdit: boolean) => (
 		<ViewEditTabs
@@ -4821,7 +4832,7 @@ function RoomPage({
 				<ClearInstances room={editable} />
 				{/* The staff tools sit with the rest of the controls on the edit page, so the
 				    view stays the one everyone else sees. */}
-				{isAdmin() && (
+				{isStaff() && (
 					<StaffRoomTools
 						room={editable}
 						clearInstances={false}
@@ -5006,7 +5017,7 @@ function PublicRoomView({
 				/>
 			</section>
 
-			{staffTools && isAdmin() && (
+			{staffTools && isStaff() && (
 				<StaffRoomTools room={room} onTakenDown={onTakenDown} onRoomChange={onRoomChange} />
 			)}
 		</>
@@ -7258,6 +7269,144 @@ function AccountFlagPanel({ flag, navigate }: { flag: AccountFlag; navigate: Nav
 											authed: true,
 											method: 'PUT',
 											json: { accountId: row.accountId, [flag]: false },
+										})
+										await load()
+										return `@${row.username} is no longer ${noun}.`
+									})
+								}
+							>
+								Remove
+							</button>
+						</li>
+					))}
+				</ul>
+			)}
+		</section>
+	)
+}
+
+/** Copy for the two web-grantable staff roles shown in the Staff roles tab. */
+const STAFF_ROLE_LISTS = {
+	moderator: {
+		title: 'Moderators',
+		noun: 'a moderator',
+		about: 'Moderators can review reports, ban players and take down content.',
+	},
+	developer: {
+		title: 'Developers',
+		noun: 'a developer',
+		about:
+			'Developers inherit everything moderators can do, plus the developer-only tools (gifts, broadcasts, room delete). Only an admin can grant this role.',
+	},
+} as const
+
+/**
+ * Grant or revoke a staff ROLE (developer or moderator) on a player, via the `staff-role`
+ * endpoints. A developer sees this for `moderator`; the `developer` panel is rendered only for
+ * an admin (and the server re-checks `staff-role:grant-developer` either way). The Admin role
+ * is never here — it is CLI-only. Mirrors {@link AccountFlagPanel}, but resolves the username
+ * to an id for the add (the setter is keyed by account id) and lists via `?role=`.
+ */
+function StaffRolesPanel({
+	role,
+	navigate,
+}: {
+	role: 'developer' | 'moderator'
+	navigate: Navigate
+}) {
+	const { title, noun, about } = STAFF_ROLE_LISTS[role]
+	const [rows, setRows] = useState<FlaggedAccount[] | undefined>(undefined)
+	const [loadError, setLoadError] = useState('')
+	const [username, setUsername] = useState('')
+	const add = useAction()
+	const remove = useAction()
+
+	const load = useCallback(async () => {
+		try {
+			const res = await call<{ accounts: FlaggedAccount[] }>(
+				`/api/staff/staff-roles?role=${role}`,
+				{ authed: true }
+			)
+			setRows(res.accounts)
+			setLoadError('')
+		} catch (e) {
+			setLoadError(e instanceof Error ? e.message : String(e))
+		}
+	}, [role])
+
+	useEffect(() => {
+		setRows(undefined)
+		void load()
+	}, [load])
+
+	return (
+		<section className="card">
+			<h2>{title}</h2>
+			<p className="muted">{about}</p>
+			<form
+				onSubmit={(e) => {
+					e.preventDefault()
+					void add.run(async () => {
+						const id = await accountIdForUsername(username.trim())
+						const res = await call<{ username: string; changed: boolean }>(
+							`/api/staff/players/${id}/staff-role`,
+							{ authed: true, method: 'PUT', json: { role, granted: true } }
+						)
+						setUsername('')
+						await load()
+						return res.changed === false
+							? `@${res.username} is already ${noun}.`
+							: `@${res.username} is now ${noun}.`
+					})
+				}}
+			>
+				<label>
+					Username
+					<span className="staff-gift">
+						<input
+							type="text"
+							value={username}
+							autoComplete="off"
+							spellCheck={false}
+							required
+							onChange={(e) => setUsername(e.target.value)}
+						/>
+						<button type="submit" disabled={add.pending || username.trim() === ''}>
+							{add.pending ? 'Adding…' : 'Add'}
+						</button>
+					</span>
+				</label>
+				{add.error && <p className="error">{add.error}</p>}
+				{add.done && <p className="ok">{add.done}</p>}
+			</form>
+			{loadError && <p className="error">{loadError}</p>}
+			{remove.error && <p className="error">{remove.error}</p>}
+			{remove.done && <p className="ok">{remove.done}</p>}
+			{rows === undefined ? (
+				!loadError && <p className="muted">Loading…</p>
+			) : rows.length === 0 ? (
+				<p className="muted">Nobody yet.</p>
+			) : (
+				<ul className="studio-access-list">
+					{rows.map((row) => (
+						<li key={row.accountId} className="studio-access-row">
+							<span>
+								<Link to={`/user/${encodeURIComponent(row.username)}`} navigate={navigate}>
+									<strong>@{row.username}</strong>
+								</Link>
+								{row.displayName && row.displayName !== row.username ? (
+									<span className="muted"> · {row.displayName}</span>
+								) : null}
+							</span>
+							<button
+								type="button"
+								disabled={remove.pending}
+								onClick={() =>
+									void remove.run(async () => {
+										await call(`/api/staff/players/${row.accountId}/staff-role`, {
+											authed: true,
+											method: 'PUT',
+											json: { role, granted: false },
 										})
 										await load()
 										return `@${row.username} is no longer ${noun}.`

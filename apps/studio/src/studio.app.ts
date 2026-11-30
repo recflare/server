@@ -10,7 +10,8 @@ import {
 } from '@repo/domain'
 import { withDefaultCors, withNotFound, withOnError } from '@repo/hono-helpers'
 import {
-	isStaff,
+	can,
+	PERMISSIONS,
 	studioBuildValidationId,
 	validateAndGetAccountId,
 	validateAndGetRoles,
@@ -218,7 +219,7 @@ const app = new Hono<App>()
 			const account = await getAccount(c.env.DB, id)
 			roles = (await hasStudioAccess(c.env.DB, account, c.env.STUDIO_ROLLOUT)) ? ['betastudio'] : []
 		}
-		if (caller !== null && caller !== id && !isStaff(roles)) {
+		if (caller !== null && caller !== id && !(await can(roles, PERMISSIONS.STUDIO_GRANTS_VIEW))) {
 			// The SDK validates a registry against every owner of its room. Allow
 			// peers to inspect grants only when both currently manage the same room.
 			const shared = await c.env.DB.prepare(

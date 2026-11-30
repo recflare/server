@@ -396,11 +396,25 @@ async function authedId(c: Context<App>): Promise<number | null> {
 	return validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
 }
 
-/** Whether one account row holds a role. Absent/false both mean no role. */
-function holdsRole(account: Account, role: 'developer' | 'moderator' | 'screenshare'): boolean {
-	// Match the same staff override used when minting account tokens.
-	if (role === 'screenshare') return account.hasScreenshare === true
-	return (role === 'developer' ? account.isDeveloper : account.isModerator) === true
+/**
+ * Whether one account row holds a role, HIERARCHY-AWARE so a lookup agrees with the token the
+ * account would mint (see `accountRoles`): an admin reads as a developer and a moderator, a
+ * developer reads as a moderator. Absent/false all mean no role.
+ */
+function holdsRole(
+	account: Account,
+	role: 'admin' | 'developer' | 'moderator' | 'screenshare'
+): boolean {
+	switch (role) {
+		case 'screenshare':
+			return account.hasScreenshare === true
+		case 'admin':
+			return account.isAdmin === true
+		case 'developer':
+			return account.isAdmin === true || account.isDeveloper === true
+		case 'moderator':
+			return account.isAdmin === true || account.isDeveloper === true || account.isModerator === true
+	}
 }
 
 /**
@@ -411,7 +425,7 @@ function holdsRole(account: Account, role: 'developer' | 'moderator' | 'screensh
  */
 async function roleAnswer(
 	c: Context<App>,
-	role: 'developer' | 'moderator' | 'screenshare',
+	role: 'admin' | 'developer' | 'moderator' | 'screenshare',
 	id: string
 ) {
 	logger.info(`${role} role lookup`, { id })
@@ -434,7 +448,10 @@ async function roleAnswer(
  * against its own list. One round trip however many ids are named: `getAccountsByIds` splits
  * the read across statements when it exceeds D1's bound-parameter limit.
  */
-async function roleFilterAnswer(c: Context<App>, role: 'developer' | 'moderator' | 'screenshare') {
+async function roleFilterAnswer(
+	c: Context<App>,
+	role: 'admin' | 'developer' | 'moderator' | 'screenshare'
+) {
 	// `queries` and not `query`: the ids arrive as a REPEATED parameter, and `query` would
 	// collapse them to the first and silently answer about one player out of the set.
 	const asked = c.req.queries('id') ?? []
@@ -466,19 +483,24 @@ async function roleFilterAnswer(c: Context<App>, role: 'developer' | 'moderator'
  * caller resolves it (it costs a link read) so this stays a pure projection of the
  * account. `influencer` rides on `isInfluencer` (`runx admin grant-influencer`) and lives
  * only in the token — no `/role/*` lookup answers it. Order is stable so tokens are
- * deterministic: screenshare, developer, moderator, junior, betastudio, then influencer.
+ * deterministic: screenshare, admin, developer, moderator, junior, betastudio, then influencer.
  */
 function accountRoles(
 	account: Pick<
 		Account,
-		'isDeveloper' | 'isModerator' | 'isJunior' | 'isInfluencer' | 'hasScreenshare'
+		'isAdmin' | 'isDeveloper' | 'isModerator' | 'isJunior' | 'isInfluencer' | 'hasScreenshare'
 	> | null,
 	studio: boolean
 ): string[] {
 	const roles: string[] = account?.hasScreenshare === true ? ['screenshare'] : []
 	if (!account) return roles
-	if (account.isDeveloper) roles.push('developer')
-	if (account.isModerator) roles.push('moderator')
+	// Staff hierarchy, emitted as every inherited role so a token carries the full set it is
+	// entitled to: admin ⊃ developer ⊃ moderator (see `@repo/jwt`'s RBAC policy). This is why
+	// every existing `developer` gate keeps working for an admin, and why a developer now also
+	// carries `moderator`.
+	if (account.isAdmin) roles.push('admin')
+	if (account.isAdmin || account.isDeveloper) roles.push('developer')
+	if (account.isAdmin || account.isDeveloper || account.isModerator) roles.push('moderator')
 	if (account.isJunior) roles.push('junior')
 	if (studio) roles.push('betastudio')
 	if (account.isInfluencer) roles.push('influencer')
@@ -2581,6 +2603,17 @@ const app = new Hono<App>()
 	.post('/role/developer', describeRoute(roleFilter('developer', 'post')), (c) =>
 		roleFilterAnswer(c, 'developer')
 	)
+
+	// Admin role lookup, mirroring developer (bare boolean, 404 for unknown player). The top
+	// of the staff hierarchy; web-granting it is impossible, so it is operator-granted only
+	// (via `runx admin grant-admin`). It rides in the token's `role` claim, and — being
+	// hierarchy-aware — an admin also answers true to the developer and moderator lookups.
+	.get('/role/admin/:id', describeRoute(roleLookup('admin')), (c) =>
+		roleAnswer(c, 'admin', c.req.param('id'))
+	)
+
+	// The admin bulk form, kept in step with developer's and moderator's.
+	.get('/role/admin', describeRoute(roleFilter('admin')), (c) => roleFilterAnswer(c, 'admin'))
 
 	// Moderator role lookup, mirroring developer (bare boolean, 404 for unknown player).
 	// Operator-granted only (via `runx admin grant-moderator`); the flag also rides in

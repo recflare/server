@@ -1421,6 +1421,9 @@ importers:
 
   packages/jwt:
     dependencies:
+      '@rbac/rbac':
+        specifier: 3.0.0
+        version: 3.0.0
       '@repo/domain':
         specifier: workspace:*
         version: link:../domain
@@ -2892,6 +2895,10 @@ packages:
 
   '@poppinss/exception@1.2.2':
     resolution: {integrity: sha512-m7bpKCD4QMlFCjA/nKTs23fuvoVFoA83brRKmObCUNmi/9tVu8Ve3w4YQAnJu4q3Tjf5fr685HYIC/IA2zHRSg==}
+
+  '@rbac/rbac@3.0.0':
+    resolution: {integrity: sha512-slb8KtvslplfwUuBfy+IclH8kdUOEwTcL0tOZ9S8yl81cb0HqyYYQEhKkiaXzXmgbZwTnpZYF+OFRrzCFF6uyw==}
+    engines: {node: '>=22.12.0'}
 
   '@replit/codemirror-css-color-picker@6.3.0':
     resolution: {integrity: sha512-19biDANghUm7Fz7L1SNMIhK48tagaWuCOHj4oPPxc7hxPGkTVY2lU/jVZ8tsbTKQPVG7BO2CBDzs7CBwb20t4A==}
@@ -5958,6 +5965,10 @@ snapshots:
 
   '@poppinss/exception@1.2.2': {}
 
+  '@rbac/rbac@3.0.0':
+    dependencies:
+      zod: 3.25.76
+
   '@replit/codemirror-css-color-picker@6.3.0(@codemirror/language@6.12.4)(@codemirror/state@6.7.2)(@codemirror/view@6.43.10)':
     dependencies:
       '@codemirror/language': 6.12.4
@@ -6110,7 +6121,7 @@ snapshots:
       set-cookie-parser: 3.1.0
       vue: 3.5.42(typescript@6.0.3)
       yaml: 2.9.0
-      zod: 4.5.4
+      zod: 4.4.3
     transitivePeerDependencies:
       - '@vue/composition-api'
       - async-validator
@@ -6308,7 +6319,7 @@ snapshots:
       '@scalar/helpers': 0.11.2
       nanoid: 5.1.16
       type-fest: 5.9.0
-      zod: 4.5.4
+      zod: 4.4.3
 
   '@scalar/use-codemirror@0.14.15(typescript@6.0.3)':
     dependencies:

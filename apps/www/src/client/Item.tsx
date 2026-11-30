@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 
 import { COACH_ACCOUNT_ID } from '../../../api/src/custom-avatar-items-load'
-import { call, isAdmin, useAction, usernamesFor, where } from './api'
+import { call, isStaff, useAction, usernamesFor, where } from './api'
 
 import type { CustomAvatarItem } from '../../../api/src/custom-avatar-items-db'
 import type { SavedInvention } from '../../../api/src/inventions-db'
@@ -283,7 +283,7 @@ export function ItemPage({
 
 			{/* Staff only, and cosmetic: `api` checks the token's role on the delete itself.
 			    Not offered on a first-party (Coach) item, which `api` refuses to delete. */}
-			{isAdmin() && item.CreatorAccountId !== COACH_ACCOUNT_ID && (
+			{isStaff() && item.CreatorAccountId !== COACH_ACCOUNT_ID && (
 				<StaffDelete
 					noun="item"
 					name={item.Name}
@@ -465,7 +465,7 @@ export function InventionPage({
 			</section>
 
 			{/* Staff only, and cosmetic: `api` checks the token's role on the delete itself. */}
-			{isAdmin() && (
+			{isStaff() && (
 				<StaffDelete
 					noun="invention"
 					name={invention.Name}

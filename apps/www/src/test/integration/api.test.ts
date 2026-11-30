@@ -1158,6 +1158,12 @@ async function staffGet(path: string, accountId: number, roles: string[] = ['mod
 	})
 }
 
+/** The staff helpers as a developer: the admin page's endpoints are developer-only. */
+const devGet = (path: string, accountId: number, roles: string[] = ['developer']) =>
+	staffGet(path, accountId, roles)
+const devDelete = (path: string, accountId: number, roles: string[] = ['developer']) =>
+	staffDelete(path, accountId, roles)
+
 /** DELETE a staff endpoint as a moderator (or whatever `roles` names). */
 async function staffDelete(path: string, accountId: number, roles: string[] = ['moderator']) {
 	return SELF.fetch(`https://example.com${path}`, {
@@ -1227,6 +1233,14 @@ it('refuses every staff endpoint without a token, and without a staff role', asy
 		})
 		expect(res.status).toBe(403)
 	}
+
+	// Studio/screen-share access, curated lists and the sandbox are developer-only too: a
+	// moderator gets the moderation tools and nothing else.
+	expect((await staffGet('/api/staff/studio-access', 8101)).status).toBe(403)
+	expect((await staffPost('/api/staff/studio-access', 8101, { accountId: 1 })).status).toBe(403)
+	expect((await staffDelete('/api/staff/studio-access/1', 8101)).status).toBe(403)
+	expect((await staffGet('/api/staff/lists', 8101)).status).toBe(403)
+	expect((await staffGet('/api/staff/sandbox', 8101)).status).toBe(403)
 
 	// The gifts, the Plus grant, the role sweep and the supporter gift are narrower: a
 	// moderator is staff, but not a developer.
@@ -3756,20 +3770,20 @@ it('lets staff add, list, and remove studio upload access', async () => {
 	await updateAccount(env.DB, 8602, { username: 'OtherFan' })
 	await updateAccount(env.DB, 8110, { username: 'Moderator' })
 
-	expect((await staffPost('/api/staff/studio-access', 8110, {})).status).toBe(400)
-	expect((await staffPost('/api/staff/studio-access', 8110, { username: 'Nobody' })).status).toBe(
+	expect((await devPost('/api/staff/studio-access', 8110, {})).status).toBe(400)
+	expect((await devPost('/api/staff/studio-access', 8110, { username: 'Nobody' })).status).toBe(
 		404
 	)
 	expect(
 		(
-			await staffPost('/api/staff/studio-access', 8110, {
+			await devPost('/api/staff/studio-access', 8110, {
 				username: 'StudioFan',
 				accountId: 8602,
 			})
 		).status
 	).toBe(400)
 
-	const added = await staffPost('/api/staff/studio-access', 8110, { username: '@StudioFan' })
+	const added = await devPost('/api/staff/studio-access', 8110, { username: '@StudioFan' })
 	expect(added.status).toBe(200)
 	expect(await added.json()).toEqual({
 		accountId: 8601,
@@ -3778,7 +3792,7 @@ it('lets staff add, list, and remove studio upload access', async () => {
 		alreadyGranted: false,
 	})
 
-	const again = await staffPost('/api/staff/studio-access', 8110, { accountId: 8601 })
+	const again = await devPost('/api/staff/studio-access', 8110, { accountId: 8601 })
 	expect(again.status).toBe(200)
 	expect(await again.json()).toMatchObject({ accountId: 8601, alreadyGranted: true })
 
@@ -3787,7 +3801,7 @@ it('lets staff add, list, and remove studio upload access', async () => {
 	})
 	expect(await mine.json()).toMatchObject({ granted: true, avatar: false, screenshare: false })
 
-	const list = await staffGet('/api/staff/studio-access', 8110)
+	const list = await devGet('/api/staff/studio-access', 8110)
 	expect(list.status).toBe(200)
 	const body = (await list.json()) as { accounts: Array<{ accountId: number }> }
 	expect(body.accounts).toEqual([
@@ -3795,14 +3809,14 @@ it('lets staff add, list, and remove studio upload access', async () => {
 	])
 	expect((await getAccount(env.DB, 8601))?.hasStudio).toBe(true)
 
-	expect((await staffDelete('/api/staff/studio-access/nope', 8110)).status).toBe(400)
-	expect((await staffDelete('/api/staff/studio-access/8609', 8110)).status).toBe(404)
+	expect((await devDelete('/api/staff/studio-access/nope', 8110)).status).toBe(400)
+	expect((await devDelete('/api/staff/studio-access/8609', 8110)).status).toBe(404)
 
-	const removed = await staffDelete('/api/staff/studio-access/8601', 8110)
+	const removed = await devDelete('/api/staff/studio-access/8601', 8110)
 	expect(removed.status).toBe(200)
 	expect(await removed.json()).toEqual({ accountId: 8601, granted: false, removed: true })
 	expect((await getAccount(env.DB, 8601))?.hasStudio).toBe(false)
-	const repeat = await staffDelete('/api/staff/studio-access/8601', 8110)
+	const repeat = await devDelete('/api/staff/studio-access/8601', 8110)
 	expect(await repeat.json()).toEqual({ accountId: 8601, granted: false, removed: false })
 
 	const after = await SELF.fetch('https://example.com/api/studio-access', {
@@ -3833,7 +3847,7 @@ it('lets staff add, list, and remove studio upload access', async () => {
 it('lets staff opt themselves in and out of the sandbox pool, and only themselves', async () => {
 	await updateAccount(env.DB, 8120, { username: 'SandboxMod' })
 
-	const staffPut = (accountId: number, body: unknown, roles = ['moderator']) =>
+	const staffPut = (accountId: number, body: unknown, roles = ['developer']) =>
 		tokenFor(accountId, roles).then((token) =>
 			SELF.fetch('https://example.com/api/staff/sandbox', {
 				method: 'PUT',
@@ -3842,11 +3856,11 @@ it('lets staff opt themselves in and out of the sandbox pool, and only themselve
 			})
 		)
 
-	// Off until opted in, for a moderator and a developer alike.
-	let res = await staffGet('/api/staff/sandbox', 8120)
+	// Off until opted in.
+	let res = await devGet('/api/staff/sandbox', 8120)
 	expect(res.status).toBe(200)
 	expect(await res.json()).toEqual({ sandbox: false })
-	expect((await staffGet('/api/staff/sandbox', 8120, ['developer'])).status).toBe(200)
+	expect((await devGet('/api/staff/sandbox', 8120, ['developer'])).status).toBe(200)
 
 	// Not a boolean, not a body.
 	expect((await staffPut(8120, { sandbox: 'yes' })).status).toBe(400)
@@ -3856,7 +3870,7 @@ it('lets staff opt themselves in and out of the sandbox pool, and only themselve
 	expect(res.status).toBe(200)
 	expect(await res.json()).toEqual({ sandbox: true, changed: true })
 	expect((await getAccount(env.DB, 8120))?.isSandbox).toBe(true)
-	expect(await (await staffGet('/api/staff/sandbox', 8120)).json()).toEqual({ sandbox: true })
+	expect(await (await devGet('/api/staff/sandbox', 8120)).json()).toEqual({ sandbox: true })
 
 	// Idempotent: opting in again changes nothing and says so.
 	res = await staffPut(8120, { sandbox: true })
@@ -3970,6 +3984,69 @@ it('lets a developer list and set moderators, influencers and sandbox players, a
 	expect(audit?.n).toBe(3)
 })
 
+it('manages staff roles with per-role permissions: dev grants mod, admin grants dev, admin never web-granted', async () => {
+	await updateAccount(env.DB, 8140, { username: 'RoleTarget' })
+	const ADMIN = ['admin', 'developer', 'moderator']
+	const DEV = ['developer', 'moderator']
+	const MOD = ['moderator']
+	const rolePut = (body: unknown, roles: string[]) =>
+		tokenFor(8141, roles).then((token) =>
+			SELF.fetch('https://example.com/api/staff/players/8140/staff-role', {
+				method: 'PUT',
+				headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+		)
+
+	// Signed out is a 401; a moderator cannot see the roster or grant anything (route gate).
+	expect((await SELF.fetch('https://example.com/api/staff/staff-roles?role=moderator')).status).toBe(
+		401
+	)
+	expect((await staffGet('/api/staff/staff-roles?role=moderator', 8141, MOD)).status).toBe(403)
+	expect((await rolePut({ role: 'moderator', granted: true }, MOD)).status).toBe(403)
+
+	// A developer may view either roster and grant Moderator, but NOT Developer.
+	expect((await staffGet('/api/staff/staff-roles?role=developer', 8141, DEV)).status).toBe(200)
+	expect((await staffGet('/api/staff/staff-roles?role=nonsense', 8141, DEV)).status).toBe(400)
+	expect((await rolePut({ role: 'developer', granted: true }, DEV)).status).toBe(403)
+	expect((await rolePut({ role: 'admin', granted: true }, DEV)).status).toBe(403)
+	expect((await rolePut({ role: 'moderator', granted: 'yes' }, DEV)).status).toBe(400)
+
+	const grantedMod = await rolePut({ role: 'moderator', granted: true }, DEV)
+	expect(grantedMod.status).toBe(200)
+	expect(await grantedMod.json()).toEqual({
+		accountId: 8140,
+		username: 'RoleTarget',
+		role: 'moderator',
+		granted: true,
+		changed: true,
+	})
+	expect((await getAccount(env.DB, 8140))?.isModerator).toBe(true)
+
+	// An admin may grant Developer; Admin itself is always refused, even to an admin.
+	expect((await rolePut({ role: 'developer', granted: true }, ADMIN)).status).toBe(200)
+	expect((await getAccount(env.DB, 8140))?.isDeveloper).toBe(true)
+	expect((await rolePut({ role: 'admin', granted: true }, ADMIN)).status).toBe(403)
+	expect((await getAccount(env.DB, 8140))?.isAdmin).not.toBe(true)
+
+	// Unknown player is a 404 and creates no row.
+	const unknown = await tokenFor(8141, ADMIN).then((token) =>
+		SELF.fetch('https://example.com/api/staff/players/999998/staff-role', {
+			method: 'PUT',
+			headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+			body: JSON.stringify({ role: 'moderator', granted: true }),
+		})
+	)
+	expect(unknown.status).toBe(404)
+	expect(await getAccount(env.DB, 999998)).toBeNull()
+
+	// The grants are on the audit log as `set_staff_role`.
+	const audit = await env.DB.prepare(
+		"SELECT COUNT(*) AS n FROM audit_log WHERE action = 'set_staff_role'"
+	).first<{ n: number }>()
+	expect(audit?.n).toBeGreaterThanOrEqual(2)
+})
+
 it('manages Avatar Studio flags and screen sharing independently, with staff authorization', async () => {
 	await updateAccount(env.DB, 8611, { username: 'AvatarFan', hasStudio: true })
 	await updateAccount(env.DB, 8612, { username: 'ScreenFan' })
@@ -3991,36 +4068,36 @@ it('manages Avatar Studio flags and screen sharing independently, with staff aut
 		})
 		expect(deniedDelete.status).toBe(403)
 	}
-	expect((await staffPost(url, 8110, { accountId: 8611, kind: 'unknown' })).status).toBe(400)
-	expect((await staffGet(`${url}?kind=unknown`, 8110)).status).toBe(400)
-	expect((await staffDelete(`${url}/8611?kind=unknown`, 8110)).status).toBe(400)
-	expect((await staffPost(url, 8110, { accountId: 99999999, kind: 'avatar' })).status).toBe(404)
+	expect((await devPost(url, 8110, { accountId: 8611, kind: 'unknown' })).status).toBe(400)
+	expect((await devGet(`${url}?kind=unknown`, 8110)).status).toBe(400)
+	expect((await devDelete(`${url}/8611?kind=unknown`, 8110)).status).toBe(400)
+	expect((await devPost(url, 8110, { accountId: 99999999, kind: 'avatar' })).status).toBe(404)
 	await env.DB.prepare('INSERT INTO avatar_studio_access VALUES (?, ?, ?, ?)')
 		.bind(8611, 9, 'before', 'before')
 		.run()
-	expect((await staffPost(url, 8110, { username: '@AvatarFan', kind: 'avatar' })).status).toBe(200)
+	expect((await devPost(url, 8110, { username: '@AvatarFan', kind: 'avatar' })).status).toBe(200)
 	expect(await avatarStudioFlags(env.DB, 8611)).toBe(15)
-	const repeated = await staffPost(url, 8110, { accountId: 8611, kind: 'avatar' })
+	const repeated = await devPost(url, 8110, { accountId: 8611, kind: 'avatar' })
 	expect(await repeated.json()).toMatchObject({ alreadyGranted: true })
-	const avatarList = await staffGet(`${url}?kind=avatar`, 8110)
+	const avatarList = await devGet(`${url}?kind=avatar`, 8110)
 	expect(await avatarList.json()).toMatchObject({ accounts: [{ accountId: 8611, enabled: true }] })
 	expect((await getAccount(env.DB, 8611))?.hasScreenshare).toBeUndefined()
-	await staffDelete(`${url}/8611?kind=avatar`, 8110)
+	await devDelete(`${url}/8611?kind=avatar`, 8110)
 	expect(await avatarStudioFlags(env.DB, 8611)).toBe(8)
 	expect((await getAccount(env.DB, 8611))?.hasStudio).toBe(true)
-	expect((await staffPost(url, 8110, { username: 'ScreenFan', kind: 'screenshare' })).status).toBe(
+	expect((await devPost(url, 8110, { username: 'ScreenFan', kind: 'screenshare' })).status).toBe(
 		200
 	)
 	expect((await getAccount(env.DB, 8612))?.hasScreenshare).toBe(true)
-	const screenList = await staffGet(`${url}?kind=screenshare`, 8110)
+	const screenList = await devGet(`${url}?kind=screenshare`, 8110)
 	expect(await screenList.json()).toMatchObject({ accounts: [{ accountId: 8612, enabled: true }] })
 	const status = await SELF.fetch('https://example.com/api/studio-access', {
 		headers: { authorization: `Bearer ${await tokenFor(8612)}` },
 	})
 	expect(await status.json()).toMatchObject({ granted: false, avatar: false, screenshare: true })
-	await staffDelete(`${url}/8612?kind=screenshare`, 8110)
+	await devDelete(`${url}/8612?kind=screenshare`, 8110)
 	expect((await getAccount(env.DB, 8612))?.hasScreenshare).toBe(false)
-	expect(await (await staffGet(`${url}?kind=screenshare`, 8110)).json()).toEqual({ accounts: [] })
+	expect(await (await devGet(`${url}?kind=screenshare`, 8110)).json()).toEqual({ accounts: [] })
 	expect(await auditRows('grant_avatar_access', 8611)).toHaveLength(2)
 	expect(await auditRows('revoke_screenshare_access', 8612)).toHaveLength(1)
 })
@@ -4065,13 +4142,13 @@ it('grants and revokes each Avatar Studio feature without changing other permiss
 			headers: { authorization: `Bearer ${await tokenFor(8621)}` },
 		})
 		expect(deniedDelete.status).toBe(403)
-		expect((await staffPost(url, 8110, { username: '@FeatureFan', kind })).status).toBe(200)
+		expect((await devPost(url, 8110, { username: '@FeatureFan', kind })).status).toBe(200)
 		expected |= mask
 		expect(await avatarStudioFlags(env.DB, 8621)).toBe(expected)
-		const repeated = await staffPost(url, 8110, { accountId: 8621, kind })
+		const repeated = await devPost(url, 8110, { accountId: 8621, kind })
 		expect(await repeated.json()).toMatchObject({ alreadyGranted: true })
 		expect((await status())[kind]).toBe(true)
-		const list = await staffGet(`${url}?kind=${kind}`, 8110)
+		const list = await devGet(`${url}?kind=${kind}`, 8110)
 		expect(await list.json()).toMatchObject({
 			accounts: expect.arrayContaining([
 				expect.objectContaining({ accountId: 8621, enabled: true }),
@@ -4079,17 +4156,17 @@ it('grants and revokes each Avatar Studio feature without changing other permiss
 		})
 	}
 	for (const [kind, mask] of Object.entries(features)) {
-		expect((await staffDelete(`${url}/8621?kind=${kind}`, 8110)).status).toBe(200)
+		expect((await devDelete(`${url}/8621?kind=${kind}`, 8110)).status).toBe(200)
 		expected &= ~mask
 		expect(await avatarStudioFlags(env.DB, 8621)).toBe(expected)
 		expect((await status())[kind]).toBe(false)
 		for (const [otherKind, otherMask] of Object.entries(features)) {
 			expect((await status())[otherKind]).toBe((expected & otherMask) !== 0)
 		}
-		const list = await staffGet(`${url}?kind=${kind}`, 8110)
+		const list = await devGet(`${url}?kind=${kind}`, 8110)
 		const remaining = (await list.json()) as { accounts: Array<{ accountId: number }> }
 		expect(remaining.accounts.some((a) => a.accountId === 8621)).toBe(false)
-		const repeat = await staffDelete(`${url}/8621?kind=${kind}`, 8110)
+		const repeat = await devDelete(`${url}/8621?kind=${kind}`, 8110)
 		expect(await repeat.json()).toMatchObject({ removed: false })
 		expect(await auditRows(`grant_${kind}_access`, 8621)).toHaveLength(2)
 		expect(await auditRows(`revoke_${kind}_access`, 8621)).toHaveLength(2)
@@ -4114,7 +4191,7 @@ it('lets staff set a curated row, in order', async () => {
 			.bind(JSON.stringify({ RoomId: id, Name: name, CreatorAccountId: 8401, Accessibility: 1 }))
 			.run()
 	}
-	const put = async (slug: string, body: unknown, roles = ['moderator']) =>
+	const put = async (slug: string, body: unknown, roles = ['developer']) =>
 		SELF.fetch(`https://example.com/api/staff/lists/${slug}`, {
 			method: 'PUT',
 			headers: {
@@ -4125,11 +4202,11 @@ it('lets staff set a curated row, in order', async () => {
 		})
 
 	// Not staff: refused either way.
-	expect((await staffGet('/api/staff/lists', 8400, ['gameClient'])).status).toBe(403)
-	expect((await staffGet('/api/staff/lists/staffpicks', 8400, ['gameClient'])).status).toBe(403)
+	expect((await devGet('/api/staff/lists', 8400, ['gameClient'])).status).toBe(403)
+	expect((await devGet('/api/staff/lists/staffpicks', 8400, ['gameClient'])).status).toBe(403)
 	expect((await put('staffpicks', { roomIds: [97_301] }, ['gameClient'])).status).toBe(403)
 
-	const rows = await staffGet('/api/staff/lists', 8400)
+	const rows = await devGet('/api/staff/lists', 8400)
 	expect(await rows.json()).toEqual({
 		rows: [
 			{ slug: 'staffpicks', title: 'Featured This Week' },
@@ -4138,10 +4215,10 @@ it('lets staff set a curated row, in order', async () => {
 	})
 
 	// Only a registered row is editable — not just any list name.
-	expect((await staffGet('/api/staff/lists/__SavedForLater_Rooms', 8400)).status).toBe(404)
+	expect((await devGet('/api/staff/lists/__SavedForLater_Rooms', 8400)).status).toBe(404)
 	expect((await put('__SavedForLater_Rooms', { roomIds: [97_301] })).status).toBe(404)
 
-	const empty = await staffGet('/api/staff/lists/staffpicks', 8400)
+	const empty = await devGet('/api/staff/lists/staffpicks', 8400)
 	expect(await empty.json()).toEqual({ rooms: [] })
 
 	// An unknown room is refused, and nothing is written.
