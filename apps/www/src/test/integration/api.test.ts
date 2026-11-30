@@ -208,6 +208,7 @@ it('advertises signup and where the other workers live', async () => {
 			cdn: 'https://cdn.rec.example.com',
 			storage: 'https://storage.rec.example.com',
 			studio: 'https://studio.rec.example.com',
+			ai: 'https://ai.rec.example.com',
 		},
 	})
 })
@@ -4178,6 +4179,37 @@ it('lets staff set a curated row, in order', async () => {
 
 // A player's profile showcase: up to five public rooms they CREATED, set from the account
 // page and read back by the game (and the page) from `rooms`' `GET /showcase/:playerId`.
+it('lets a player turn Roomie on and back off', async () => {
+	const roomie = async (accountId: number | null, body?: unknown) =>
+		SELF.fetch('https://example.com/api/account/roomie', {
+			method: body === undefined ? 'GET' : 'PUT',
+			headers: {
+				...(accountId === null ? {} : { authorization: `Bearer ${await tokenFor(accountId)}` }),
+				'content-type': 'application/json',
+			},
+			body: body === undefined ? undefined : JSON.stringify(body),
+		})
+	const stored = () =>
+		env.RECFLARE_PLAYER_SETTINGS.get<Record<string, string>>('player:8460', 'json')
+
+	expect((await roomie(null)).status).toBe(401)
+	expect((await roomie(null, { enabled: false })).status).toBe(401)
+	expect((await roomie(8460, { enabled: 'false' })).status).toBe(400)
+
+	// Off until turned on, and reading it stores nothing.
+	expect(await (await roomie(8460)).json()).toEqual({ enabled: false })
+	expect(await stored()).toBeNull()
+
+	// The switch merges into the player's settings, leaving the game's own alone.
+	await env.RECFLARE_PLAYER_SETTINGS.put('player:8460', JSON.stringify({ 'Recroom.OOBE': '77' }))
+	expect(await (await roomie(8460, { enabled: true })).json()).toEqual({ enabled: true })
+	expect(await stored()).toEqual({ 'Recroom.OOBE': '77', 'Recflare.Roomie.Enabled': 'true' })
+	expect(await (await roomie(8460)).json()).toEqual({ enabled: true })
+
+	expect(await (await roomie(8460, { enabled: false })).json()).toEqual({ enabled: false })
+	expect(await (await roomie(8460)).json()).toEqual({ enabled: false })
+})
+
 it('lets a player set their own room showcase', async () => {
 	for (const room of [
 		{ RoomId: 97_401, Name: 'MineA', CreatorAccountId: 8450, Accessibility: 1 },

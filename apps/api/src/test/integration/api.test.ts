@@ -442,18 +442,41 @@ describe('public endpoints', () => {
 		}
 	})
 
-	test('GET /api/gameconfigs/v1/all enables only the 2026 Roomie companion', async () => {
-		for (const version of ['20260323.14', '20250718.01']) {
+	test('GET /api/gameconfigs/v1/all enables Roomie only for a player who turned it on', async () => {
+		const configsFor = async (accountId: string, version: string) => {
 			const res = await exports.default.fetch(`${ORIGIN}/api/gameconfigs/v1/all`, {
-				headers: await bearer('42', undefined, version),
+				headers: await bearer(accountId, undefined, version),
 			})
 			expect(res.status).toBe(200)
 			const entries = (await res.json()) as Array<{ Key: string; Value: string }>
-			const configs = Object.fromEntries(entries.map((entry) => [entry.Key, entry.Value]))
-			expect(configs['RoomieAI.System.Enabled']).toBe(version === '20260323.14' ? 'true' : 'False')
-			expect(configs['RoomieAI.SupportNoAIMode']).toBe('true')
-			expect(configs['RoomieAI.SupportLowEnergyMode']).toBe('true')
 			expect(entries.filter((entry) => entry.Key === 'RoomieAI.System.Enabled')).toHaveLength(1)
+			return Object.fromEntries(entries.map((entry) => [entry.Key, entry.Value]))
+		}
+		await env.RECFLARE_PLAYER_SETTINGS.put(
+			'player:4301',
+			JSON.stringify({ 'Recroom.OOBE': '77', 'Recflare.Roomie.Enabled': 'true' })
+		)
+		await env.RECFLARE_PLAYER_SETTINGS.put(
+			'player:4302',
+			JSON.stringify({ 'Recflare.Roomie.Enabled': 'false' })
+		)
+		// Any point release of the one Roomie build, and both fallback gates either way.
+		for (const version of ['20260323', '20260323.01', '20260323.14']) {
+			const on = await configsFor('4301', version)
+			expect(on['RoomieAI.System.Enabled'], version).toBe('true')
+			expect(on['RoomieAI.SupportNoAIMode']).toBe('true')
+			expect(on['RoomieAI.SupportLowEnergyMode']).toBe('true')
+			// Turned off, or never touched the switch (no settings at all): no Roomie.
+			for (const accountId of ['4302', '4303']) {
+				const off = await configsFor(accountId, version)
+				expect(off['RoomieAI.System.Enabled'], version).toBe('False')
+				expect(off['RoomieAI.SupportNoAIMode']).toBe('true')
+				expect(off['RoomieAI.SupportLowEnergyMode']).toBe('true')
+			}
+		}
+		// Every other build has no Roomie, whatever its player's setting.
+		for (const version of ['20250718.01', '20250424.01', '20231207']) {
+			expect((await configsFor('4301', version))['RoomieAI.System.Enabled'], version).toBe('False')
 		}
 	})
 
@@ -10513,7 +10536,8 @@ describe('player events', () => {
 		})
 		const id = event.PlayerEventId
 		expect(event.BroadcastingRoomInstanceId).toBeNull()
-		const broadcast = (body: unknown, sub = '42') => post('/api/playerevents/v1/broadcast', body, sub)
+		const broadcast = (body: unknown, sub = '42') =>
+			post('/api/playerevents/v1/broadcast', body, sub)
 
 		// Tachyon's report (`match` POST /tachyon/broadcast) is what writes this row; with it
 		// in place a start answers at once, in the v2 write envelope, with the instance set.
@@ -10546,7 +10570,9 @@ describe('player events', () => {
 		const blob = await env.DB.prepare('SELECT data FROM event WHERE id = ?1')
 			.bind(id)
 			.first<{ data: string }>()
-		expect(Object.hasOwn(JSON.parse(blob!.data) as object, 'BroadcastingRoomInstanceId')).toBe(false)
+		expect(Object.hasOwn(JSON.parse(blob!.data) as object, 'BroadcastingRoomInstanceId')).toBe(
+			false
+		)
 		expect(
 			((await (await get(`/api/playerevents/v1/${id}`)).json()) as PlayerEvent)
 				.BroadcastingRoomInstanceId
@@ -10555,9 +10581,13 @@ describe('player events', () => {
 		// Once the room server reports the stop, a stop answers with no instance.
 		await env.DB.prepare('DELETE FROM event_broadcast WHERE event_id = ?1').bind(id).run()
 		res = await broadcast({ PlayerEventId: id, BroadcastRoomInstanceId: null })
-		expect(((await res.json()) as PlayerEventResult).PlayerEvent.BroadcastingRoomInstanceId).toBeNull()
+		expect(
+			((await res.json()) as PlayerEventResult).PlayerEvent.BroadcastingRoomInstanceId
+		).toBeNull()
 		res = await broadcast({ PlayerEventId: id })
-		expect(((await res.json()) as PlayerEventResult).PlayerEvent.BroadcastingRoomInstanceId).toBeNull()
+		expect(
+			((await res.json()) as PlayerEventResult).PlayerEvent.BroadcastingRoomInstanceId
+		).toBeNull()
 
 		// Creator only; a bad body, an unknown event and no token are refused.
 		expect((await broadcast({ PlayerEventId: id }, '43')).status).toBe(403)
