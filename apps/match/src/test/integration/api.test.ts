@@ -3144,6 +3144,31 @@ describe('auth-gated endpoints', () => {
 		expect(instance!.isFull).toBe(false)
 		expect(Number.isNaN(Date.parse(instance!.createdAt))).toBe(false)
 
+		// Staff hold `rooms:moderate`, so a moderator with no role on the room may list it,
+		// and so may a developer, who inherits it. An unknown room is still a 404 for them.
+		for (const roles of [['moderator'], ['developer', 'moderator']]) {
+			const staff = await exports.default.fetch(`${ORIGIN}/room/3/instances`, {
+				headers: await bearer('999', undefined, roles),
+			})
+			expect(staff.status).toBe(200)
+			expect(((await staff.json()) as unknown[]).length).toBe(instances.length)
+		}
+		expect(
+			(
+				await exports.default.fetch(`${ORIGIN}/room/99999/instances`, {
+					headers: await bearer('999', undefined, ['moderator']),
+				})
+			).status
+		).toBe(404)
+		// A non-staff role grants nothing.
+		expect(
+			(
+				await exports.default.fetch(`${ORIGIN}/room/3/instances`, {
+					headers: await bearer('999', undefined, ['influencer']),
+				})
+			).status
+		).toBe(403)
+
 		// The co-owner (account 43, Role 30) may view the instances too.
 		const coOwner = await exports.default.fetch(`${ORIGIN}/room/3/instances`, {
 			headers: await bearer('43'),
