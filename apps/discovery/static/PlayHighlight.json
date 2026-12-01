@@ -21,15 +21,7 @@
     "sectionSubType": "Rooms_Featured",
     "source": "CarouselEndpoint",
     "sourceMetadata": "staffpicks",
-    "displayMetadata": "{\"DisplayTitle\":\"Staff Picks\",\"supportsDedupe\":\"false\",\"numRows\":\"1\",\"sizePerPlatform\":\"all=highlight_scale_150\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
-  },
-  {
-    "id": "Rooms_RRO_PlayHighlight",
-    "sectionType": 0,
-    "sectionSubType": "Rooms_RRO",
-    "source": "Hot",
-    "sourceMetadata": "rro",
-    "displayMetadata": "{\"DisplayTitle\":\"Rec Room Originals\",\"supportsDedupe\":\"false\",\"numRows\":\"1\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
+    "displayMetadata": "{\"DisplayTitle\":\"Staff Picks\",\"supportsDedupe\":\"false\",\"numRows\":\"2\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
   },
   {
     "id": "Rooms_MostPopular",
@@ -37,7 +29,7 @@
     "sectionSubType": "Rooms_MostPopular",
     "source": "Hot",
     "sourceMetadata": null,
-    "displayMetadata": "{\"DisplayTitle\":\"Trending\",\"supportsDedupe\":\"true\",\"numRows\":\"1\"}"
+    "displayMetadata": "{\"DisplayTitle\":\"Popular\",\"supportsDedupe\":\"true\",\"numRows\":\"1\"}"
   },
   {
     "id": "Events_CreatorWorkshops_New_Users",
@@ -54,13 +46,5 @@
     "source": "PlayerCreatedRooms",
     "sourceMetadata": "2",
     "displayMetadata": "{\"DisplayTitle\":\"Featured Creator\", \"descriptionText\":\"Making moments you can play again and again!\",\"itemCount\":\"4\", \"unsupportedPlatforms\":[\"Switch\"]}"
-  },
-  {
-    "id": "Rooms_WeLove",
-    "sectionType": 0,
-    "sectionSubType": "Rooms_WeLove",
-    "source": "CarouselEndpoint",
-    "sourceMetadata": "inkshowcase",
-    "displayMetadata": "{\"DisplayTitle\":\"Rooms We Love\",\"supportsDedupe\":\"false\",\"numRows\":\"1\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
   }
 ]

@@ -4257,7 +4257,7 @@ it('grants and revokes each Avatar Studio feature without changing other permiss
 })
 
 // The hand-curated discovery rows are the Coach's lists of rooms that `lists` serves for
-// `/algorithmiclists/:slug` (`staffpicks`, `inkshowcase`). Staff replace one whole, in order.
+// `/algorithmiclists/:slug` (`supporterpicks`, `staffpicks`, `inkshowcase`). Staff replace one whole, in order.
 it('lets staff set a curated row, in order', async () => {
 	for (const [id, name] of [
 		[97_301, 'PickOne'],
@@ -4285,8 +4285,9 @@ it('lets staff set a curated row, in order', async () => {
 	const rows = await devGet('/api/staff/lists', 8400)
 	expect(await rows.json()).toEqual({
 		rows: [
+			{ slug: 'supporterpicks', title: 'Supporter Showcase' },
 			{ slug: 'staffpicks', title: 'Featured This Week' },
-			{ slug: 'inkshowcase', title: 'Rooms We Love' },
+			{ slug: 'inkshowcase', title: 'Ink Showcase' },
 		],
 	})
 

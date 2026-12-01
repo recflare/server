@@ -16,6 +16,30 @@
 		"displayMetadata": "{\"DisplayTitle\":\"I'm Feeling Lucky\",\"unsupportedPlatforms\":[\"Switch\",\"Pico\",\"Oculus\"], \"unsupportedInteractionCategories\":[\"VR\"]}"
 	},
 	{
+		"id": "Rooms_SupporterShowcase_PlayShowcase",
+		"sectionType": 0,
+		"sectionSubType": "Rooms_Featured",
+		"source": "CarouselEndpoint",
+		"sourceMetadata": "supporterpicks",
+		"displayMetadata": "{\"DisplayTitle\":\"Supporter Showcase\",\"supportsDedupe\":\"false\",\"numRows\":\"2\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
+	},
+	{
+		"id": "Rooms_InkShowcase_PlayShowcase",
+		"sectionType": 0,
+		"sectionSubType": "Rooms_WeLove",
+		"source": "CarouselEndpoint",
+		"sourceMetadata": "inkshowcase",
+		"displayMetadata": "{\"DisplayTitle\":\"Ink Showcase\",\"supportsDedupe\":\"false\",\"numRows\":\"2\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
+	},
+	{
+		"id": "Rooms_RRO_PlayOriginals",
+		"sectionType": 0,
+		"sectionSubType": "Rooms_RRO",
+		"source": "Hot",
+		"sourceMetadata": "rro",
+		"displayMetadata": "{\"DisplayTitle\":\"Originals\",\"supportsDedupe\":\"false\",\"numRows\":\"3\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
+	},
+	{
 		"id": "Rooms_ContinuePlaying_PlayLibrary",
 		"sectionType": 0,
 		"sectionSubType": "Rooms_ContinuePlaying",

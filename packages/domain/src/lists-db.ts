@@ -207,8 +207,9 @@ export async function addPlayerListItem(
  * `title` is the row's `DisplayTitle` in the discovery captures, for the editor only.
  */
 export const CURATED_ROWS = {
+	supporterpicks: { name: 'supporterpicks', title: 'Supporter Showcase' },
 	staffpicks: { name: 'staffpicks', title: 'Featured This Week' },
-	inkshowcase: { name: 'inkshowcase', title: 'Rooms We Love' },
+	inkshowcase: { name: 'inkshowcase', title: 'Ink Showcase' },
 } as const satisfies Record<string, { name: string; title: string }>
 
 export type CuratedRowSlug = keyof typeof CURATED_ROWS

@@ -2186,7 +2186,7 @@ export async function setStaffRoleHandler(c: Context<App>) {
 
 /**
  * The hand-curated discovery rows (`CURATED_ROWS` in `@repo/domain`: "Featured This Week"
- * is `staffpicks`, "Rooms We Love" is `inkshowcase`). Each is the Coach's list of rooms that
+ * is `staffpicks`, "Ink Showcase" is `inkshowcase`). Each is the Coach's list of rooms that
  * `lists` serves for `/algorithmiclists/:slug` in stored order. The game has no way to edit
  * them, so staff do it from `/admin`.
  */

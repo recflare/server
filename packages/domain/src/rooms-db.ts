@@ -4296,9 +4296,7 @@ export async function getRecentlyUpdatedRooms(
 	skip: number,
 	take: number
 ): Promise<{ Results: Room[]; TotalResults: number }> {
-	const { results } = await db
-		.prepare(LISTABLE_STUB_SCAN)
-		.all<RoomRow>()
+	const { results } = await db.prepare(LISTABLE_STUB_SCAN).all<RoomRow>()
 	const rooms = parseAll(results).filter((r) => isListable(r) && isPlayerMade(r))
 
 	const published = await lastPublishedAtByRoom(db)
@@ -4328,9 +4326,7 @@ export async function getNewRooms(
 	skip: number,
 	take: number
 ): Promise<{ Results: Room[]; TotalResults: number }> {
-	const { results } = await db
-		.prepare(LISTABLE_STUB_SCAN)
-		.all<RoomRow>()
+	const { results } = await db.prepare(LISTABLE_STUB_SCAN).all<RoomRow>()
 	const rooms = parseAll(results)
 		.filter((r) => isListable(r) && isPlayerMade(r))
 		.sort((a, b) => createdAt(b) - createdAt(a) || roomIdOf(b) - roomIdOf(a))
@@ -4354,9 +4350,7 @@ export async function getRecommendedRooms(
 	skip: number,
 	take: number
 ): Promise<Room[]> {
-	const { results } = await db
-		.prepare(LISTABLE_STUB_SCAN)
-		.all<RoomRow>()
+	const { results } = await db.prepare(LISTABLE_STUB_SCAN).all<RoomRow>()
 	const page = parseAll(results)
 		.filter(isListable)
 		.sort((a, b) => hotScore(b) - hotScore(a) || roomIdOf(a) - roomIdOf(b))
@@ -4385,9 +4379,7 @@ export async function getTrendingRooms(
 	// Nobody anywhere: nothing can be trending, and the room table needn't be read at all.
 	if (players.size === 0) return { Results: [], TotalResults: 0 }
 
-	const { results } = await db
-		.prepare(LISTABLE_STUB_SCAN)
-		.all<RoomRow>()
+	const { results } = await db.prepare(LISTABLE_STUB_SCAN).all<RoomRow>()
 	const playerCount = (r: Room): number => players.get(roomIdOf(r)) ?? 0
 	const rooms = parseAll(results)
 		.filter((r) => isListable(r) && playerCount(r) > 0)
@@ -4436,9 +4428,7 @@ export const FEATURED_ROOM_LIMIT = 10
  * same handful of rooms forever and make the shuffle cosmetic.
  */
 export async function getFeaturedRooms(db: D1Database): Promise<FeaturedRoomGroup> {
-	const { results } = await db
-		.prepare(LISTABLE_STUB_SCAN)
-		.all<RoomRow>()
+	const { results } = await db.prepare(LISTABLE_STUB_SCAN).all<RoomRow>()
 	const candidates = parseAll(results).filter(isListable)
 	// Fisher–Yates shuffle so the feed varies between requests.
 	for (let i = candidates.length - 1; i > 0; i--) {

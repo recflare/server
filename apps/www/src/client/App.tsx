@@ -4649,7 +4649,7 @@ function AdminTabs({ account, navigate }: { account: SelfAccount; navigate: Navi
 					{ id: 'video', label: 'Video upload', render: () => <VideoUploadForm /> },
 				]
 			: []),
-		// The hand-curated discovery rows ("Featured This Week", "Rooms We Love", …).
+		// The hand-curated discovery rows ("Featured This Week", "Ink Showcase", …).
 		{ id: 'lists', label: 'Curated lists', render: () => <CuratedListsPanel /> },
 		// Staff role management: one roster, one role per person. A developer can add or remove
 		// moderators; only an admin can make or change a developer (the server enforces

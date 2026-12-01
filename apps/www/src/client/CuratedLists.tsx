@@ -4,7 +4,7 @@ import { call, useAction, where } from './api'
 
 /**
  * The `/admin` "Curated lists" tab: the hand-curated discovery rows (`CURATED_ROWS` in
- * `@repo/domain` — "Featured This Week" is `staffpicks`, "Rooms We Love" is `inkshowcase`)
+ * `@repo/domain` — "Featured This Week" is `staffpicks`, "Ink Showcase" is `inkshowcase`)
  * that `lists` serves for `/algorithmiclists/:slug`, in the order each row shows them. Pick a
  * row, edit it locally, and Save replaces the whole list (`PUT /api/staff/lists/:slug`), so
  * add, remove and reorder are one write. Staff only — the admin page is hidden otherwise,

@@ -104,7 +104,11 @@ export const DiscoverySection = z.object({
 				'embedded JSON *string* the client parses itself — not an object. Its booleans and ' +
 				'numbers are quoted in most sections and bare in some; both forms are live in the ' +
 				'captures, so the client evidently takes either. `null` where a section is drawn ' +
-				'however its type says (several store and play-highlight sections).'
+				'however its type says (several store and play-highlight sections). ' +
+				'`sizePerPlatform` scales a row’s tiles as `<platform>=<size>`: empty is the standard ' +
+				'size, and `all=highlight_scale_150` is the enlarged hero row (what Staff Picks on ' +
+				'`PlayHighlight` used, and `Rooms_FeaturedThisWeek` on `CommunityBoard` still does); ' +
+				'the gameconfigs also carry a `highlight_scale_75`.'
 		),
 })
 

@@ -226,7 +226,7 @@ describe('GET /sections/bulk', () => {
 	it('is also reachable through the page-source route, unfiltered', async () => {
 		const res = await SELF.fetch('https://discovery.example.com/sections/pagesource/sections')
 		expect(res.status).toBe(200)
-		expect((await res.json()) as Section[]).toHaveLength(14)
+		expect((await res.json()) as Section[]).toHaveLength(17)
 	})
 
 	// The response is a SUBSET of the file, so it must never be answered with the file's
