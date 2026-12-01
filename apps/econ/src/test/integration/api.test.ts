@@ -2003,6 +2003,86 @@ describe('econ endpoints', () => {
 	})
 
 	// Room 2511 is seeded as account 1's, with account 2 as co-owner.
+	describe('room earnings distribution', () => {
+		const URL_BASE = `${ORIGIN}/api/roomEarningsDistributions/v1/earningsDistribution`
+		const read = async (roomId: string, headers?: Record<string, string>) =>
+			exports.default.fetch(`${URL_BASE}/${roomId}`, { headers })
+
+		test('GET is gated to the room’s creator or a co-owner', async () => {
+			expect((await read('2511')).status).toBe(401)
+			expect((await read('2511', await bearer('999'))).status).toBe(403)
+
+			for (const bad of ['99999', 'nope']) {
+				const res = await read(bad, await bearer('1'))
+				expect(res.status).toBe(200)
+				expect(await res.json()).toEqual({
+					Value: null,
+					Success: false,
+					Error: 'Room not found',
+					error_id: null,
+				})
+			}
+		})
+
+		test('GET answers the empty distribution, then what the room blob stores', async () => {
+			const empty = {
+				Value: {
+					RoomId: 2511,
+					EarningsDistributionMapping: {},
+					EarningsDistributionMethod: 0,
+					ShouldDistributeToRoomBalance: false,
+					RoomBalanceTokenLimit: 0,
+				},
+				Success: true,
+				Error: null,
+				error_id: null,
+			}
+			// The creator and a co-owner both read it.
+			for (const sub of ['1', '2']) {
+				const res = await read('2511', await bearer(sub))
+				expect(res.status).toBe(200)
+				expect(await res.json()).toEqual(empty)
+			}
+
+			await env.DB.prepare(
+				"UPDATE room SET data = json_set(data, '$.earningsDistribution', json(?1)) WHERE room_id = 2511"
+			)
+				.bind(
+					JSON.stringify({
+						EarningsDistributionMapping: { '1': 60, '205': 40 },
+						EarningsDistributionMethod: 1,
+						ShouldDistributeToRoomBalance: false,
+						RoomBalanceTokenLimit: 0,
+					})
+				)
+				.run()
+			expect(await (await read('2511', await bearer('1'))).json()).toEqual({
+				...empty,
+				Value: {
+					...empty.Value,
+					EarningsDistributionMapping: { '1': 60, '205': 40 },
+					EarningsDistributionMethod: 1,
+				},
+			})
+		})
+
+		test('POST is a stub: auth-gated, stores nothing', async () => {
+			expect((await exports.default.fetch(URL_BASE, { method: 'POST' })).status).toBe(401)
+			const res = await exports.default.fetch(URL_BASE, {
+				method: 'POST',
+				headers: await bearer('1'),
+			})
+			expect(res.status).toBe(200)
+			expect(await res.json()).toEqual({
+				Value: null,
+				Success: false,
+				Error: 'Not implemented',
+				error_id: null,
+			})
+		})
+	})
+
+	// Room 2511 is seeded as account 1's, with account 2 as co-owner.
 	describe('room currencies', () => {
 		type RoomCurrency = {
 			CurrencyId: string
@@ -9393,6 +9473,7 @@ describe('econ endpoints', () => {
 			'GET /api/makerai/checkfreetrialeligibility',
 			'GET /api/objectives/v1/cleargroup',
 			'GET /api/objectives/v1/myprogress',
+			'GET /api/roomEarningsDistributions/v1/earningsDistribution/{roomId}',
 			'GET /api/roomconsumables/v1/roomConsumable/room/{roomId}',
 			'GET /api/roomconsumables/v1/roomConsumable/room/{roomId}/me',
 			'GET /api/roomcurrencies/v1/currencies',
@@ -9444,6 +9525,7 @@ describe('econ endpoints', () => {
 			'POST /api/objectives/v1/cleargroup',
 			'POST /api/objectives/v1/updateobjective',
 			'POST /api/roomCurrencies/v2/purchase',
+			'POST /api/roomEarningsDistributions/v1/earningsDistribution',
 			'POST /api/roomconsumables/v1/roomConsumable/awardBulk',
 			'POST /api/roomcurrencies/v1/awardCurrency/bulk',
 			'POST /api/roomcurrencies/v1/createCurrency',

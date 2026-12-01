@@ -22,8 +22,8 @@ import { chunkForBinds } from './d1-binds'
 import { Accessibility, Role } from './enums'
 import { getShowcasedRoomIds } from './lists-db'
 import { readPlayerSettings } from './player-settings-kv'
-import { activeBoostsSql, ROOM_BOOST_SCHEMA_DDL } from './room-boosts-db'
 import { countPlayersByRoom } from './presence-db'
+import { activeBoostsSql, ROOM_BOOST_SCHEMA_DDL } from './room-boosts-db'
 import { resyncInstanceCapacity } from './room-instance-db'
 import { isStudioBundleFilename } from './studio-unity-assets'
 import { bakedUnityAssets, listUnityAssetBuilds } from './unity-assets-db'
@@ -466,6 +466,67 @@ export async function getRoomCoOwnerIds(db: D1Database, roomId: number): Promise
 		if (role.AccountId > 0 && MANAGE_ROLES.has(role.Role)) ids.add(role.AccountId)
 	}
 	return [...ids].sort((a, b) => a - b)
+}
+
+/**
+ * How a room splits what it earns between accounts — the client's
+ * `RoomEarningsDistributionDTO` minus its `RoomId`, which the serving route adds.
+ * `EarningsDistributionMapping` is account id → percentage share.
+ */
+export interface RoomEarningsDistribution {
+	EarningsDistributionMapping: Record<string, number>
+	EarningsDistributionMethod: number
+	ShouldDistributeToRoomBalance: boolean
+	RoomBalanceTokenLimit: number
+}
+
+/**
+ * Read a room's earnings distribution off its blob (`earningsDistribution`). A room that has
+ * never had one set reads as the empty distribution the live server answers for such a room:
+ * no mapping, method 0, nothing routed to the room balance. Every key is always present.
+ */
+export function roomEarningsDistribution(room: Room): RoomEarningsDistribution {
+	const stored =
+		room.earningsDistribution !== null && typeof room.earningsDistribution === 'object'
+			? (room.earningsDistribution as Partial<RoomEarningsDistribution>)
+			: {}
+	const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+	const mapping: Record<string, number> = {}
+	const raw = stored.EarningsDistributionMapping
+	if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+		for (const [accountId, share] of Object.entries(raw)) {
+			if (typeof share === 'number' && Number.isFinite(share)) mapping[accountId] = share
+		}
+	}
+	return {
+		EarningsDistributionMapping: mapping,
+		EarningsDistributionMethod: num(stored.EarningsDistributionMethod),
+		ShouldDistributeToRoomBalance: stored.ShouldDistributeToRoomBalance === true,
+		RoomBalanceTokenLimit: num(stored.RoomBalanceTokenLimit),
+	}
+}
+
+/**
+ * A room's earnings distribution, with whether this account may manage the room — one blob
+ * read for both, like {@link canManageRoomById}, for the `econ` route that serves it to the
+ * room's owners. Null when there is no such room.
+ */
+export async function getRoomEarningsDistribution(
+	db: D1Database,
+	roomId: number,
+	accountId: number
+): Promise<{ canManage: boolean; distribution: RoomEarningsDistribution } | null> {
+	const room = parseOne(
+		await db
+			.prepare(`SELECT ${ROOM_COLUMNS} FROM room WHERE room_id = ?1`)
+			.bind(roomId)
+			.first<RoomRow>()
+	)
+	if (!room) return null
+	return {
+		canManage: canManageRoom(room, accountId),
+		distribution: roomEarningsDistribution(room),
+	}
 }
 
 /**

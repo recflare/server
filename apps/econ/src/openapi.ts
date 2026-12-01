@@ -759,6 +759,30 @@ export const RoomCurrencyEnvelope = z.object({
 	error_id: z.null().describe('Always null. Present as a key, and lowercase'),
 })
 
+/**
+ * `GET /api/roomEarningsDistributions/v1/earningsDistribution/{roomId}` — how a room splits
+ * what it earns, in the same mixed-case envelope as {@link RoomCurrencyEnvelope}. A room
+ * with nothing set answers `Success: true` with an empty mapping and method 0, not a null
+ * `Value`.
+ */
+export const RoomEarningsDistributionEnvelope = z.object({
+	Value: z
+		.object({
+			RoomId: z.int(),
+			EarningsDistributionMapping: z
+				.record(z.string(), z.number())
+				.describe('Account id → percentage share, e.g. `{ "1": 60, "205": 40 }`'),
+			EarningsDistributionMethod: z.int().describe('0 when nothing is set'),
+			ShouldDistributeToRoomBalance: z.boolean(),
+			RoomBalanceTokenLimit: z.int(),
+		})
+		.nullable()
+		.describe('The distribution, or null on a failure'),
+	Success: z.boolean(),
+	Error: z.string().nullable().describe('Null on success; the failure message otherwise'),
+	error_id: z.null().describe('Always null. Present as a key, and lowercase'),
+})
+
 /** `POST /api/roomcurrencies/v1/createCurrency` — form-encoded. */
 export const CreateRoomCurrencyRequest = z.object({
 	RoomId: z.string().describe('The room the currency belongs to'),

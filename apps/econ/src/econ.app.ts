@@ -16,6 +16,7 @@ import {
 	getPlayerIdsInRoom,
 	getPresence,
 	getRoomBoostCount,
+	getRoomEarningsDistribution,
 	grantInvention,
 	levelReward,
 	levelsReached,
@@ -79,9 +80,9 @@ import { claimChallengeGift, getChallengeStatuses, recordChallengeProgress } fro
 import { buildRotation, rotationMapId, withWeeklyGift } from './challenge-rotation'
 import {
 	consumeConsumable,
-	getOwnedConsumableDesc,
 	countConsumable,
 	getConsumables,
+	getOwnedConsumableDesc,
 	grantConsumable,
 } from './consumables-db'
 import { grantDiscordRoleGifts } from './discord-role-gift'
@@ -175,6 +176,7 @@ import {
 	RoomCurrencyPurchaseOfferDto,
 	RoomCurrencyPurchaseOfferEnvelope,
 	RoomCurrencyPurchaseOffersDto,
+	RoomEarningsDistributionEnvelope,
 	RoomEconConfig,
 	RoomInventoryItemDto,
 	RoomInventoryItemEnvelope,
@@ -478,6 +480,10 @@ const MAX_KEYS_PER_ROOM = 50
  */
 const MAX_KEY_PRICE_TOKENS = 1000
 const MAX_KEY_PRICE_ROOM_CURRENCY = 1_000_000_000
+
+/** The earnings-distribution refusals. The wording is ours: no refusal has been observed. */
+const EARNINGS_DISTRIBUTION_NOT_FOUND = 'Room not found'
+const EARNINGS_DISTRIBUTION_NOT_IMPLEMENTED = 'Not implemented'
 
 /**
  * The envelope the create endpoint answers in: `{ Value, Success, Error, error_id }`.
@@ -4697,6 +4703,90 @@ const app = new Hono<App>({ strict: false })
 		}
 	)
 
+	// How a room splits what it earns between accounts. Auth-gated (401) and gated to the
+	// room's creator or a co-owner (403): it names who is paid and how much. Stored on the
+	// room blob as `earningsDistribution`; a room with none answers the empty distribution.
+	.get(
+		'/api/roomEarningsDistributions/v1/earningsDistribution/:roomId',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'A room’s earnings distribution',
+			description: [
+				'How the room splits what it earns: `EarningsDistributionMapping` is account id →',
+				'percentage share. A room that has never set one answers `Success: true` with an',
+				'empty mapping and `EarningsDistributionMethod` 0 — never a null `Value`.',
+				'',
+				'Gated to the room’s CREATOR or a CO-OWNER; a valid token from anyone else is a',
+				'403. An unknown or unusable `roomId` is a 200 carrying `Success: false` and a null',
+				'`Value`, like the other room-economy envelopes.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room whose distribution to read',
+					schema: { type: 'string' },
+				},
+			],
+			responses: {
+				200: json(
+					RoomEarningsDistributionEnvelope,
+					'The distribution, or a rejection with `Success: false`'
+				),
+				401: UNAUTHORIZED_RESPONSE,
+				403: { description: 'Not the room’s creator or a co-owner (empty body)' },
+			},
+		}),
+		async (c) => {
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+
+			const envelope = (value: object | null, error?: string) =>
+				c.json({ Value: value, Success: error === undefined, Error: error ?? null, error_id: null })
+
+			const param = c.req.param('roomId')
+			const roomId = /^\d+$/.test(param) ? Number(param) : Number.NaN
+			const found = Number.isSafeInteger(roomId)
+				? await getRoomEarningsDistribution(c.env.DB, roomId, accountId)
+				: null
+			if (found === null) return envelope(null, EARNINGS_DISTRIBUTION_NOT_FOUND)
+			if (!found.canManage) return c.body(null, 403)
+			return envelope({ RoomId: roomId, ...found.distribution })
+		}
+	)
+
+	// STUB. Sets a room's earnings distribution — the request and response shapes have not
+	// been captured yet, so this stores nothing and says so (`Success: false`) rather than
+	// letting the client show a split that was never saved.
+	.post(
+		'/api/roomEarningsDistributions/v1/earningsDistribution',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Set a room’s earnings distribution (stub)',
+			description: [
+				'NOT IMPLEMENTED. Auth-gated, stores nothing, and answers the room-economy',
+				'envelope with `Success: false` — the real request and response shapes are still to',
+				'be captured from the client.',
+			].join('\n'),
+			security: AUTHED,
+			responses: {
+				200: json(RoomEarningsDistributionEnvelope, 'Always a rejection, for now'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			if ((await authedId(c)) === null) return unauthorized(c)
+			return c.json({
+				Value: null,
+				Success: false,
+				Error: EARNINGS_DISTRIBUTION_NOT_IMPLEMENTED,
+				error_id: null,
+			})
+		}
+	)
+
 	// Mint a custom currency for a room. Auth-gated (401) and gated to the room's creator or
 	// a co-owner (403) — the same owner-level check the `rooms` worker applies to its own
 	// room-admin writes, reading the same room blob.
@@ -6838,7 +6928,12 @@ const app = new Hono<App>({ strict: false })
 		async (c) => {
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
-			type ConsumeBody = { Id?: unknown; DeltaCount?: unknown; RequestId?: unknown; RoomId?: unknown }
+			type ConsumeBody = {
+				Id?: unknown
+				DeltaCount?: unknown
+				RequestId?: unknown
+				RoomId?: unknown
+			}
 			const body = await c.req.json<ConsumeBody>().catch(() => ({}) as ConsumeBody)
 			const consumableId = typeof body.Id === 'number' ? body.Id : Number.NaN
 			const delta = typeof body.DeltaCount === 'number' ? body.DeltaCount : 1
