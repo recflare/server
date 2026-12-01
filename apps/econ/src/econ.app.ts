@@ -79,9 +79,9 @@ import { claimChallengeGift, getChallengeStatuses, recordChallengeProgress } fro
 import { buildRotation, rotationMapId, withWeeklyGift } from './challenge-rotation'
 import {
 	consumeConsumable,
-	getOwnedConsumableDesc,
 	countConsumable,
 	getConsumables,
+	getOwnedConsumableDesc,
 	grantConsumable,
 } from './consumables-db'
 import { grantDiscordRoleGifts } from './discord-role-gift'
@@ -187,6 +187,8 @@ import {
 	RRPlusSignUpBonus,
 	SaveOutfitRequest,
 	SaveOutfitV4Response,
+	SendFreeGiftsRequest,
+	SendFreeGiftsResponse,
 	SubscriptionResponse,
 	SupportedInfluencerResponse,
 	SupportInfluencerBody,
@@ -6838,7 +6840,12 @@ const app = new Hono<App>({ strict: false })
 		async (c) => {
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
-			type ConsumeBody = { Id?: unknown; DeltaCount?: unknown; RequestId?: unknown; RoomId?: unknown }
+			type ConsumeBody = {
+				Id?: unknown
+				DeltaCount?: unknown
+				RequestId?: unknown
+				RoomId?: unknown
+			}
 			const body = await c.req.json<ConsumeBody>().catch(() => ({}) as ConsumeBody)
 			const consumableId = typeof body.Id === 'number' ? body.Id : Number.NaN
 			const delta = typeof body.DeltaCount === 'number' ? body.DeltaCount : 1
@@ -6979,6 +6986,76 @@ const app = new Hono<App>({ strict: false })
 					)
 				: 0
 			return c.json([{ CurrencyType: currencyType, Platform: ALL_PLATFORMS, Balance: amount }])
+		}
+	)
+
+	// Friend-o-tron sends JSON and decodes RecNetResult, not a recipient-id array.
+	// Its formatter reads Success, Error and error_id (verified on 20260323.14).
+	.post(
+		'/api/freegifts/v1/sendmultiple',
+		describeRoute({
+			tags: ['Gifts'],
+			summary: 'Send Friend-o-tron free gifts',
+			description:
+				'Grants a cheese pizza and gift box to each distinct recipient, including self-gifts. Daily availability remains controlled by the client. Inventory and boxes are committed atomically before recipients are notified.',
+			security: AUTHED,
+			requestBody: jsonBody(
+				SendFreeGiftsRequest,
+				'Recipients, optional note and Friend-o-tron context'
+			),
+			responses: {
+				200: json(SendFreeGiftsResponse, 'The gifts were stored'),
+				400: json(ErrorResponse, 'Invalid request'),
+				401: UNAUTHORIZED_RESPONSE,
+				404: json(ErrorResponse, 'Recipient not found'),
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const parsed = SendFreeGiftsRequest.safeParse(await c.req.json().catch(() => null))
+			if (!parsed.success) return c.json({ error: 'Invalid free gift request' }, 400)
+			const recipients = [...new Set(parsed.data.ToPlayerIds)]
+			for (const recipient of recipients) {
+				if ((await getAccount(c.env.DB, recipient)) === null)
+					return c.json({ error: 'Recipient not found' }, 404)
+			}
+
+			const message = censorSwears(parsed.data.Message ?? '')
+			const drop: StoreGiftDrop = {
+				...toGameRewardDrop(0),
+				FriendlyName: 'Cheese Pizza',
+				ConsumableItemDesc: '5hIAZ9wg5EyG1cILf4FS2A',
+				Context: 1300,
+			}
+			// Daily availability is controlled by the client's original local preferences.
+			// Commit inventory and boxes together, without a second server calendar gate.
+			const statements: D1PreparedStatement[] = []
+			for (const recipient of recipients) {
+				const content = toGiftContent(drop, message, 1, 0, 0, id, 1300)
+				const createdAt = new Date().toISOString()
+				statements.push(
+					c.env.DB.prepare(
+						`INSERT INTO consumable(account_id,consumable_item_desc,count,created_at)
+				 VALUES (?1,?2,1,?3)`
+					).bind(recipient, drop.ConsumableItemDesc, createdAt)
+				)
+				statements.push(
+					c.env.DB.prepare(
+						`INSERT INTO received_gift(account_id,data,created_at)
+				 SELECT ?1,json_set(?2,'$.ConsumableMappingId',last_insert_rowid(),
+				 '$.ConsumablePreExistingCount',(SELECT COALESCE(SUM(count),0)-1 FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4)),?3
+				 RETURNING id`
+					).bind(recipient, JSON.stringify(content), createdAt, drop.ConsumableItemDesc)
+				)
+			}
+			const results = await c.env.DB.batch<{ id: number }>(statements)
+
+			for (const [index, recipient] of recipients.entries()) {
+				const giftId = results[1 + index * 2]!.results[0]!.id
+				await pushGiftReceived(c, recipient, { id: giftId, drop }, message, id, 1300)
+			}
+			return c.json({ Success: true, Error: null, error_id: null })
 		}
 	)
 
