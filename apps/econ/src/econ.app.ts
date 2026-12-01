@@ -90,6 +90,7 @@ import {
 } from './consumables-db'
 import { grantDiscordRoleGifts } from './discord-role-gift'
 import { getEquipment, grantEquipment, setEquipmentFavorited } from './equipment-db'
+import { releaseFreeGift, reserveFreeGift } from './free-gift-rate-limit'
 import {
 	getOwnedCustomAvatarItems,
 	grantCustomAvatarItem,
@@ -7217,7 +7218,7 @@ const app = new Hono<App>({ strict: false })
 			tags: ['Gifts'],
 			summary: 'Send Friend-o-tron free gifts',
 			description:
-				'Grants a cheese pizza and gift box to each distinct recipient, including self-gifts. The client controls daily UI availability; the server also enforces a rolling 24-hour cooldown per sender. Inventory and boxes are committed atomically before recipients are notified.',
+				'Grants a cheese pizza and gift box to each distinct recipient, including self-gifts. The client controls daily UI availability; a best-effort edge-cache limit allows one send per account every 24 hours (cache eviction or another data center can reset it). Inventory and boxes are committed atomically before recipients are notified.',
 			security: AUTHED,
 			requestBody: jsonBody(
 				SendFreeGiftsRequest,
@@ -7245,9 +7246,6 @@ const app = new Hono<App>({ strict: false })
 					return c.json({ error: 'Recipient not found' }, 404)
 			}
 
-			const now = Date.now()
-			const cooldownMs = 24 * 60 * 60 * 1000
-			const requestId = crypto.randomUUID()
 			const message = censorSwears(parsed.data.Message ?? '')
 			const drop: StoreGiftDrop = {
 				...toGameRewardDrop(0),
@@ -7255,55 +7253,9 @@ const app = new Hono<App>({ strict: false })
 				ConsumableItemDesc: '5hIAZ9wg5EyG1cILf4FS2A',
 				Context: 1300,
 			}
-			// Reserve the cooldown and grant every recipient in one transaction. A rejected
-			// concurrent request writes nothing; a failed grant rolls the cooldown back.
-			const statements: D1PreparedStatement[] = [
-				c.env.DB.prepare(
-					`INSERT INTO free_gift_rate_limit(account_id,last_sent_at,request_id) VALUES(?1,?2,?3)
-				 ON CONFLICT(account_id) DO UPDATE SET last_sent_at=excluded.last_sent_at, request_id=excluded.request_id
-				 WHERE free_gift_rate_limit.last_sent_at <= ?4 RETURNING account_id`
-				).bind(id, now, requestId, now - cooldownMs),
-			]
-			for (const recipient of recipients) {
-				const content = toGiftContent(drop, message, 1, 0, 0, id, 1300)
-				const createdAt = new Date().toISOString()
-				statements.push(
-					c.env.DB.prepare(
-						`INSERT INTO consumable(account_id,consumable_item_desc,count,created_at)
-				 SELECT ?1,?2,1,?3 WHERE EXISTS (SELECT 1 FROM free_gift_rate_limit WHERE account_id=?4 AND request_id=?5)`
-					).bind(recipient, drop.ConsumableItemDesc, createdAt, id, requestId)
-				)
-				statements.push(
-					c.env.DB.prepare(
-						`INSERT INTO received_gift(account_id,data,created_at)
-				 SELECT ?1,json_set(?2,'$.ConsumableMappingId',last_insert_rowid(),
-				 '$.ConsumablePreExistingCount',(SELECT COALESCE(SUM(count),0)-1 FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4)),?3
-				 WHERE EXISTS (SELECT 1 FROM free_gift_rate_limit WHERE account_id=?5 AND request_id=?6)
-				 RETURNING id`
-					).bind(
-						recipient,
-						JSON.stringify(content),
-						createdAt,
-						drop.ConsumableItemDesc,
-						id,
-						requestId
-					)
-				)
-			}
-			const results = await c.env.DB.batch<{ id: number }>(statements)
-
-			if (results[0]!.results.length === 0) {
-				const limit = await c.env.DB.prepare(
-					'SELECT last_sent_at FROM free_gift_rate_limit WHERE account_id=?1'
-				)
-					.bind(id)
-					.first<{ last_sent_at: number }>()
-				c.header(
-					'Retry-After',
-					String(
-						Math.max(1, Math.ceil(((limit?.last_sent_at ?? now) + cooldownMs - Date.now()) / 1000))
-					)
-				)
+			const retryAfter = await reserveFreeGift(id, c.req.url)
+			if (retryAfter > 0) {
+				c.header('Retry-After', String(retryAfter))
 				return c.json(
 					{
 						Success: false,
@@ -7313,8 +7265,32 @@ const app = new Hono<App>({ strict: false })
 					429
 				)
 			}
+			const statements: D1PreparedStatement[] = []
+			for (const recipient of recipients) {
+				const content = toGiftContent(drop, message, 1, 0, 0, id, 1300)
+				const createdAt = new Date().toISOString()
+				statements.push(
+					c.env.DB.prepare(
+						'INSERT INTO consumable(account_id,consumable_item_desc,count,created_at) VALUES(?1,?2,1,?3)'
+					).bind(recipient, drop.ConsumableItemDesc, createdAt)
+				)
+				statements.push(
+					c.env.DB.prepare(
+						`INSERT INTO received_gift(account_id,data,created_at)
+					 SELECT ?1,json_set(?2,'$.ConsumableMappingId',last_insert_rowid(),
+					 '$.ConsumablePreExistingCount',(SELECT COALESCE(SUM(count),0)-1 FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4)),?3 RETURNING id`
+					).bind(recipient, JSON.stringify(content), createdAt, drop.ConsumableItemDesc)
+				)
+			}
+			let results: Array<D1Result<{ id: number }>>
+			try {
+				results = await c.env.DB.batch<{ id: number }>(statements)
+			} catch (error) {
+				await releaseFreeGift(id, c.req.url)
+				throw error
+			}
 			for (const [index, recipient] of recipients.entries()) {
-				const giftId = results[2 + index * 2]!.results[0]!.id
+				const giftId = results[1 + index * 2]!.results[0]!.id
 				await pushGiftReceived(c, recipient, { id: giftId, drop }, message, id, 1300)
 			}
 			return c.json({ Success: true, Error: null, error_id: null })
