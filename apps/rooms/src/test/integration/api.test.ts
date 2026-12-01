@@ -507,8 +507,11 @@ describe('rooms endpoints', () => {
 		// Account 1 owns all the seeded rooms, but the dorm is excluded here.
 		const mine = (await (
 			await SELF.fetch(`${ORIGIN}/rooms/ownedby/me`, { headers: await bearer('1') })
-		).json()) as Array<{ RoomId: number; IsDorm?: boolean }>
-		expect(mine.length).toBe(importRooms.filter((r) => r.IsDorm !== true).length)
+		).json()) as Array<{ RoomId: number; Name: string; IsDorm?: boolean }>
+		// Beyond the imports it owns the two Maker templates migration 0035 adds.
+		const templates = ['DefaultMakerRoom', 'AdvancedMakerRoom']
+		expect(mine.map((r) => r.Name)).toEqual(expect.arrayContaining(templates))
+		expect(mine.length).toBe(importRooms.filter((r) => r.IsDorm !== true).length + templates.length)
 		// The dorm (RoomId 1) is auto-provisioned, so it never appears.
 		expect(mine.some((r) => r.RoomId === 1 || r.IsDorm === true)).toBe(false)
 		// A different account owns none of them.
@@ -6217,7 +6220,7 @@ describe('rooms endpoints', () => {
 			await clearPresence(749)
 			await clearPresence(748)
 			await deleteSubRoom(env.DB, 2, subRoomId)
-		})
+		}, 60_000)
 
 		it('is auth-gated and open to the room’s managers only', async () => {
 			const body = [

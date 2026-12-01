@@ -111,6 +111,12 @@ interface ReportRow {
 	 */
 	image_name?: string | null
 	/**
+	 * The reported chat message, joined on by `www` (the row stores only `chat_message_id`).
+	 * `text` is the message as `chat` stored it — after the profanity mask. Null for a report
+	 * that isn't against a message, or one whose message is gone.
+	 */
+	chat_message?: { text: string; time_sent: string; chat_thread_id: number } | null
+	/**
 	 * Whether `details` is markdown — true only for a report the AI moderation bot filed
 	 * (`AI_MODERATION_ID`, decided by `www`). Served on the single-report read alone.
 	 */
@@ -223,25 +229,42 @@ const categoryLabel = (id: number): string => CATEGORY_LABEL[id] ?? `Category ${
 /** How many reports one page of search results holds. */
 const PAGE_SIZE = 25
 
+const whenFormat = new Intl.DateTimeFormat(undefined, {
+	year: 'numeric',
+	month: 'short',
+	day: 'numeric',
+	hour: 'numeric',
+	minute: '2-digit',
+	timeZoneName: 'short',
+})
+
+const dayFormat = new Intl.DateTimeFormat(undefined, {
+	year: 'numeric',
+	month: 'short',
+	day: 'numeric',
+})
+
 /**
- * A date as a moderator reads it — ISO 8601 in UTC, to the minute (`2026-09-25T13:04Z`).
- * Not local time: the moderators are in different countries, and a ban that expires
- * "01:04 PM" means a different instant to each of them and a different date on either
- * side of midnight. One unambiguous spelling, the same on every screen.
+ * A date as a moderator reads it — in THEIR OWN time zone and locale, to the minute, with
+ * the zone spelled out (`Dec 1, 2026, 7:20 PM EST`). This was ISO 8601 in UTC, which is
+ * unambiguous but left every moderator doing the arithmetic to learn when a ban ends for
+ * them. The zone label is what keeps it unambiguous now that the moderators, who are in
+ * different countries, each see a different wall-clock time for the same instant: a time
+ * pasted into chat still says which clock it was read from.
  */
 function when(iso: string | null): string {
 	if (iso === null) return '—'
 	const parsed = Date.parse(iso)
 	if (Number.isNaN(parsed)) return iso
-	return new Date(parsed).toISOString().slice(0, 16) + 'Z'
+	return whenFormat.format(parsed)
 }
 
-/** Just the UTC date (`2026-09-25`) — for tables, where the full time is on the view page. */
+/** Just the local date (`Dec 1, 2026`) — for tables, where the full time is on the view page. */
 function day(iso: string | null): string {
 	if (iso === null) return '—'
 	const parsed = Date.parse(iso)
 	if (Number.isNaN(parsed)) return iso
-	return new Date(parsed).toISOString().slice(0, 10)
+	return dayFormat.format(parsed)
 }
 
 /**
@@ -257,6 +280,36 @@ const expiryLabel = (report: ReportRow): string =>
  * otherwise looks identical to. A standing ban is never "lifted": a re-ban clears the pair.
  */
 const banLifted = (report: ReportRow): boolean => report.banned !== 1 && report.unbanned_at !== null
+
+/**
+ * A standing ban's badge with the moderator who handed it down — "Permanent by @mod". The
+ * who is what a second moderator needs before lifting or extending it: the question goes to
+ * the colleague who made the call. A ban from before `banned_by_player_id` was recorded
+ * (0020) names nobody, and shows the badge alone.
+ */
+function StandingBan({
+	report,
+	names,
+	navigate,
+}: {
+	report: ReportRow
+	names: Map<number, PublicAccount>
+	navigate?: (to: string) => void
+}) {
+	return (
+		<>
+			<span className="badge mod-banned">{expiryLabel(report)}</span>
+			{report.banned_by_player_id !== null && (
+				<>
+					{' '}
+					<span className="muted">
+						by <PlayerName id={report.banned_by_player_id} names={names} navigate={navigate} />
+					</span>
+				</>
+			)}
+		</>
+	)
+}
 
 /**
  * "(lifted) by X" — shown wherever a lifted ban would otherwise pass for a clean report.
@@ -998,12 +1051,14 @@ function ReportSearch({
 	if (sinceDays > 0) {
 		params.set('from', new Date(Date.now() - sinceDays * 24 * 60 * 60 * 1000).toISOString())
 	}
-	// A date input gives a bare `YYYY-MM-DD`, so the window is sent as local midnights,
-	// which is what the moderator meant by it. `to` is EXCLUSIVE on the server, so the day
-	// typed there is included only by pushing the bound to the next midnight.
-	if (applied.from !== '') params.set('from', new Date(applied.from).toISOString())
+	// A date input gives a bare `YYYY-MM-DD`, and the window is sent as LOCAL midnights,
+	// matching the local dates the table shows. The `T00:00` is what makes it local: a bare
+	// date parses as UTC midnight, which files a late-evening report under the wrong day.
+	// `to` is EXCLUSIVE on the server, so the day typed there is included only by pushing
+	// the bound to the next midnight.
+	if (applied.from !== '') params.set('from', new Date(`${applied.from}T00:00`).toISOString())
 	if (applied.to !== '') {
-		const to = new Date(applied.to)
+		const to = new Date(`${applied.to}T00:00`)
 		to.setDate(to.getDate() + 1)
 		params.set('to', to.toISOString())
 	}
@@ -1017,6 +1072,7 @@ function ReportSearch({
 		reports.flatMap((r) => [
 			r.reported_player_id,
 			r.reporter_player_id,
+			r.banned_by_player_id ?? 0,
 			r.unbanned_by_player_id ?? 0,
 		])
 	)
@@ -1266,7 +1322,7 @@ function ReportTable({
 							</td>
 							<td>
 								{report.banned === 1 ? (
-									<span className="badge mod-banned">{expiryLabel(report)}</span>
+									<StandingBan report={report} names={names} />
 								) : banLifted(report) ? (
 									<LiftedBan report={report} names={names} />
 								) : (
@@ -1305,10 +1361,14 @@ function ReportTable({
  * mid-way renders as broken markup.
  */
 function DetailsPreview({ report }: { report: ReportRow }) {
-	if (!report.details) return <span className="muted">none given</span>
+	// A chat report's evidence is the message, not the reporter's note (usually absent), so
+	// the message leads — quoted, to tell the reported player's words from the reporter's.
+	const message = report.chat_message ? `“${report.chat_message.text}”` : null
+	const text = [message, report.details].filter(Boolean).join(' — ')
+	if (text === '') return <span className="muted">none given</span>
 	return (
-		<span className="mod-details-line" title={report.details}>
-			{report.details}
+		<span className="mod-details-line" title={text}>
+			{text}
 		</span>
 	)
 }
@@ -1432,7 +1492,12 @@ function ReportDetail({
 				<dt>Ban</dt>
 				<dd>
 					{report.banned === 1 ? (
-						<span className="badge mod-banned">{expiryLabel(report)}</span>
+						<>
+							<StandingBan report={report} names={names} navigate={navigate} />
+							{report.banned_at !== null && (
+								<span className="muted"> on {when(report.banned_at)}</span>
+							)}
+						</>
 					) : banLifted(report) ? (
 						<LiftedBan report={report} names={names} navigate={navigate} />
 					) : (
@@ -1440,6 +1505,26 @@ function ReportDetail({
 					)}
 				</dd>
 			</dl>
+
+			{report.chat_message_id !== null && (
+				<>
+					<h3>Reported message</h3>
+					{/* Plain text, never markdown or markup: these are the reported player's own
+					    words. As stored, which is after chat's profanity mask. */}
+					{report.chat_message ? (
+						<>
+							<blockquote className="mod-chat-message">{report.chat_message.text}</blockquote>
+							<p className="muted">
+								Sent {when(report.chat_message.time_sent)} in chat thread #
+								{report.chat_message.chat_thread_id} (message #{report.chat_message_id}). Shown as
+								stored, with any filtered words already masked.
+							</p>
+						</>
+					) : (
+						<p className="muted">Message #{report.chat_message_id} no longer exists.</p>
+					)}
+				</>
+			)}
 
 			<h3>Details</h3>
 			{/* Markdown only for the AI moderation bot's reports; a player's details are plain
@@ -1644,6 +1729,7 @@ function PlayerHistory({
 	const names = useNames([
 		playerId,
 		...reports.map((r) => r.reporter_player_id),
+		...reports.map((r) => r.banned_by_player_id ?? 0),
 		...reports.map((r) => r.unbanned_by_player_id ?? 0),
 		...warnings.map((w) => w.moderator_player_id),
 		data?.blockedBy?.bannedAccountId ?? 0,

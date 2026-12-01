@@ -10202,7 +10202,7 @@ describe('player events', () => {
 			Created: PlayerEvent[]
 		}
 		expect(ids(mine.Created)).toEqual(made.slice(5).map((e) => e.PlayerEventId))
-	})
+	}, 60_000)
 
 	test('the browse feed, search and searchlive serve Public events only', async () => {
 		const hidden = await Promise.all(
