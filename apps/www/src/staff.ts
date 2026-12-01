@@ -2044,46 +2044,73 @@ export async function setAccountFlagsHandler(c: Context<App>) {
 }
 
 /**
- * Staff role management — who may make other staff. The two web-grantable roles map to their
- * account flag and to the permission a caller needs to grant them: a developer may grant
- * Moderator (`staff-role:grant-moderator`), an admin may also grant Developer
+ * Staff role management — who may make other staff. An account holds ONE staff role, its
+ * highest: the hierarchy is admin ⊃ developer ⊃ moderator, and `auth` stamps every inherited
+ * role into the token, so the lower flags under a higher one mean nothing. The panel therefore
+ * treats the role as a single value and writes the flags exclusively.
+ *
+ * The same hierarchy decides who may assign what: a developer may grant or revoke Moderator
+ * (`staff-role:grant-moderator`), an admin may also grant or revoke Developer
  * (`staff-role:grant-developer`). The Admin role is never here — it is minted only by an
- * operator with `runx admin grant-admin`, so there is no web path to escalate to it.
+ * operator with `runx admin grant-admin`, so there is no web path to it, and no web path to
+ * change an admin either.
  */
-const STAFF_ROLE_FLAG = { developer: 'isDeveloper', moderator: 'isModerator' } as const
-type StaffRoleName = keyof typeof STAFF_ROLE_FLAG
-const STAFF_ROLE_PERMISSION: Record<StaffRoleName, Permission> = {
+const STAFF_ROLE_PERMISSION = {
 	developer: PERMISSIONS.GRANT_DEVELOPER,
 	moderator: PERMISSIONS.GRANT_MODERATOR,
+} as const satisfies Record<string, Permission>
+type GrantableStaffRole = keyof typeof STAFF_ROLE_PERMISSION
+type StaffRoleName = 'admin' | GrantableStaffRole
+/** Highest first: the order the roster lists them in. */
+const STAFF_ROLE_ORDER: readonly StaffRoleName[] = ['admin', 'developer', 'moderator']
+
+/** The account's one staff role — the highest flag it carries — or null for a player. */
+function staffRoleOf(
+	account: Pick<Account, 'isAdmin' | 'isDeveloper' | 'isModerator'>
+): StaffRoleName | null {
+	if (account.isAdmin === true) return 'admin'
+	if (account.isDeveloper === true) return 'developer'
+	if (account.isModerator === true) return 'moderator'
+	return null
 }
 
 /**
- * The accounts holding one web-grantable staff role, named by `?role=developer|moderator` —
- * one list per role, lowest id first. Gated at the route by `staff-role:grant-moderator`, so a
- * developer (who can grant Moderator) or an admin may view either list; viewing is harmless.
+ * Everyone on staff, one row per account with its single role, highest role first and lowest
+ * id within a role. Admins are listed (they are staff) though nothing here can change them.
+ * Gated at the route by `staff-role:grant-moderator`, so a developer or an admin may read it.
  */
 export async function listStaffRolesHandler(c: Context<App>) {
-	const role = c.req.query('role')
-	if (role !== 'developer' && role !== 'moderator') {
-		return c.json({ error: 'Expected ?role=developer or ?role=moderator' }, 400)
-	}
-	const accounts = await listFlaggedAccounts(c.env.DB, STAFF_ROLE_FLAG[role])
-	return c.json({
-		role,
-		accounts: accounts.map((a) => ({
+	const lists = await Promise.all(
+		(['isAdmin', 'isDeveloper', 'isModerator'] as const).map((flag) =>
+			listFlaggedAccounts(c.env.DB, flag)
+		)
+	)
+	const byId = new Map<number, Account>()
+	for (const account of lists.flat()) byId.set(account.accountId, account)
+	const accounts = [...byId.values()]
+		.map((a) => ({
 			accountId: a.accountId,
 			username: a.username,
 			displayName: a.displayName,
-		})),
-	})
+			profileImage: a.profileImage,
+			role: staffRoleOf(a) as StaffRoleName,
+		}))
+		.sort(
+			(x, y) =>
+				STAFF_ROLE_ORDER.indexOf(x.role) - STAFF_ROLE_ORDER.indexOf(y.role) ||
+				x.accountId - y.accountId
+		)
+	return c.json({ accounts })
 }
 
 /**
- * Grant or revoke a web-grantable staff role on a player. The caller must hold the permission
- * for the SPECIFIC role in the body — a developer setting `developer` gets a 403, an admin may
- * set either; `admin` is always refused (operator-only). The role takes effect on the player's
- * NEXT sign-in or token refresh, like the other `role`-claim flags. Idempotent; audited as
- * `set_staff_role`.
+ * Set a player's one staff role: `{ role: 'developer' | 'moderator' | null }`, null taking
+ * them off staff. The caller must hold the permission for BOTH ends of the change — the role
+ * the player has now and the one they are being given — so a developer can add or remove a
+ * moderator but can neither promote one to Developer nor demote or remove a developer; an
+ * admin may do all of it. An admin's role is never changed here and `admin` is never granted
+ * (both operator-only). The role takes effect on the player's NEXT sign-in or token refresh,
+ * like the other `role`-claim flags. Idempotent; audited as `set_staff_role`.
  */
 export async function setStaffRoleHandler(c: Context<App>) {
 	const playerId = Number.parseInt(c.req.param('id') ?? '', 10)
@@ -2094,21 +2121,24 @@ export async function setStaffRoleHandler(c: Context<App>) {
 	if (body === null || typeof body !== 'object' || Array.isArray(body)) {
 		return c.json({ error: 'Expected a JSON body' }, 400)
 	}
-	const { role, granted } = body
-	if (typeof granted !== 'boolean') {
-		return c.json({ error: '`granted` must be a boolean' }, 400)
-	}
+	const { role } = body
 	if (role === 'admin') {
 		return c.json(
 			{ error: 'The admin role can only be granted by an operator (runx admin grant-admin).' },
 			403
 		)
 	}
-	if (role !== 'developer' && role !== 'moderator') {
-		return c.json({ error: "`role` must be 'developer' or 'moderator'" }, 400)
+	if (role !== 'developer' && role !== 'moderator' && role !== null) {
+		return c.json({ error: "`role` must be 'developer', 'moderator' or null" }, 400)
 	}
-	if (!(await can(c.get('staffRoles'), STAFF_ROLE_PERMISSION[role]))) {
-		return c.json({ error: 'Forbidden' }, 403)
+	const roles = c.get('staffRoles')
+	if (role !== null && !(await can(roles, STAFF_ROLE_PERMISSION[role]))) {
+		return c.json(
+			{
+				error: `Only ${role === 'developer' ? 'an admin' : 'a developer'} can grant the ${role} role`,
+			},
+			403
+		)
 	}
 
 	// Read first: `updateAccount` would create the row otherwise, and a role on a non-account
@@ -2116,14 +2146,42 @@ export async function setStaffRoleHandler(c: Context<App>) {
 	const account = await getAccount(c.env.DB, playerId)
 	if (account === null) return c.json({ error: 'No such player' }, 404)
 
-	const flag = STAFF_ROLE_FLAG[role]
-	const before = account[flag] === true
-	const changed = before !== granted
-	if (changed) await updateAccount(c.env.DB, playerId, { [flag]: granted } as Partial<Account>)
+	const before = staffRoleOf(account)
+	if (before === 'admin') {
+		return c.json(
+			{ error: "An admin's role can only be changed by an operator (runx admin)." },
+			403
+		)
+	}
+	// Taking a role away needs the same permission as giving it: without this a developer
+	// could demote another developer by "making them a moderator".
+	if (before !== null && !(await can(roles, STAFF_ROLE_PERMISSION[before]))) {
+		return c.json({ error: `Only an admin can change a ${before}'s role` }, 403)
+	}
 
-	await recordPlayerAudit(c, 'set_staff_role', { playerId, role, granted, changed })
-	logger.info('staff set staff role', { moderatorId: staffId(c), playerId, role, granted, changed })
-	return c.json({ accountId: playerId, username: account.username, role, granted, changed })
+	const wanted = { isDeveloper: role === 'developer', isModerator: role === 'moderator' }
+	// Compare the flags, not the role: a developer row still carrying a stale moderator flag
+	// is tidied to the one flag its role names.
+	const changed =
+		(account.isDeveloper === true) !== wanted.isDeveloper ||
+		(account.isModerator === true) !== wanted.isModerator
+	if (changed) await updateAccount(c.env.DB, playerId, wanted)
+
+	await recordPlayerAudit(c, 'set_staff_role', { playerId, role, previous: before, changed })
+	logger.info('staff set staff role', {
+		moderatorId: staffId(c),
+		playerId,
+		role,
+		previous: before,
+		changed,
+	})
+	return c.json({
+		accountId: playerId,
+		username: account.username,
+		role,
+		previous: before,
+		changed: before !== role,
+	})
 }
 
 /**

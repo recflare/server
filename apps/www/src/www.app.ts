@@ -1025,10 +1025,11 @@ const app = new Hono<App>()
 		requirePermission(PERMISSIONS.ACCOUNT_FLAGS_MANAGE),
 		setAccountFlagsHandler
 	)
-	// Staff role management. Viewing a role's roster, and granting Moderator, need
-	// `staff-role:grant-moderator` (a developer or an admin). The SETTER re-checks per the
-	// role in its body: granting Developer additionally needs `staff-role:grant-developer`
-	// (admin only), and granting Admin is always refused (operator-only).
+	// Staff role management. Viewing the roster, and adding or removing a moderator, need
+	// `staff-role:grant-moderator` (a developer or an admin). The SETTER re-checks both the
+	// role in its body and the one the player holds: anything that makes or unmakes a
+	// developer additionally needs `staff-role:grant-developer` (admin only), and Admin is
+	// never granted or changed here (operator-only).
 	.get(
 		'/api/staff/staff-roles',
 		requirePermission(PERMISSIONS.GRANT_MODERATOR),

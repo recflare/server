@@ -4032,67 +4032,95 @@ it('lets a developer list and set moderators, influencers and sandbox players, a
 	expect(audit?.n).toBe(3)
 })
 
-it('manages staff roles with per-role permissions: dev grants mod, admin grants dev, admin never web-granted', async () => {
+it('manages one staff role per player along the hierarchy: dev sets mod, admin sets dev, admin never web-set', async () => {
 	await updateAccount(env.DB, 8140, { username: 'RoleTarget' })
+	await updateAccount(env.DB, 8142, { username: 'RoleAdmin', isAdmin: true, isDeveloper: true })
 	const ADMIN = ['admin', 'developer', 'moderator']
 	const DEV = ['developer', 'moderator']
 	const MOD = ['moderator']
-	const rolePut = (body: unknown, roles: string[]) =>
+	const rolePut = (body: unknown, roles: string[], target = 8140) =>
 		tokenFor(8141, roles).then((token) =>
-			SELF.fetch('https://example.com/api/staff/players/8140/staff-role', {
+			SELF.fetch(`https://example.com/api/staff/players/${target}/staff-role`, {
 				method: 'PUT',
 				headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
 				body: JSON.stringify(body),
 			})
 		)
+	const flags = async (id = 8140) => {
+		const account = await getAccount(env.DB, id)
+		return [account?.isAdmin === true, account?.isDeveloper === true, account?.isModerator === true]
+	}
+	const roster = async (roles: string[]) => {
+		const res = await staffGet('/api/staff/staff-roles', 8141, roles)
+		const body = (await res.json()) as { accounts: Array<{ accountId: number; role: string }> }
+		return body.accounts.filter((a) => [8140, 8142].includes(a.accountId))
+	}
 
-	// Signed out is a 401; a moderator cannot see the roster or grant anything (route gate).
-	expect(
-		(await SELF.fetch('https://example.com/api/staff/staff-roles?role=moderator')).status
-	).toBe(401)
-	expect((await staffGet('/api/staff/staff-roles?role=moderator', 8141, MOD)).status).toBe(403)
-	expect((await rolePut({ role: 'moderator', granted: true }, MOD)).status).toBe(403)
+	// Signed out is a 401; a moderator cannot see the roster or set anything (route gate).
+	expect((await SELF.fetch('https://example.com/api/staff/staff-roles')).status).toBe(401)
+	expect((await staffGet('/api/staff/staff-roles', 8141, MOD)).status).toBe(403)
+	expect((await rolePut({ role: 'moderator' }, MOD)).status).toBe(403)
 
-	// A developer may view either roster and grant Moderator, but NOT Developer.
-	expect((await staffGet('/api/staff/staff-roles?role=developer', 8141, DEV)).status).toBe(200)
-	expect((await staffGet('/api/staff/staff-roles?role=nonsense', 8141, DEV)).status).toBe(400)
-	expect((await rolePut({ role: 'developer', granted: true }, DEV)).status).toBe(403)
-	expect((await rolePut({ role: 'admin', granted: true }, DEV)).status).toBe(403)
-	expect((await rolePut({ role: 'moderator', granted: 'yes' }, DEV)).status).toBe(400)
+	// A developer may make a moderator, but NOT a developer or an admin.
+	expect((await rolePut({ role: 'developer' }, DEV)).status).toBe(403)
+	expect((await rolePut({ role: 'admin' }, DEV)).status).toBe(403)
+	expect((await rolePut({ role: 'nonsense' }, DEV)).status).toBe(400)
+	expect((await rolePut({}, DEV)).status).toBe(400)
+	expect(await flags()).toEqual([false, false, false])
 
-	const grantedMod = await rolePut({ role: 'moderator', granted: true }, DEV)
+	const grantedMod = await rolePut({ role: 'moderator' }, DEV)
 	expect(grantedMod.status).toBe(200)
 	expect(await grantedMod.json()).toEqual({
 		accountId: 8140,
 		username: 'RoleTarget',
 		role: 'moderator',
-		granted: true,
+		previous: null,
 		changed: true,
 	})
-	expect((await getAccount(env.DB, 8140))?.isModerator).toBe(true)
+	expect(await flags()).toEqual([false, false, true])
+	expect(await (await rolePut({ role: 'moderator' }, DEV)).json()).toMatchObject({ changed: false })
 
-	// An admin may grant Developer; Admin itself is always refused, even to an admin.
-	expect((await rolePut({ role: 'developer', granted: true }, ADMIN)).status).toBe(200)
-	expect((await getAccount(env.DB, 8140))?.isDeveloper).toBe(true)
-	expect((await rolePut({ role: 'admin', granted: true }, ADMIN)).status).toBe(403)
-	expect((await getAccount(env.DB, 8140))?.isAdmin).not.toBe(true)
+	// A developer cannot promote that moderator; an admin can, and the role REPLACES the old
+	// one — one role per player, so the moderator flag goes.
+	expect((await rolePut({ role: 'developer' }, DEV)).status).toBe(403)
+	expect((await rolePut({ role: 'developer' }, ADMIN)).status).toBe(200)
+	expect(await flags()).toEqual([false, true, false])
+
+	// One row per person, highest role first; the admin is listed with their top role.
+	expect(await roster(DEV)).toEqual([
+		expect.objectContaining({ accountId: 8142, role: 'admin' }),
+		expect.objectContaining({ accountId: 8140, role: 'developer' }),
+	])
+
+	// A developer can neither demote nor remove a developer — "make them a moderator" needs
+	// the permission for the role being taken away too.
+	expect((await rolePut({ role: 'moderator' }, DEV)).status).toBe(403)
+	expect((await rolePut({ role: null }, DEV)).status).toBe(403)
+	expect(await flags()).toEqual([false, true, false])
+
+	// Admin is never granted from the web, and an admin's role is never changed from it.
+	expect((await rolePut({ role: 'admin' }, ADMIN)).status).toBe(403)
+	expect((await rolePut({ role: 'moderator' }, ADMIN, 8142)).status).toBe(403)
+	expect((await rolePut({ role: null }, ADMIN, 8142)).status).toBe(403)
+	expect(await flags(8142)).toEqual([true, true, false])
+
+	// An admin demotes, then a developer may remove the resulting moderator.
+	expect((await rolePut({ role: 'moderator' }, ADMIN)).status).toBe(200)
+	expect(await flags()).toEqual([false, false, true])
+	const removed = await rolePut({ role: null }, DEV)
+	expect(await removed.json()).toMatchObject({ role: null, previous: 'moderator', changed: true })
+	expect(await flags()).toEqual([false, false, false])
+	expect(await roster(DEV)).toEqual([expect.objectContaining({ accountId: 8142 })])
 
 	// Unknown player is a 404 and creates no row.
-	const unknown = await tokenFor(8141, ADMIN).then((token) =>
-		SELF.fetch('https://example.com/api/staff/players/999998/staff-role', {
-			method: 'PUT',
-			headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-			body: JSON.stringify({ role: 'moderator', granted: true }),
-		})
-	)
-	expect(unknown.status).toBe(404)
+	expect((await rolePut({ role: 'moderator' }, ADMIN, 999998)).status).toBe(404)
 	expect(await getAccount(env.DB, 999998)).toBeNull()
 
-	// The grants are on the audit log as `set_staff_role`.
+	// The changes are on the audit log as `set_staff_role`.
 	const audit = await env.DB.prepare(
 		"SELECT COUNT(*) AS n FROM audit_log WHERE action = 'set_staff_role'"
 	).first<{ n: number }>()
-	expect(audit?.n).toBeGreaterThanOrEqual(2)
+	expect(audit?.n).toBeGreaterThanOrEqual(4)
 })
 
 it('manages Avatar Studio flags and screen sharing independently, with staff authorization', async () => {

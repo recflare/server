@@ -4651,20 +4651,16 @@ function AdminTabs({ account, navigate }: { account: SelfAccount; navigate: Navi
 			: []),
 		// The hand-curated discovery rows ("Featured This Week", "Rooms We Love", …).
 		{ id: 'lists', label: 'Curated lists', render: () => <CuratedListsPanel /> },
-		// Staff role management. A developer can grant Moderator; the Developer list is shown
-		// only to an admin (and the server enforces `staff-role:grant-developer` regardless).
+		// Staff role management: one roster, one role per person. A developer can add or remove
+		// moderators; only an admin can make or change a developer (the server enforces
+		// `staff-role:grant-developer` regardless).
 		// The Admin role is never here — it is CLI-only (`runx admin grant-admin`).
 		...(developer
 			? [
 					{
 						id: 'staff-roles',
 						label: 'Staff roles',
-						render: () => (
-							<>
-								<StaffRolesPanel role="moderator" navigate={navigate} />
-								{admin && <StaffRolesPanel role="developer" navigate={navigate} />}
-							</>
-						),
+						render: () => <StaffRolesPanel admin={admin} navigate={navigate} />,
 					},
 					{
 						id: 'influencers',
@@ -7297,94 +7293,120 @@ function AccountFlagPanel({ flag, navigate }: { flag: AccountFlag; navigate: Nav
 	)
 }
 
-/** Copy for the two web-grantable staff roles shown in the Staff roles tab. */
-const STAFF_ROLE_LISTS = {
-	moderator: {
-		title: 'Moderators',
-		noun: 'a moderator',
-		about: 'Moderators can review reports, ban players and take down content.',
-	},
-	developer: {
-		title: 'Developers',
-		noun: 'a developer',
-		about:
-			'Developers inherit everything moderators can do, plus the developer-only tools (gifts, broadcasts, room delete). Only an admin can grant this role.',
-	},
-} as const
+type StaffRole = 'admin' | 'developer' | 'moderator'
+type GrantableStaffRole = Exclude<StaffRole, 'admin'>
+type StaffMember = FlaggedAccount & { profileImage: string; role: StaffRole }
+
+const STAFF_ROLE_LABEL: Record<StaffRole, string> = {
+	admin: 'Admin',
+	developer: 'Developer',
+	moderator: 'Moderator',
+}
+const STAFF_ROLE_NOUN: Record<GrantableStaffRole, string> = {
+	developer: 'a developer',
+	moderator: 'a moderator',
+}
 
 /**
- * Grant or revoke a staff ROLE (developer or moderator) on a player, via the `staff-role`
- * endpoints. A developer sees this for `moderator`; the `developer` panel is rendered only for
- * an admin (and the server re-checks `staff-role:grant-developer` either way). The Admin role
- * is never here — it is CLI-only. Mirrors {@link AccountFlagPanel}, but resolves the username
- * to an id for the add (the setter is keyed by account id) and lists via `?role=`.
+ * Everyone on staff, one row per person with their ONE role (the highest they hold — the
+ * hierarchy is admin ⊃ developer ⊃ moderator), each row carrying a role picker and a remove.
+ * Who may assign what follows that hierarchy: an admin sets Developer or Moderator, a
+ * developer only Moderator — so to a developer, the developer rows are read-only, and admin
+ * rows are read-only to everyone (Admin is CLI-only, `runx admin grant-admin`). The server
+ * enforces all of it; this only decides which controls to draw.
  */
-function StaffRolesPanel({
-	role,
-	navigate,
-}: {
-	role: 'developer' | 'moderator'
-	navigate: Navigate
-}) {
-	const { title, noun, about } = STAFF_ROLE_LISTS[role]
-	const [rows, setRows] = useState<FlaggedAccount[] | undefined>(undefined)
+function StaffRolesPanel({ admin, navigate }: { admin: boolean; navigate: Navigate }) {
+	const grantable: GrantableStaffRole[] = admin ? ['developer', 'moderator'] : ['moderator']
+	const [rows, setRows] = useState<StaffMember[] | undefined>(undefined)
 	const [loadError, setLoadError] = useState('')
 	const [username, setUsername] = useState('')
+	const [newRole, setNewRole] = useState<GrantableStaffRole>('moderator')
 	const add = useAction()
-	const remove = useAction()
+	const change = useAction()
 
 	const load = useCallback(async () => {
 		try {
-			const res = await call<{ accounts: FlaggedAccount[] }>(
-				`/api/staff/staff-roles?role=${role}`,
-				{ authed: true }
-			)
+			const res = await call<{ accounts: StaffMember[] }>('/api/staff/staff-roles', {
+				authed: true,
+			})
 			setRows(res.accounts)
 			setLoadError('')
 		} catch (e) {
 			setLoadError(e instanceof Error ? e.message : String(e))
 		}
-	}, [role])
+	}, [])
 
 	useEffect(() => {
-		setRows(undefined)
 		void load()
 	}, [load])
 
+	const setRole = (accountId: number, role: GrantableStaffRole | null) =>
+		call<{ username: string; changed: boolean }>(`/api/staff/players/${accountId}/staff-role`, {
+			authed: true,
+			method: 'PUT',
+			json: { role },
+		})
+
 	return (
 		<section className="card">
-			<h2>{title}</h2>
-			<p className="muted">{about}</p>
+			<h2>Staff roles</h2>
+			<p className="muted">
+				Each person holds one role. Moderators can review reports, ban players and take down
+				content; developers can do all of that plus the developer-only tools (gifts, broadcasts,
+				room delete) and can add moderators.{' '}
+				{admin
+					? 'As an admin you can also make developers.'
+					: 'Only an admin can make or change a developer.'}{' '}
+				A change takes effect the next time the player signs in.
+			</p>
 			<form
 				onSubmit={(e) => {
 					e.preventDefault()
 					void add.run(async () => {
 						const id = await accountIdForUsername(username.trim())
-						const res = await call<{ username: string; changed: boolean }>(
-							`/api/staff/players/${id}/staff-role`,
-							{ authed: true, method: 'PUT', json: { role, granted: true } }
-						)
+						// Adding must never quietly change someone already on staff — that is what
+						// the row's own picker is for, and for a developer it would be a demotion.
+						const existing = rows?.find((r) => r.accountId === id)
+						if (existing) {
+							throw new Error(
+								`@${existing.username} is already ${STAFF_ROLE_LABEL[existing.role]} — change their role in the list below.`
+							)
+						}
+						const res = await setRole(id, newRole)
 						setUsername('')
 						await load()
-						return res.changed === false
-							? `@${res.username} is already ${noun}.`
-							: `@${res.username} is now ${noun}.`
+						return `@${res.username} is now ${STAFF_ROLE_NOUN[newRole]}.`
 					})
 				}}
 			>
 				<label>
-					Username
+					Add a person
 					<span className="staff-gift">
 						<input
 							type="text"
 							value={username}
+							placeholder="@username"
 							autoComplete="off"
 							spellCheck={false}
 							required
 							onChange={(e) => setUsername(e.target.value)}
 						/>
+						{grantable.length > 1 && (
+							<select
+								className="staff-role-select"
+								aria-label="Role"
+								value={newRole}
+								onChange={(e) => setNewRole(e.target.value as GrantableStaffRole)}
+							>
+								{grantable.map((r) => (
+									<option key={r} value={r}>
+										{STAFF_ROLE_LABEL[r]}
+									</option>
+								))}
+							</select>
+						)}
 						<button type="submit" disabled={add.pending || username.trim() === ''}>
-							{add.pending ? 'Adding…' : 'Add'}
+							{add.pending ? 'Adding…' : grantable.length > 1 ? 'Add' : 'Add moderator'}
 						</button>
 					</span>
 				</label>
@@ -7392,43 +7414,90 @@ function StaffRolesPanel({
 				{add.done && <p className="ok">{add.done}</p>}
 			</form>
 			{loadError && <p className="error">{loadError}</p>}
-			{remove.error && <p className="error">{remove.error}</p>}
-			{remove.done && <p className="ok">{remove.done}</p>}
+			{change.error && <p className="error">{change.error}</p>}
+			{change.done && <p className="ok">{change.done}</p>}
 			{rows === undefined ? (
 				!loadError && <p className="muted">Loading…</p>
 			) : rows.length === 0 ? (
 				<p className="muted">Nobody yet.</p>
 			) : (
-				<ul className="studio-access-list">
-					{rows.map((row) => (
-						<li key={row.accountId} className="studio-access-row">
-							<span>
-								<Link to={`/user/${encodeURIComponent(row.username)}`} navigate={navigate}>
-									<strong>@{row.username}</strong>
-								</Link>
-								{row.displayName && row.displayName !== row.username ? (
-									<span className="muted"> · {row.displayName}</span>
-								) : null}
-							</span>
-							<button
-								type="button"
-								disabled={remove.pending}
-								onClick={() =>
-									void remove.run(async () => {
-										await call(`/api/staff/players/${row.accountId}/staff-role`, {
-											authed: true,
-											method: 'PUT',
-											json: { role, granted: false },
-										})
-										await load()
-										return `@${row.username} is no longer ${noun}.`
-									})
-								}
-							>
-								Remove
-							</button>
-						</li>
-					))}
+				<ul className="staff-roster">
+					{rows.map((row) => {
+						// Manageable only when the viewer may grant the role the row HOLDS; the
+						// picker then offers exactly the roles the viewer may grant.
+						const manageable = (grantable as StaffRole[]).includes(row.role)
+						return (
+							<li key={row.accountId} className="staff-roster-row">
+								<img
+									className="site-search-avatar"
+									src={`${where().img}/${row.profileImage}?width=64`}
+									alt=""
+								/>
+								<span className="staff-roster-who">
+									<Link to={`/user/${encodeURIComponent(row.username)}`} navigate={navigate}>
+										{row.displayName || row.username}
+									</Link>
+									<span className="muted">@{row.username}</span>
+								</span>
+								{manageable ? (
+									<>
+										<select
+											className="staff-role-select"
+											aria-label={`Role for @${row.username}`}
+											value={row.role}
+											disabled={change.pending || grantable.length < 2}
+											onChange={(e) => {
+												const role = e.target.value as GrantableStaffRole
+												void change.run(async () => {
+													await setRole(row.accountId, role)
+													await load()
+													return `@${row.username} is now ${STAFF_ROLE_NOUN[role]}.`
+												})
+											}}
+										>
+											{grantable.map((r) => (
+												<option key={r} value={r}>
+													Role: {STAFF_ROLE_LABEL[r]}
+												</option>
+											))}
+										</select>
+										<button
+											type="button"
+											className="staff-roster-remove"
+											aria-label={`Remove @${row.username} from staff`}
+											title="Remove from staff"
+											disabled={change.pending}
+											onClick={() =>
+												void change.run(async () => {
+													await setRole(row.accountId, null)
+													await load()
+													return `@${row.username} is no longer on staff.`
+												})
+											}
+										>
+											<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+												<path
+													fill="currentColor"
+													d="M11 1.75V3h2.25a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5H5V1.75C5 .784 5.784 0 6.75 0h2.5C10.216 0 11 .784 11 1.75ZM4.496 6.675l.66 6.6a.25.25 0 0 0 .249.225h5.19a.25.25 0 0 0 .249-.225l.66-6.6a.75.75 0 0 1 1.492.149l-.66 6.6A1.748 1.748 0 0 1 10.595 15h-5.19a1.75 1.75 0 0 1-1.741-1.575l-.66-6.6a.75.75 0 1 1 1.492-.15ZM6.5 1.75V3h3V1.75a.25.25 0 0 0-.25-.25h-2.5a.25.25 0 0 0-.25.25Z"
+												/>
+											</svg>
+										</button>
+									</>
+								) : (
+									<span
+										className="staff-roster-fixed muted"
+										title={
+											row.role === 'admin'
+												? 'Admins are managed from the CLI'
+												: 'Only an admin can change a developer'
+										}
+									>
+										Role: {STAFF_ROLE_LABEL[row.role]}
+									</span>
+								)}
+							</li>
+						)
+					})}
 				</ul>
 			)}
 		</section>
@@ -8252,23 +8321,24 @@ function RoomieKeyForm() {
 					<button type="submit" disabled={act.pending}>
 						{act.pending ? 'Checking with OpenAI…' : 'Save key'}
 					</button>
+					{status.configured && (
+						<button
+							type="button"
+							className="link danger"
+							disabled={act.pending}
+							onClick={() =>
+								void act.run(async () => {
+									setStatus(
+										await call<RoomieKeyStatus>(roomieKeyUrl(), { method: 'DELETE', authed: true })
+									)
+									return 'Key removed. Revoke it on OpenAI’s dashboard too if you think it leaked.'
+								})
+							}
+						>
+							Remove key
+						</button>
+					)}
 				</form>
-				{status.configured && (
-					<button
-						className="danger"
-						disabled={act.pending}
-						onClick={() =>
-							void act.run(async () => {
-								setStatus(
-									await call<RoomieKeyStatus>(roomieKeyUrl(), { method: 'DELETE', authed: true })
-								)
-								return 'Key removed. Revoke it on OpenAI’s dashboard too if you think it leaked.'
-							})
-						}
-					>
-						Remove key
-					</button>
-				)}
 			</>
 		)
 	}
