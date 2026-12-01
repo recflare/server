@@ -26,6 +26,7 @@ import {
 	ownsInvention,
 	ROOM_BOOST_DESC,
 	setOutfit,
+	setRoomEarningsDistribution,
 	settleRoomBoost,
 	updateAccount,
 } from '@repo/domain'
@@ -176,6 +177,7 @@ import {
 	RoomCurrencyPurchaseOfferDto,
 	RoomCurrencyPurchaseOfferEnvelope,
 	RoomCurrencyPurchaseOffersDto,
+	RoomEarningsDistributionDto,
 	RoomEarningsDistributionEnvelope,
 	RoomEconConfig,
 	RoomInventoryItemDto,
@@ -483,7 +485,7 @@ const MAX_KEY_PRICE_ROOM_CURRENCY = 1_000_000_000
 
 /** The earnings-distribution refusals. The wording is ours: no refusal has been observed. */
 const EARNINGS_DISTRIBUTION_NOT_FOUND = 'Room not found'
-const EARNINGS_DISTRIBUTION_NOT_IMPLEMENTED = 'Not implemented'
+const EARNINGS_DISTRIBUTION_INVALID = 'Invalid earnings distribution'
 
 /**
  * The envelope the create endpoint answers in: `{ Value, Success, Error, error_id }`.
@@ -4757,33 +4759,88 @@ const app = new Hono<App>({ strict: false })
 		}
 	)
 
-	// STUB. Sets a room's earnings distribution — the request and response shapes have not
-	// been captured yet, so this stores nothing and says so (`Success: false`) rather than
-	// letting the client show a split that was never saved.
+	// Set how a room splits what it earns. Auth-gated (401) and gated to the room's OWNER
+	// alone (403) — a co-owner may read the split but not rewrite who is paid. JSON body, the
+	// GET's `Value` verbatim. The whole distribution is replaced.
 	.post(
 		'/api/roomEarningsDistributions/v1/earningsDistribution',
 		describeRoute({
 			tags: ['Econ'],
-			summary: 'Set a room’s earnings distribution (stub)',
+			summary: 'Set a room’s earnings distribution',
 			description: [
-				'NOT IMPLEMENTED. Auth-gated, stores nothing, and answers the room-economy',
-				'envelope with `Success: false` — the real request and response shapes are still to',
-				'be captured from the client.',
+				'Replaces the room’s earnings distribution with the JSON body — the same object the',
+				'GET serves as `Value`, `RoomId` included.',
+				'',
+				'Gated to the room’s OWNER (its creator) alone: a co-owner can read the split but a',
+				'valid token from anyone but the owner is a 403.',
+				'',
+				'`EarningsDistributionMapping` is account id → percentage share: whole-number ids,',
+				'shares from 0 to 100 that total at most 100. A body that fails that, or an unknown',
+				'room, is a 200 carrying `Success: false` and a null `Value`, and stores nothing.',
+				'',
+				'Answers the stored distribution in the GET’s envelope. That reply shape is an',
+				'ASSUMPTION — only the request has been observed.',
 			].join('\n'),
 			security: AUTHED,
+			requestBody: jsonBody(RoomEarningsDistributionDto, 'The distribution to store'),
 			responses: {
-				200: json(RoomEarningsDistributionEnvelope, 'Always a rejection, for now'),
+				200: json(
+					RoomEarningsDistributionEnvelope,
+					'The distribution as stored, or a rejection with `Success: false`'
+				),
 				401: UNAUTHORIZED_RESPONSE,
+				403: { description: 'Not the room’s owner (empty body)' },
 			},
 		}),
 		async (c) => {
-			if ((await authedId(c)) === null) return unauthorized(c)
-			return c.json({
-				Value: null,
-				Success: false,
-				Error: EARNINGS_DISTRIBUTION_NOT_IMPLEMENTED,
-				error_id: null,
-			})
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+
+			const envelope = (value: object | null, error?: string) =>
+				c.json({ Value: value, Success: error === undefined, Error: error ?? null, error_id: null })
+
+			const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+			const roomId = Number(body?.RoomId)
+			if (body === null || typeof body !== 'object' || !Number.isSafeInteger(roomId)) {
+				return envelope(null, EARNINGS_DISTRIBUTION_INVALID)
+			}
+
+			const found = await getRoomEarningsDistribution(c.env.DB, roomId, accountId)
+			if (found === null) return envelope(null, EARNINGS_DISTRIBUTION_NOT_FOUND)
+			if (!found.isOwner) return c.body(null, 403)
+
+			const whole = (v: unknown): v is number =>
+				typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
+			const rawMapping = body.EarningsDistributionMapping
+			const shares =
+				rawMapping !== null && typeof rawMapping === 'object' && !Array.isArray(rawMapping)
+					? Object.entries(rawMapping as Record<string, unknown>)
+					: null
+			const method = body.EarningsDistributionMethod
+			const toRoomBalance = body.ShouldDistributeToRoomBalance
+			const tokenLimit = body.RoomBalanceTokenLimit
+			if (
+				shares === null ||
+				!shares.every(
+					([id, share]) =>
+						/^[1-9]\d*$/.test(id) && typeof share === 'number' && share >= 0 && share <= 100
+				) ||
+				shares.reduce((sum, [, share]) => sum + (share as number), 0) > 100 ||
+				!whole(method) ||
+				typeof toRoomBalance !== 'boolean' ||
+				!whole(tokenLimit)
+			) {
+				return envelope(null, EARNINGS_DISTRIBUTION_INVALID)
+			}
+
+			const distribution = {
+				EarningsDistributionMapping: Object.fromEntries(shares) as Record<string, number>,
+				EarningsDistributionMethod: method,
+				ShouldDistributeToRoomBalance: toRoomBalance,
+				RoomBalanceTokenLimit: tokenLimit,
+			}
+			await setRoomEarningsDistribution(c.env.DB, roomId, distribution)
+			return envelope({ RoomId: roomId, ...distribution })
 		}
 	)
 

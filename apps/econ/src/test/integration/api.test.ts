@@ -2066,19 +2066,69 @@ describe('econ endpoints', () => {
 			})
 		})
 
-		test('POST is a stub: auth-gated, stores nothing', async () => {
-			expect((await exports.default.fetch(URL_BASE, { method: 'POST' })).status).toBe(401)
-			const res = await exports.default.fetch(URL_BASE, {
-				method: 'POST',
-				headers: await bearer('1'),
-			})
-			expect(res.status).toBe(200)
-			expect(await res.json()).toEqual({
+		test('POST is the owner’s alone, replaces the distribution, and the GET reads it back', async () => {
+			const post = async (body: unknown, headers?: Record<string, string>) =>
+				exports.default.fetch(URL_BASE, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json', ...headers },
+					body: JSON.stringify(body),
+				})
+			// The body exactly as the client puts it.
+			const payload = {
+				RoomId: 2511,
+				EarningsDistributionMapping: {
+					'1131': 16,
+					'205': 20,
+					'153': 16,
+					'187': 16,
+					'2': 16,
+					'2503': 16,
+				},
+				EarningsDistributionMethod: 1,
+				ShouldDistributeToRoomBalance: false,
+				RoomBalanceTokenLimit: 0,
+			}
+			const refused = (error: string) => ({
 				Value: null,
 				Success: false,
-				Error: 'Not implemented',
+				Error: error,
 				error_id: null,
 			})
+
+			// No token → 401; a stranger AND a co-owner → 403.
+			expect((await post(payload)).status).toBe(401)
+			expect((await post(payload, await bearer('999'))).status).toBe(403)
+			expect((await post(payload, await bearer('2'))).status).toBe(403)
+
+			expect(await (await post({ ...payload, RoomId: 99999 }, await bearer('1'))).json()).toEqual(
+				refused('Room not found')
+			)
+			for (const bad of [
+				{ ...payload, RoomId: 'nope' },
+				{ ...payload, EarningsDistributionMapping: { '1': 60, '2': 41 } },
+				{ ...payload, EarningsDistributionMapping: { '1': -1 } },
+				{ ...payload, EarningsDistributionMapping: { bob: 10 } },
+				{ ...payload, EarningsDistributionMapping: [50] },
+				{ ...payload, EarningsDistributionMethod: 'x' },
+				{ ...payload, ShouldDistributeToRoomBalance: 'false' },
+				{ ...payload, RoomBalanceTokenLimit: -5 },
+			]) {
+				const res = await post(bad, await bearer('1'))
+				expect(res.status).toBe(200)
+				expect(await res.json()).toEqual(refused('Invalid earnings distribution'))
+			}
+			// None of that stored anything.
+			const before = (await (await read('2511', await bearer('1'))).json()) as {
+				Value: { EarningsDistributionMapping: object }
+			}
+			expect(before.Value.EarningsDistributionMapping).toEqual({ '1': 60, '205': 40 })
+
+			const stored = { Value: payload, Success: true, Error: null, error_id: null }
+			const res = await post(payload, await bearer('1'))
+			expect(res.status).toBe(200)
+			expect(await res.json()).toEqual(stored)
+			// The co-owner still reads what the owner set.
+			expect(await (await read('2511', await bearer('2'))).json()).toEqual(stored)
 		})
 	})
 

@@ -765,19 +765,18 @@ export const RoomCurrencyEnvelope = z.object({
  * with nothing set answers `Success: true` with an empty mapping and method 0, not a null
  * `Value`.
  */
+export const RoomEarningsDistributionDto = z.object({
+	RoomId: z.int(),
+	EarningsDistributionMapping: z
+		.record(z.string(), z.number())
+		.describe('Account id → percentage share, e.g. `{ "1": 60, "205": 40 }`'),
+	EarningsDistributionMethod: z.int().describe('0 when nothing is set'),
+	ShouldDistributeToRoomBalance: z.boolean(),
+	RoomBalanceTokenLimit: z.int(),
+})
+
 export const RoomEarningsDistributionEnvelope = z.object({
-	Value: z
-		.object({
-			RoomId: z.int(),
-			EarningsDistributionMapping: z
-				.record(z.string(), z.number())
-				.describe('Account id → percentage share, e.g. `{ "1": 60, "205": 40 }`'),
-			EarningsDistributionMethod: z.int().describe('0 when nothing is set'),
-			ShouldDistributeToRoomBalance: z.boolean(),
-			RoomBalanceTokenLimit: z.int(),
-		})
-		.nullable()
-		.describe('The distribution, or null on a failure'),
+	Value: RoomEarningsDistributionDto.nullable().describe('The distribution, or null on a failure'),
 	Success: z.boolean(),
 	Error: z.string().nullable().describe('Null on success; the failure message otherwise'),
 	error_id: z.null().describe('Always null. Present as a key, and lowercase'),

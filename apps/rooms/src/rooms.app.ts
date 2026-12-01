@@ -1297,11 +1297,17 @@ function roomMaxPlayers(room: Room): unknown {
  * field: that is set once when the room is made (a clone copies its source's) and nothing
  * moves it when a subroom's cap changes, so it drifted on most rooms.
  *
+ * `earningsDistribution` (who is paid what share — `econ` stores it on the room) is left out:
+ * it is served only to the room's owners, by `econ`.
+ *
  * Every room this worker answers — alone, in a list, in the mutation envelope or pushed as
  * a `RoomUpdate` — goes through this (or {@link serveRooms}).
  */
 const serveRoom = <T extends Room>(room: T): T => ({
 	...withConfirmedRoles(room),
+	// Who is paid what share of the room's earnings is its owners' business, read through
+	// `econ`'s gated `/api/roomEarningsDistributions`. Undefined drops the key from the JSON.
+	earningsDistribution: undefined,
 	MaxPlayers: roomMaxPlayers(room),
 	PublishStateAvailability: {
 		CanSaveAsBeta: true,
@@ -2431,9 +2437,7 @@ const app = new Hono<App>()
 			>
 			const raw = [body.id, c.req.queries('id')].flat().filter((v) => typeof v === 'string')
 			const ids = [
-				...new Set(
-					raw.map((v) => Number(v.trim())).filter((n) => Number.isInteger(n) && n > 0)
-				),
+				...new Set(raw.map((v) => Number(v.trim())).filter((n) => Number.isInteger(n) && n > 0)),
 			].slice(0, MAX_BOOST_COUNT_IDS)
 			const counts = await getPlayerRoomBoostCounts(
 				c.env.DB,

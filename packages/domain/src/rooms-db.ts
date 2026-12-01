@@ -507,15 +507,20 @@ export function roomEarningsDistribution(room: Room): RoomEarningsDistribution {
 }
 
 /**
- * A room's earnings distribution, with whether this account may manage the room — one blob
- * read for both, like {@link canManageRoomById}, for the `econ` route that serves it to the
- * room's owners. Null when there is no such room.
+ * A room's earnings distribution, with this account's standing on the room — one blob read
+ * for both, like {@link canManageRoomById}, for the `econ` routes: a manager (creator or
+ * co-owner) may READ it, only the owner ({@link isRoomOwner}) may SET it. Null when there is
+ * no such room.
  */
 export async function getRoomEarningsDistribution(
 	db: D1Database,
 	roomId: number,
 	accountId: number
-): Promise<{ canManage: boolean; distribution: RoomEarningsDistribution } | null> {
+): Promise<{
+	canManage: boolean
+	isOwner: boolean
+	distribution: RoomEarningsDistribution
+} | null> {
 	const room = parseOne(
 		await db
 			.prepare(`SELECT ${ROOM_COLUMNS} FROM room WHERE room_id = ?1`)
@@ -525,8 +530,27 @@ export async function getRoomEarningsDistribution(
 	if (!room) return null
 	return {
 		canManage: canManageRoom(room, accountId),
+		isOwner: isRoomOwner(room, accountId),
 		distribution: roomEarningsDistribution(room),
 	}
+}
+
+/**
+ * Set a room's earnings distribution in place, as `earningsDistribution` on the blob (the
+ * caller validates it and checks ownership first). A targeted `json_set`, so it cannot clobber
+ * a concurrent edit to the rest of the room.
+ */
+export async function setRoomEarningsDistribution(
+	db: D1Database,
+	roomId: number,
+	distribution: RoomEarningsDistribution
+): Promise<void> {
+	await db
+		.prepare(
+			"UPDATE room SET data = json_set(data, '$.earningsDistribution', json(?2)) WHERE room_id = ?1"
+		)
+		.bind(roomId, JSON.stringify(distribution))
+		.run()
 }
 
 /**
