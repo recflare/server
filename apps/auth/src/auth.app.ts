@@ -203,6 +203,26 @@ const FAKE_OCULUS_CACHED_LOGIN = {
 } as const
 
 /**
+ * The canned entry served for EVERY Android (Google Play, platform 6) cached-login lookup.
+ * Nothing can prove a Google Play identity here — `verifyPlatformProof` answers
+ * `unsupported` for it, so no such id is ever linked and the picker could only ever be
+ * empty, which strands the client on its platform login screen. Same remedy as the
+ * sideloaded Oculus build, but for the whole platform rather than one placeholder id:
+ * echo the id the client asked about with `requirePassword: true`, and it falls through
+ * to username/password. The entry is not redeemable — a `cached_login` grant for
+ * platform 6 is refused like any other unverifiable platform.
+ */
+function fakeAndroidCachedLogin(platformId: string) {
+	return {
+		platform: PlatformType.GooglePlay,
+		platformId,
+		accountId: 1,
+		lastLoginTime: FAKE_OCULUS_CACHED_LOGIN.lastLoginTime,
+		requirePassword: true,
+	} as const
+}
+
+/**
  * Signup caps, enforced on create_account only (never on login — an existing account
  * always stays reachable, however many accounts its owner has since accumulated).
  *
@@ -376,11 +396,25 @@ async function authedId(c: Context<App>): Promise<number | null> {
 	return validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
 }
 
-/** Whether one account row holds a role. Absent/false both mean no role. */
-function holdsRole(account: Account, role: 'developer' | 'moderator' | 'screenshare'): boolean {
-	// Match the same staff override used when minting account tokens.
-	if (role === 'screenshare') return account.hasScreenshare === true
-	return (role === 'developer' ? account.isDeveloper : account.isModerator) === true
+/**
+ * Whether one account row holds a role, HIERARCHY-AWARE so a lookup agrees with the token the
+ * account would mint (see `accountRoles`): an admin reads as a developer and a moderator, a
+ * developer reads as a moderator. Absent/false all mean no role.
+ */
+function holdsRole(
+	account: Account,
+	role: 'admin' | 'developer' | 'moderator' | 'screenshare'
+): boolean {
+	switch (role) {
+		case 'screenshare':
+			return account.hasScreenshare === true
+		case 'admin':
+			return account.isAdmin === true
+		case 'developer':
+			return account.isAdmin === true || account.isDeveloper === true
+		case 'moderator':
+			return account.isAdmin === true || account.isDeveloper === true || account.isModerator === true
+	}
 }
 
 /**
@@ -391,7 +425,7 @@ function holdsRole(account: Account, role: 'developer' | 'moderator' | 'screensh
  */
 async function roleAnswer(
 	c: Context<App>,
-	role: 'developer' | 'moderator' | 'screenshare',
+	role: 'admin' | 'developer' | 'moderator' | 'screenshare',
 	id: string
 ) {
 	logger.info(`${role} role lookup`, { id })
@@ -414,10 +448,20 @@ async function roleAnswer(
  * against its own list. One round trip however many ids are named: `getAccountsByIds` splits
  * the read across statements when it exceeds D1's bound-parameter limit.
  */
-async function roleFilterAnswer(c: Context<App>, role: 'developer' | 'moderator') {
+async function roleFilterAnswer(
+	c: Context<App>,
+	role: 'admin' | 'developer' | 'moderator' | 'screenshare'
+) {
 	// `queries` and not `query`: the ids arrive as a REPEATED parameter, and `query` would
 	// collapse them to the first and silently answer about one player out of the set.
 	const asked = c.req.queries('id') ?? []
+	// The client switches VERB on the id count: under 100 ids it GETs with the query string,
+	// at 100 or more it POSTs the same repeated `id=` as a form body and expects the same
+	// array back. `all: true` for the reason `queries` is used above.
+	if (c.req.method === 'POST') {
+		const body = await c.req.parseBody({ all: true }).catch(() => ({}) as Record<string, unknown>)
+		for (const v of [body.id].flat()) if (typeof v === 'string') asked.push(v)
+	}
 	const ids = [...new Set(asked.map((v) => Number.parseInt(v, 10)).filter(Number.isInteger))]
 	logger.info(`${role} role filter`, { asked: asked.length, ids: ids.length })
 	if (ids.length === 0) return c.json([])
@@ -439,19 +483,24 @@ async function roleFilterAnswer(c: Context<App>, role: 'developer' | 'moderator'
  * caller resolves it (it costs a link read) so this stays a pure projection of the
  * account. `influencer` rides on `isInfluencer` (`runx admin grant-influencer`) and lives
  * only in the token — no `/role/*` lookup answers it. Order is stable so tokens are
- * deterministic: screenshare, developer, moderator, junior, betastudio, then influencer.
+ * deterministic: screenshare, admin, developer, moderator, junior, betastudio, then influencer.
  */
 function accountRoles(
 	account: Pick<
 		Account,
-		'isDeveloper' | 'isModerator' | 'isJunior' | 'isInfluencer' | 'hasScreenshare'
+		'isAdmin' | 'isDeveloper' | 'isModerator' | 'isJunior' | 'isInfluencer' | 'hasScreenshare'
 	> | null,
 	studio: boolean
 ): string[] {
 	const roles: string[] = account?.hasScreenshare === true ? ['screenshare'] : []
 	if (!account) return roles
-	if (account.isDeveloper) roles.push('developer')
-	if (account.isModerator) roles.push('moderator')
+	// Staff hierarchy, emitted as every inherited role so a token carries the full set it is
+	// entitled to: admin ⊃ developer ⊃ moderator (see `@repo/jwt`'s RBAC policy). This is why
+	// every existing `developer` gate keeps working for an admin, and why a developer now also
+	// carries `moderator`.
+	if (account.isAdmin) roles.push('admin')
+	if (account.isAdmin || account.isDeveloper) roles.push('developer')
+	if (account.isAdmin || account.isDeveloper || account.isModerator) roles.push('moderator')
 	if (account.isJunior) roles.push('junior')
 	if (studio) roles.push('betastudio')
 	if (account.isInfluencer) roles.push('influencer')
@@ -1090,6 +1139,9 @@ const app = new Hono<App>()
 				'APKs: with no Meta SDK they have no real identity to ask about and stall on an',
 				'empty picker. It consults nothing and returns one canned, non-redeemable entry',
 				'with `requirePassword: true`, sending the build to username/password login.',
+				'Platform `6` (Google Play / Android) is stubbed the same way for EVERY id — no',
+				'Android identity can be verified, so each lookup answers one canned,',
+				'non-redeemable `requirePassword: true` entry echoing the id asked about.',
 				'Older clients GET this; the 20250424.01 build POSTs it with a',
 				'`deviceId` / `platformAuth` / `time` form body attesting the platform session.',
 				'That body is accepted and ignored — both methods answer identically from the',
@@ -1114,7 +1166,7 @@ const app = new Hono<App>()
 			responses: {
 				200: json(
 					CachedLogin.or(FakeCachedLogin).array(),
-					'Matching accounts; `[]` if none. The canned entry for `1/1`.'
+					'Matching accounts; `[]` if none. The canned entry for `1/1` and for any `6/:id`.'
 				),
 			},
 		}),
@@ -1135,6 +1187,11 @@ const app = new Hono<App>()
 			// their pickers.
 			if (platformInt === PlatformType.Oculus && id === SIDELOAD_PLATFORM_ID) {
 				return c.json([FAKE_OCULUS_CACHED_LOGIN])
+			}
+			// ANDROID: every id, not one placeholder. No Google Play identity is verifiable, so
+			// none is ever linked and there are no genuine links for this to shadow.
+			if (platformInt === PlatformType.GooglePlay) {
+				return c.json([fakeAndroidCachedLogin(id)])
 			}
 			// Listed straight from the link table, which is also what the `cached_login`
 			// grant authorizes against — so the picker can't offer an account the grant
@@ -1802,6 +1859,12 @@ const app = new Hono<App>()
 					resolvedId = (await getAccountByUsername(c.env.DB, postedUsername))?.accountId ?? null
 				}
 				if (resolvedId === null) {
+					// Field NAMES only, never values: this is where a grant this server doesn't
+					// know lands, and the names are how an unimplemented one gets recognised.
+					logger.info('token request named no account', {
+						grantType,
+						fields: Object.keys(body).sort(),
+					})
 					return c.json(
 						{ error: 'invalid_request', error_description: 'account_id or username is required' },
 						400
@@ -2071,6 +2134,50 @@ const app = new Hono<App>()
 			const ok = await setPasswordHash(c.env.DB, id, await hashPassword(newPassword))
 			if (!ok) return c.body(null, 404)
 			return c.json({ success: true })
+		}
+	)
+
+	// STUBS, NOT IMPLEMENTED. Some client calls these two paths (BestHTTP; seen in production,
+	// never in a capture) and nothing is known about what it sends or expects back. They
+	// answer the same 404 they always have, and exist only to record who asks and with which
+	// field NAMES (never values), so the real shapes can be read off the log before anything
+	// is built. They are not what the mobile client's "Remember password" uses — that is a
+	// `cached_login` grant on platform 6, which is deliberately refused: its `platform_auth`
+	// is the bare Play id, not a proof.
+	.post(
+		'/account/me/createlogintoken',
+		describeRoute({
+			tags: ['Account'],
+			summary: 'Unimplemented — logs the request and answers 404',
+			responses: { 404: { description: 'Always' } },
+		}),
+		async (c) => {
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			logger.info('unimplemented: createlogintoken', {
+				accountId: await authedId(c),
+				fields: Object.keys(body).sort(),
+				query: Object.keys(c.req.query()).sort(),
+				contentType: c.req.header('content-type') ?? '',
+			})
+			return c.notFound()
+		}
+	)
+	.delete(
+		'/cachedlogin/current',
+		describeRoute({
+			tags: ['Cached login'],
+			summary: 'Unimplemented — logs the request and answers 404',
+			responses: { 404: { description: 'Always' } },
+		}),
+		async (c) => {
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			logger.info('unimplemented: delete cachedlogin/current', {
+				accountId: await authedId(c),
+				fields: Object.keys(body).sort(),
+				query: Object.keys(c.req.query()).sort(),
+				contentType: c.req.header('content-type') ?? '',
+			})
+			return c.notFound()
 		}
 	)
 
@@ -2493,6 +2600,20 @@ const app = new Hono<App>()
 	.get('/role/developer', describeRoute(roleFilter('developer')), (c) =>
 		roleFilterAnswer(c, 'developer')
 	)
+	.post('/role/developer', describeRoute(roleFilter('developer', 'post')), (c) =>
+		roleFilterAnswer(c, 'developer')
+	)
+
+	// Admin role lookup, mirroring developer (bare boolean, 404 for unknown player). The top
+	// of the staff hierarchy; web-granting it is impossible, so it is operator-granted only
+	// (via `runx admin grant-admin`). It rides in the token's `role` claim, and — being
+	// hierarchy-aware — an admin also answers true to the developer and moderator lookups.
+	.get('/role/admin/:id', describeRoute(roleLookup('admin')), (c) =>
+		roleAnswer(c, 'admin', c.req.param('id'))
+	)
+
+	// The admin bulk form, kept in step with developer's and moderator's.
+	.get('/role/admin', describeRoute(roleFilter('admin')), (c) => roleFilterAnswer(c, 'admin'))
 
 	// Moderator role lookup, mirroring developer (bare boolean, 404 for unknown player).
 	// Operator-granted only (via `runx admin grant-moderator`); the flag also rides in
@@ -2505,10 +2626,21 @@ const app = new Hono<App>()
 	.get('/role/moderator', describeRoute(roleFilter('moderator')), (c) =>
 		roleFilterAnswer(c, 'moderator')
 	)
+	.post('/role/moderator', describeRoute(roleFilter('moderator', 'post')), (c) =>
+		roleFilterAnswer(c, 'moderator')
+	)
 
 	// Studio queries each room owner's screenshare role before validating video players.
 	.get('/role/screenshare/:id', describeRoute(roleLookup('screenshare')), (c) =>
 		roleAnswer(c, 'screenshare', c.req.param('id'))
+	)
+
+	// Screenshare's bulk form (`/role/screenshare?id=205`), kept in step with developer's above.
+	.get('/role/screenshare', describeRoute(roleFilter('screenshare')), (c) =>
+		roleFilterAnswer(c, 'screenshare')
+	)
+	.post('/role/screenshare', describeRoute(roleFilter('screenshare', 'post')), (c) =>
+		roleFilterAnswer(c, 'screenshare')
 	)
 
 	// @guess Oculus nonce. The client asks for this before a Meta login; the exact shape

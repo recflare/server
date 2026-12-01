@@ -2313,7 +2313,41 @@ describe('website access', () => {
 			headers,
 			body: `ids=9002&${body}`,
 		})
-		expect(await opened.json()).toMatchObject({ chatResult: 14 })
+		expect(await opened.json()).toMatchObject({
+			chatResult: 14,
+			chatThread: { chatThreadId: threadId },
+		})
+
+		// Naming someone new opens nothing, on either route that could.
+		const fresh = await SELF.fetch(`${ORIGIN}/thread`, {
+			method: 'POST',
+			headers,
+			body: `ids=9003&${body}`,
+		})
+		expect(await fresh.json()).toEqual({ chatThread: null, chatResult: 14 })
+
+		const withMembers = await SELF.fetch(`${ORIGIN}/thread/withmembers`, {
+			method: 'POST',
+			headers,
+			body: 'ids=9003',
+		})
+		expect(withMembers.status).toBe(403)
+		expect(await findThreadWithMembers(env.DB, [banned, 9003])).toBeNull()
+
+		// A conversation they already share still opens.
+		const reopened = await SELF.fetch(`${ORIGIN}/thread/withmembers`, {
+			method: 'POST',
+			headers,
+			body: 'ids=9002',
+		})
+		expect(await reopened.json()).toMatchObject({ chatThreadId: threadId })
+
+		const added = await SELF.fetch(`${ORIGIN}/thread/${threadId}/member/9003`, {
+			method: 'POST',
+			headers,
+		})
+		expect(await added.json()).toBe(14)
+		expect(await isThreadMember(env.DB, threadId, 9003)).toBe(false)
 
 		const renamed = await SELF.fetch(`${ORIGIN}/thread/${threadId}/rename`, {
 			method: 'PUT',

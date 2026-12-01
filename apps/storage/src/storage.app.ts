@@ -12,7 +12,13 @@ import {
 	withNotFound,
 	withOnError,
 } from '@repo/hono-helpers'
-import { isStaff as hasStaffRole, validateAndGetAccountId, validateAndGetRoles } from '@repo/jwt'
+import {
+	can,
+	isStaff as hasStaffRole,
+	PERMISSIONS,
+	validateAndGetAccountId,
+	validateAndGetRoles,
+} from '@repo/jwt'
 
 import {
 	AUTHED,
@@ -342,7 +348,7 @@ const app = new Hono<App>()
 			const id = await validateAndGetAccountId(c.req.raw, secret)
 			if (id === null) return c.body(null, 401)
 			const roles = await validateAndGetRoles(c.req.raw, secret)
-			if (!roles?.includes('developer')) return c.json({ error: 'Forbidden' }, 403)
+			if (!(await can(roles, PERMISSIONS.VIDEO_UPLOAD))) return c.json({ error: 'Forbidden' }, 403)
 
 			const body = (await c.req.json().catch(() => ({}))) as { filename?: unknown }
 			const filename = typeof body.filename === 'string' ? body.filename.trim() : ''

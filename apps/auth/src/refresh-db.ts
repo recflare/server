@@ -12,7 +12,24 @@
 /** Refresh tokens live this long (s) before the client must log in again. */
 export const REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60 // 30 days
 
-/** Schema DDL (mirror of migrations/0003_refresh_tokens.sql + 0006). */
+/**
+ * Schema DDL (mirror of migrations/0021_login_tokens.sql). The table is deployed but
+ * UNUSED: nothing reads or writes it. It was made for a `login_token` grant behind
+ * `POST /account/me/createlogintoken`, which stayed a log-only stub (see auth.app.ts)
+ * because what the client sends there has never been observed. The migration's own header
+ * describes that intended design, not anything this worker does.
+ */
+const LOGIN_TOKEN_SCHEMA_DDL: string[] = [
+	`CREATE TABLE IF NOT EXISTS login_tokens (
+		token_hash TEXT PRIMARY KEY,
+		account_id INTEGER NOT NULL,
+		created_at INTEGER NOT NULL,
+		expires_at INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_login_tokens_account ON login_tokens (account_id)`,
+]
+
+/** Schema DDL (mirror of migrations/0003_refresh_tokens.sql + 0006, and 0021). */
 export const REFRESH_SCHEMA_DDL: string[] = [
 	`CREATE TABLE IF NOT EXISTS refresh_tokens (
 		token_hash TEXT PRIMARY KEY,
@@ -22,6 +39,7 @@ export const REFRESH_SCHEMA_DDL: string[] = [
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_account ON refresh_tokens (account_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires ON refresh_tokens (expires_at)`,
+	...LOGIN_TOKEN_SCHEMA_DDL,
 ]
 
 /** SHA-256 hex of the token. Tokens are high-entropy random, so no salt is needed. */

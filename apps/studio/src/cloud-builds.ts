@@ -16,7 +16,9 @@ import {
 	studioBundleR2Key,
 } from '@repo/domain'
 import {
+	can,
 	generateStudioBuildValidationToken,
+	PERMISSIONS,
 	validateAndGetAccountId,
 	validateAndGetRoles,
 } from '@repo/jwt'
@@ -808,10 +810,11 @@ async function enqueueAvatar(
 	if (!targets.length || targets.some((t) => t !== 0 && t !== 2))
 		return c.json(fail('Invalid build targets.'), 503)
 	const access = await avatarStudioFlags(c.env.DB, accountId)
+		const isDev = await can(roles, PERMISSIONS.AVATAR_DEV_SLOTS)
 	const permittedItemTypes = AVATAR_STUDIO_SLOTS.filter(
 		(slot) =>
 			(access & avatarItemAccessBit(slot)) !== 0 &&
-			(![104, 203].includes(slot) || roles.includes('developer'))
+			(![104, 203].includes(slot) || isDev)
 	)
 	const job: Job = {
 		kind: 'avatar',
@@ -825,7 +828,7 @@ async function enqueueAvatar(
 			createdAt: save.created_at,
 			price: Number(item.Price ?? 0),
 			creatorAccountId: accountId,
-			canCreateRoomieEquipment: roles.includes('developer'),
+			canCreateRoomieEquipment: isDev,
 			permittedItemTypes,
 		},
 		buildId: numericId(),

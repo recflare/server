@@ -191,7 +191,7 @@ export type Variables = SharedHonoVariables & {
 	 */
 	staffId: number
 	/**
-	 * The roles on that same token, set beside `staffId` so `requireDeveloper` can narrow a
+	 * The roles on that same token, set beside `staffId` so `requirePermission` can narrow a
 	 * staff route to developers without verifying the token again.
 	 */
 	staffRoles: string[]

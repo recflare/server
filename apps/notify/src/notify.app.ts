@@ -3,7 +3,12 @@ import { useWorkersLogger } from 'workers-tagged-logger'
 
 import { createNotification, writeAuditLog } from '@repo/domain'
 import { logger, withDefaultCors, withNotFound, withOnError } from '@repo/hono-helpers'
-import { isStaff, validateAndGetAccountId, validateAndGetRoles } from '@repo/jwt'
+import {
+	can,
+	PERMISSIONS,
+	validateAndGetAccountId,
+	validateAndGetRoles,
+} from '@repo/jwt'
 
 import {
 	COACH_MESSAGE_TYPE,
@@ -188,7 +193,7 @@ const requireAdmin: MiddlewareHandler<App> = async (c, next) => {
 	const accountId = await validateAndGetAccountId(c.req.raw, secret)
 	if (accountId === null) return c.json({ error: 'Unauthorized' }, 401)
 
-	if (!isStaff(roles)) {
+	if (!(await can(roles, PERMISSIONS.STAFF_ACCESS))) {
 		// Recorded like any other call: a signed-in account reaching for an admin endpoint is
 		// exactly what an audit trail is kept for, and unlike the 401 above we know who it was.
 		await recordInternalCall(c, accountId, 403)
@@ -212,9 +217,9 @@ const requireAdmin: MiddlewareHandler<App> = async (c, next) => {
  * passes the staff gate but is refused here (403, audited by that gate like any refusal).
  * Runs after `requireAdmin`, so a missing or invalid token is still its 401.
  */
-const requireDeveloper: MiddlewareHandler<App> = async (c, next) => {
+const requireBroadcast: MiddlewareHandler<App> = async (c, next) => {
 	const roles = await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get())
-	if (!roles?.includes('developer')) return c.json({ error: 'Forbidden' }, 403)
+	if (!(await can(roles, PERMISSIONS.BROADCAST_SEND))) return c.json({ error: 'Forbidden' }, 403)
 	await next()
 }
 
@@ -304,7 +309,7 @@ const app = new Hono<App>()
 		return c.json({ success: true, ...result })
 	})
 
-	.post('/internal/broadcast', requireDeveloper, async (c) => {
+	.post('/internal/broadcast', requireBroadcast, async (c) => {
 		const body = await c.req
 			.json<{ notificationType?: string | number; data?: Record<string, unknown> }>()
 			.catch(() => null)
@@ -317,7 +322,7 @@ const app = new Hono<App>()
 	})
 
 	// Send a coach/system direct message to every currently-online player.
-	.post('/internal/coach-message-all', requireDeveloper, async (c) => {
+	.post('/internal/coach-message-all', requireBroadcast, async (c) => {
 		const body = await c.req.json<{ messageContent?: string }>().catch(() => null)
 		const content = typeof body?.messageContent === 'string' ? body.messageContent.trim() : ''
 		if (content === '') return c.json({ error: 'messageContent is required' }, 400)
@@ -332,7 +337,7 @@ const app = new Hono<App>()
 	// frame carries the stored row's id. The broadcast stays unstored — it reaches everyone
 	// online at once, so a row per player would be thousands of writes per maintenance
 	// notice, for something nobody needs to re-read.
-	.post('/internal/coach-message', requireDeveloper, async (c) => {
+	.post('/internal/coach-message', requireBroadcast, async (c) => {
 		const body = await c.req
 			.json<{ playerId?: number; messageContent?: string }>()
 			.catch(() => null)

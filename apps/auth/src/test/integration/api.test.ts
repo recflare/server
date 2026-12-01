@@ -278,6 +278,28 @@ describe('auth worker routes', () => {
 		])
 	})
 
+	// Android has no verifiable platform identity at all, so the WHOLE platform is stubbed:
+	// any id answers a canned password-required entry echoing that id, GET or POST.
+	test.each(['GET', 'POST'])(
+		'%s /cachedlogin/forplatformid/6/:id returns the canned Android entry for any id',
+		async (method) => {
+			const res = await exports.default.fetch(
+				`${ORIGIN}/cachedlogin/forplatformid/6/g1234567890`,
+				{ method }
+			)
+			expect(res.status).toBe(200)
+			expect(await res.json()).toEqual([
+				{
+					platform: 6,
+					platformId: 'g1234567890',
+					accountId: 1,
+					lastLoginTime: '2026-07-19T17:13:29.225Z',
+					requirePassword: true,
+				},
+			])
+		}
+	)
+
 	// Only Steam (0) and Meta (1) can be verified — Steam by its signed platform_auth
 	// ticket, Meta by validating its nonce with Meta. Every OTHER platform is rejected
 	// on the platform-authenticated grants: we won't bind or authorize an identity we
@@ -757,6 +779,41 @@ describe('auth worker routes', () => {
 		expect(payload.role).toEqual(expect.arrayContaining(['gameClient', 'developer', 'moderator']))
 		// developer is a different grant. It does not set the account's hasStudio flag.
 		expect(payload.role).not.toContain('betastudio')
+	})
+
+	test('a developer token inherits moderator even without the moderator flag', async () => {
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					accountId: 9092,
+					username: 'DevOnlyPlayer',
+					passwordHash: await hashPassword(LOGIN_PASSWORD),
+					isDeveloper: true,
+				})
+			)
+			.run()
+		const payload = await tokenFor(`account_id=9092&password=${LOGIN_PASSWORD}`)
+		// admin ⊃ developer ⊃ moderator: a developer carries moderator too.
+		expect(payload.role).toContain('developer')
+		expect(payload.role).toContain('moderator')
+		expect(payload.role).not.toContain('admin')
+	})
+
+	test('an admin token carries admin, developer and moderator', async () => {
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					accountId: 9093,
+					username: 'AdminTokenPlayer',
+					passwordHash: await hashPassword(LOGIN_PASSWORD),
+					isAdmin: true,
+				})
+			)
+			.run()
+		const payload = await tokenFor(`account_id=9093&password=${LOGIN_PASSWORD}`)
+		expect(payload.role).toEqual(
+			expect.arrayContaining(['gameClient', 'admin', 'developer', 'moderator'])
+		)
 	})
 
 	// RecFlare Studio treats the role claim `betastudio` as permission to upload.
@@ -1807,6 +1864,18 @@ describe('auth worker routes', () => {
 		expect(refreshed.json.refresh_token).not.toBe(refreshToken)
 	})
 
+	// Log-only stubs: they must keep answering the 404 the client has always had.
+	test('the unimplemented login-token paths still answer 404', async () => {
+		const create = await exports.default.fetch(`${ORIGIN}/account/me/createlogintoken`, {
+			method: 'POST',
+		})
+		expect(create.status).toBe(404)
+		const forget = await exports.default.fetch(`${ORIGIN}/cachedlogin/current`, {
+			method: 'DELETE',
+		})
+		expect(forget.status).toBe(404)
+	})
+
 	test('a refreshed token carries the identity bound to the account', async () => {
 		// A Steam-bound account: only a verified ticket writes `platformId`, so seed it
 		// directly rather than posting an (unverified) platform_id on the login.
@@ -2456,16 +2525,61 @@ describe('auth worker routes', () => {
 		expect(await res.json()).toEqual([4242])
 	})
 
-	test('GET /role/moderator?id= filters on the moderator flag alone', async () => {
+	test('GET /role/moderator?id= includes developers and admins (the hierarchy)', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
 			.bind(JSON.stringify({ accountId: 4343, username: 'ModPlayer', isModerator: true }))
 			.run()
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
 			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer', isDeveloper: true }))
 			.run()
-		// The two roles are independent flags: a developer is not implicitly a moderator.
-		const res = await exports.default.fetch(`${ORIGIN}/role/moderator?id=4242&id=4343&id=42`)
-		expect(await res.json()).toEqual([4343])
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(JSON.stringify({ accountId: 4240, username: 'AdminRolePlayer', isAdmin: true }))
+			.run()
+		// admin ⊃ developer ⊃ moderator: a developer and an admin both read as moderators, in
+		// query order; a plain account (42) does not.
+		const res = await exports.default.fetch(
+			`${ORIGIN}/role/moderator?id=4242&id=4343&id=4240&id=42`
+		)
+		expect(await res.json()).toEqual([4242, 4343, 4240])
+	})
+
+	test('GET /role/* is hierarchy-aware: an admin reads as developer and moderator', async () => {
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(JSON.stringify({ accountId: 4240, username: 'AdminRolePlayer', isAdmin: true }))
+			.run()
+		expect(await (await exports.default.fetch(`${ORIGIN}/role/admin/4240`)).json()).toBe(true)
+		expect(await (await exports.default.fetch(`${ORIGIN}/role/developer/4240`)).json()).toBe(true)
+		expect(await (await exports.default.fetch(`${ORIGIN}/role/moderator/4240`)).json()).toBe(true)
+		// A plain developer is not an admin.
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer', isDeveloper: true }))
+			.run()
+		expect(await (await exports.default.fetch(`${ORIGIN}/role/admin/4242`)).json()).toBe(false)
+	})
+
+	test('GET /role/screenshare?id= filters on the staff screenshare grant', async () => {
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(JSON.stringify({ accountId: 4545, username: 'SharePlayer', hasScreenshare: true }))
+			.run()
+		const res = await exports.default.fetch(`${ORIGIN}/role/screenshare?id=42&id=4545&id=99999`)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual([4545])
+		const none = await exports.default.fetch(`${ORIGIN}/role/screenshare?id=42`)
+		expect(await none.json()).toEqual([])
+		// 100+ ids arrive as a POSTed form body instead of a query string — same answer.
+		const posted = await exports.default.fetch(`${ORIGIN}/role/screenshare`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/x-www-form-urlencoded' },
+			body: 'id=42&id=4545&id=99999',
+		})
+		expect(posted.status).toBe(200)
+		expect(await posted.json()).toEqual([4545])
+		const one = await exports.default.fetch(`${ORIGIN}/role/screenshare`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/x-www-form-urlencoded' },
+			body: 'id=4545',
+		})
+		expect(await one.json()).toEqual([4545])
 	})
 
 	// The single lookup keeps its own shape — the bulk form must not have changed it.
@@ -2574,21 +2688,26 @@ describe('auth worker routes', () => {
 			)
 		)
 		expect([...documented].sort()).toEqual([
+			'DELETE /cachedlogin/current',
 			'GET /account/me/2fa',
 			'GET /cachedlogin/forplatformid/{platform}/{id}',
 			'GET /eac/challenge',
 			'GET /oculus/nonce',
 			'GET /privileges/me/restrictions',
+			'GET /role/admin',
+			'GET /role/admin/{id}',
 			'GET /role/developer',
 			'GET /role/developer/{id}',
 			'GET /role/moderator',
 			'GET /role/moderator/{id}',
+			'GET /role/screenshare',
 			'GET /role/screenshare/{id}',
 			'POST /account/me/2fa/disable',
 			'POST /account/me/2fa/email',
 			'POST /account/me/2fa/totp',
 			'POST /account/me/2fa/totp/confirm',
 			'POST /account/me/changepassword',
+			'POST /account/me/createlogintoken',
 			'POST /account/recoverpassword',
 			'POST /account/resetpassword',
 			'POST /cachedlogin/forplatformid/{platform}/{id}',
@@ -2597,6 +2716,9 @@ describe('auth worker routes', () => {
 			'POST /connect/device/deny',
 			'POST /connect/deviceauthorization',
 			'POST /connect/token',
+			'POST /role/developer',
+			'POST /role/moderator',
+			'POST /role/screenshare',
 		])
 
 		// Every operation carries a summary — a path present but undescribed is not

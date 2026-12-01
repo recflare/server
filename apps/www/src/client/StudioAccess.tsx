@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 
-import { call, isAdmin, useAction } from './api'
+import { call, isStaff, useAction } from './api'
 
 /**
  * Studio access: who may upload from RecFlare Studio (and use the Avatar Studio features
@@ -47,7 +47,7 @@ function AccessPage({
 	manage: boolean
 	navigate: (to: string) => void
 }) {
-	const staff = manage && account !== undefined && account !== null && isAdmin()
+	const staff = manage && account !== undefined && account !== null && isStaff()
 	const [granted, setGranted] = useState(false)
 	const [rows, setRows] = useState<AccessRow[]>([])
 	const [loading, setLoading] = useState(false)
@@ -62,7 +62,7 @@ function AccessPage({
 			authed: true,
 		})
 		setGranted((kind === 'studio' ? me.granted : me[kind]) === true)
-		if (manage && isAdmin()) {
+		if (manage && isStaff()) {
 			const page = await call<{ accounts: AccessRow[] }>(`/api/staff/studio-access?kind=${kind}`, {
 				authed: true,
 			})
@@ -249,7 +249,7 @@ type Props = {
 
 /** The `/settings/recroomstudio` page: this account's own access, one card per kind. */
 export function StudioAccessPage(props: Props) {
-	const staff = props.account != null && isAdmin()
+	const staff = props.account != null && isStaff()
 	return (
 		<main className="shell wide">
 			<h1>RecFlare Studio access</h1>

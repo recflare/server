@@ -35,6 +35,7 @@ import type { D1ExecResult } from '../d1'
  *   runx admin set-password    --account 1 [--remote]
  *   runx admin clear-password  --username alice [--remote]
  *   runx admin lookup          --username alice [--remote]
+ *   runx admin grant-admin     --account 1 [--revoke] [--remote]
  *   runx admin grant-developer --account 1 [--revoke] [--remote]
  *   runx admin grant-influencer --account 1 [--revoke] [--remote]
  *   runx admin grant-plus      --username alice [--revoke] [--remote]
@@ -177,6 +178,13 @@ function grantRoleCommand(name: string, jsonKey: string, roleLabel: string, noun
 		})
 }
 
+/**
+ * The admin role, the account's `isAdmin` flag. The top of the staff hierarchy (admin ⊃
+ * developer ⊃ moderator — see `@repo/jwt`'s RBAC policy). `auth` stamps `admin`, `developer`
+ * and `moderator` into the token's `role` claim on the next login. Deliberately has NO web
+ * grant path, so this command is the ONLY way to make an admin.
+ */
+const grantAdmin = grantRoleCommand('grant-admin', 'isAdmin', 'admin')
 const grantDeveloper = grantRoleCommand('grant-developer', 'isDeveloper', 'developer')
 const grantModerator = grantRoleCommand('grant-moderator', 'isModerator', 'moderator')
 /**
@@ -586,6 +594,7 @@ const lookup = new Command('lookup')
 			json_extract(data, '$.createdAt') AS createdAt,
 			json_extract(data, '$.lastLoginTime') AS lastLoginTime,
 			(json_extract(data, '$.passwordHash') IS NOT NULL) AS hasPassword,
+			(json_extract(data, '$.isAdmin') = 1) AS isAdmin,
 			(json_extract(data, '$.isDeveloper') = 1) AS isDeveloper,
 			(json_extract(data, '$.isModerator') = 1) AS isModerator,
 			(json_extract(data, '$.isInfluencer') = 1) AS isInfluencer,
@@ -605,6 +614,7 @@ const lookup = new Command('lookup')
 					: String(v as number | string | boolean)
 		const boolKeys = new Set([
 			'hasPassword',
+			'isAdmin',
 			'isDeveloper',
 			'isModerator',
 			'isInfluencer',
@@ -625,6 +635,7 @@ export const adminCmd = new Command('admin')
 	.action((_opts, command: Command) => command.outputHelp())
 	.addCommand(setPassword)
 	.addCommand(clearPassword)
+	.addCommand(grantAdmin)
 	.addCommand(grantDeveloper)
 	.addCommand(grantModerator)
 	.addCommand(grantInfluencer)
@@ -645,6 +656,7 @@ Examples:
   $ runx admin set-password --account 1               # prompts, hidden
   $ echo "s3cret" | runx admin set-password --account 1
   $ runx admin clear-password --username alice
+  $ runx admin grant-admin --account 1 [--revoke]    # top staff role; the ONLY way to make one
   $ runx admin grant-developer --account 1 [--revoke]
   $ runx admin grant-moderator --username alice --remote
   $ runx admin grant-plus --username alice          # Rec Room Plus; takes effect next login

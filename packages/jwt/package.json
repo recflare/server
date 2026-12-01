@@ -10,6 +10,7 @@
 		"check:types": "run-tsc"
 	},
 	"dependencies": {
+		"@rbac/rbac": "3.0.0",
 		"@repo/domain": "workspace:*",
 		"hono": "4.13.5"
 	},

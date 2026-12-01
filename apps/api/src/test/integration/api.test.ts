@@ -442,18 +442,41 @@ describe('public endpoints', () => {
 		}
 	})
 
-	test('GET /api/gameconfigs/v1/all enables only the 2026 Roomie companion', async () => {
-		for (const version of ['20260323.14', '20250718.01']) {
+	test('GET /api/gameconfigs/v1/all enables Roomie only for a player who turned it on', async () => {
+		const configsFor = async (accountId: string, version: string) => {
 			const res = await exports.default.fetch(`${ORIGIN}/api/gameconfigs/v1/all`, {
-				headers: await bearer('42', undefined, version),
+				headers: await bearer(accountId, undefined, version),
 			})
 			expect(res.status).toBe(200)
 			const entries = (await res.json()) as Array<{ Key: string; Value: string }>
-			const configs = Object.fromEntries(entries.map((entry) => [entry.Key, entry.Value]))
-			expect(configs['RoomieAI.System.Enabled']).toBe(version === '20260323.14' ? 'true' : 'False')
-			expect(configs['RoomieAI.SupportNoAIMode']).toBe('true')
-			expect(configs['RoomieAI.SupportLowEnergyMode']).toBe('true')
 			expect(entries.filter((entry) => entry.Key === 'RoomieAI.System.Enabled')).toHaveLength(1)
+			return Object.fromEntries(entries.map((entry) => [entry.Key, entry.Value]))
+		}
+		await env.RECFLARE_PLAYER_SETTINGS.put(
+			'player:4301',
+			JSON.stringify({ 'Recroom.OOBE': '77', 'Recflare.Roomie.Enabled': 'true' })
+		)
+		await env.RECFLARE_PLAYER_SETTINGS.put(
+			'player:4302',
+			JSON.stringify({ 'Recflare.Roomie.Enabled': 'false' })
+		)
+		// Any point release of the one Roomie build, and both fallback gates either way.
+		for (const version of ['20260323', '20260323.01', '20260323.14']) {
+			const on = await configsFor('4301', version)
+			expect(on['RoomieAI.System.Enabled'], version).toBe('true')
+			expect(on['RoomieAI.SupportNoAIMode']).toBe('true')
+			expect(on['RoomieAI.SupportLowEnergyMode']).toBe('true')
+			// Turned off, or never touched the switch (no settings at all): no Roomie.
+			for (const accountId of ['4302', '4303']) {
+				const off = await configsFor(accountId, version)
+				expect(off['RoomieAI.System.Enabled'], version).toBe('False')
+				expect(off['RoomieAI.SupportNoAIMode']).toBe('true')
+				expect(off['RoomieAI.SupportLowEnergyMode']).toBe('true')
+			}
+		}
+		// Every other build has no Roomie, whatever its player's setting.
+		for (const version of ['20250718.01', '20250424.01', '20231207']) {
+			expect((await configsFor('4301', version))['RoomieAI.System.Enabled'], version).toBe('False')
 		}
 	})
 
@@ -9439,15 +9462,15 @@ describe('player events', () => {
 		exports.default.fetch(`${ORIGIN}${path}`, sub ? { headers: await bearer(sub) } : undefined)
 
 	/**
-	 * The stored RECORD behind an envelope's event — what the v1 reads serve. The envelope
-	 * drops `State`, adds `Tags`/`BroadcastingRoomInstanceId`, and turns a null `ImageName`
-	 * into `""`, so going back the other way undoes exactly those.
+	 * The RECORD behind an envelope's event — what the v1 reads serve. The envelope drops
+	 * `State`, adds `Tags`, and turns a null `ImageName` into `""`, so going back the other
+	 * way undoes exactly those. Both carry the live `BroadcastingRoomInstanceId`.
 	 */
 	const asRecord = (
 		event: PlayerEventEnvelope,
 		imageName: string | null = event.ImageName
 	): PlayerEvent => {
-		const { Tags: _tags, BroadcastingRoomInstanceId: _broadcast, ...rest } = event
+		const { Tags: _tags, ...rest } = event
 		return { ...rest, ImageName: imageName, State: 0 }
 	}
 
@@ -9836,7 +9859,8 @@ describe('player events', () => {
 		const res = await get(`/api/playerevents/v1/${upcoming.PlayerEventId}`)
 		expect(res.status).toBe(200)
 		// No envelope here — unlike the writes — and the bare RECORD, which carries `State`
-		// and neither `Tags` nor `BroadcastingRoomInstanceId`.
+		// and not `Tags`. It does carry `BroadcastingRoomInstanceId` (null: nothing is
+		// broadcasting), read live like everywhere else.
 		const body = await res.json()
 		expect(body).toEqual(asRecord(upcoming))
 		expect(Object.hasOwn(body as object, 'Tags')).toBe(false)
@@ -10500,6 +10524,85 @@ describe('player events', () => {
 		const unknown = await get('/api/playerevents/v1/999999/responses')
 		expect(unknown.status).toBe(200)
 		expect(await unknown.json()).toEqual([])
+	})
+
+	test('POST /api/playerevents/v1/broadcast answers the room server’s broadcast state', async () => {
+		const event = await create({
+			RoomId: 3,
+			Name: 'Broadcast Night',
+			StartTime: at(-HOUR),
+			EndTime: at(HOUR),
+			IsMultiInstance: true,
+		})
+		const id = event.PlayerEventId
+		expect(event.BroadcastingRoomInstanceId).toBeNull()
+		const broadcast = (body: unknown, sub = '42') =>
+			post('/api/playerevents/v1/broadcast', body, sub)
+
+		// Tachyon's report (`match` POST /tachyon/broadcast) is what writes this row; with it
+		// in place a start answers at once, in the v2 write envelope, with the instance set.
+		await env.DB.prepare(
+			`INSERT INTO event_broadcast (event_id, room_instance_id, broadcaster_id, started_at)
+			 VALUES (?1, 1000777, 42, ?2)`
+		)
+			.bind(id, at(0))
+			.run()
+		let res = await broadcast({ PlayerEventId: id, BroadcastRoomInstanceId: 1000777 })
+		expect(res.status).toBe(200)
+		const started = (await res.json()) as PlayerEventResult
+		expect(started.Result).toBe(0)
+		expect(started.TagModifyResult).toEqual({ Result: 0, Tags: [] })
+		expect(started.PlayerEvent.PlayerEventId).toBe(id)
+		expect(started.PlayerEvent.BroadcastingRoomInstanceId).toBe(1000777)
+
+		// Every read carries it while it runs: the record, the feed, the bulk read, the envelope.
+		const record = (await (await get(`/api/playerevents/v1/${id}`)).json()) as PlayerEvent
+		expect(record.BroadcastingRoomInstanceId).toBe(1000777)
+		const feed = (await (await get('/api/playerevents/v1')).json()) as PlayerEvent[]
+		expect(feed.find((e) => e.PlayerEventId === id)?.BroadcastingRoomInstanceId).toBe(1000777)
+		const bulk = (await (await get(`/api/playerevents/v1/bulk?id=${id}`)).json()) as PlayerEvent[]
+		expect(bulk[0]?.BroadcastingRoomInstanceId).toBe(1000777)
+		const v2 = (await (await get(`/api/playerevents/v2/${id}`)).json()) as PlayerEventResult
+		expect(v2.PlayerEvent.BroadcastingRoomInstanceId).toBe(1000777)
+
+		// An edit rewrites the blob, but the broadcast is not on it: neither lost nor stored.
+		await post(`/api/playerevents/v2/${id}`, { Name: 'Broadcast Night (renamed)' })
+		const blob = await env.DB.prepare('SELECT data FROM event WHERE id = ?1')
+			.bind(id)
+			.first<{ data: string }>()
+		expect(Object.hasOwn(JSON.parse(blob!.data) as object, 'BroadcastingRoomInstanceId')).toBe(
+			false
+		)
+		expect(
+			((await (await get(`/api/playerevents/v1/${id}`)).json()) as PlayerEvent)
+				.BroadcastingRoomInstanceId
+		).toBe(1000777)
+
+		// Once the room server reports the stop, a stop answers with no instance.
+		await env.DB.prepare('DELETE FROM event_broadcast WHERE event_id = ?1').bind(id).run()
+		res = await broadcast({ PlayerEventId: id, BroadcastRoomInstanceId: null })
+		expect(
+			((await res.json()) as PlayerEventResult).PlayerEvent.BroadcastingRoomInstanceId
+		).toBeNull()
+		res = await broadcast({ PlayerEventId: id })
+		expect(
+			((await res.json()) as PlayerEventResult).PlayerEvent.BroadcastingRoomInstanceId
+		).toBeNull()
+
+		// Creator only; a bad body, an unknown event and no token are refused.
+		expect((await broadcast({ PlayerEventId: id }, '43')).status).toBe(403)
+		expect((await broadcast({ PlayerEventId: 999999 })).status).toBe(404)
+		expect((await broadcast({})).status).toBe(400)
+		expect((await broadcast({ PlayerEventId: id, BroadcastRoomInstanceId: 'x' })).status).toBe(400)
+		const anonymous = await exports.default.fetch(`${ORIGIN}/api/playerevents/v1/broadcast`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ PlayerEventId: id }),
+		})
+		expect(anonymous.status).toBe(401)
+
+		// A live public event would skew the feed and profile tests that count events.
+		expect((await post(`/api/playerevents/v2/delete/${id}`, undefined)).status).toBe(200)
 	})
 
 	test('POST /api/playerevents/v1/respond rejects a bad body, an unknown event and no token', async () => {
@@ -11323,6 +11426,7 @@ describe('openapi', () => {
 			'POST /api/messages/v3/delete',
 			'POST /api/playerReputation/v1/bulk',
 			'POST /api/playerReputation/v2/bulk',
+			'POST /api/playerevents/v1/broadcast',
 			'POST /api/playerevents/v1/bulk',
 			'POST /api/playerevents/v1/bulkInvite',
 			'POST /api/playerevents/v1/report',

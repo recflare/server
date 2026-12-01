@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 
-import { call, useAction, usernamesFor, where } from './api'
+import { call, CallError, useAction, usernamesFor, where } from './api'
 
 import type { FormEvent } from 'react'
 import type { ChatMessage } from '../../../chat/src/message-db'
@@ -73,6 +73,21 @@ function titleOf(thread: Thread, me: number, names: Names): string {
 
 const timeOf = (iso: string) =>
 	new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+
+/**
+ * A thread's newer page laid over what is already shown, newest first. The send answers with a
+ * shorter page than the poll asks for, and taking it alone would drop the older messages until
+ * the next poll.
+ */
+function mergeMessages(next: ChatMessage[], shown: ChatMessage[]): ChatMessage[] {
+	const byId = new Map([...shown, ...next].map((m) => [m.chatMessageId, m]))
+	return [...byId.values()]
+		.sort((a, b) => b.chatMessageId - a.chatMessageId)
+		.slice(0, MESSAGE_COUNT)
+}
+
+/** How close to the end, in pixels, still counts as reading the newest message. */
+const STICK_PX = 80
 
 /** Run `load` now and then every `ms`, skipping turns while the tab is hidden. */
 function usePoll(load: (stale: () => boolean) => Promise<void>, ms: number, key: unknown) {
@@ -160,12 +175,18 @@ function Inbox({
 		setNames((known) => new Map([...known, ...found]))
 	}
 
+	/** Loaded with the first thread list and kept: retried by the poll only until it succeeds. */
+	const loaded = useRef<Relationship[] | null>(null)
+
 	const error = usePoll(
 		async (stale) => {
+			// Together, so no preview is drawn before the blocked list is known.
 			const [list, related] = await Promise.all([
 				call<Thread[]>(`${where().chat}/thread?MessageCount=${THREAD_COUNT}`, { authed: true }),
-				call<Relationship[]>(`${where().api}/api/relationships/v2/get`, { authed: true }),
+				loaded.current ??
+					call<Relationship[]>(`${where().api}/api/relationships/v2/get`, { authed: true }),
 			])
+			loaded.current = related
 			if (stale()) return
 			setThreads(list)
 			setRelationships(related)
@@ -274,13 +295,25 @@ function Conversation({
 	const send = useAction()
 	const log = useRef<HTMLOListElement>(null)
 	const read = useRef(0)
+	/** Whether the log follows new messages: off while the viewer has scrolled up to read. */
+	const stick = useRef(true)
 
 	const error = usePoll(
 		async (stale) => {
-			const next = await call<OpenThread>(
-				`${where().chat}/thread/${threadId}?messageCount=${MESSAGE_COUNT}`,
-				{ authed: true }
-			)
+			let next: OpenThread
+			try {
+				next = await call<OpenThread>(
+					`${where().chat}/thread/${threadId}?messageCount=${MESSAGE_COUNT}`,
+					{ authed: true }
+				)
+			} catch (err) {
+				// Gone, or left in game: leaving this view is what ends the poll.
+				if (err instanceof CallError && err.status === 404) {
+					if (!stale()) navigate('/messages')
+					return
+				}
+				throw err
+			}
 			if (stale()) return
 			setThread(next)
 			await learn([...next.playerIds, ...next.messages.map((m) => m.senderPlayerId)])
@@ -297,7 +330,7 @@ function Conversation({
 
 	const newestId = thread?.messages[0]?.chatMessageId
 	useEffect(() => {
-		log.current?.scrollTo({ top: log.current.scrollHeight })
+		if (stick.current) log.current?.scrollTo({ top: log.current.scrollHeight })
 	}, [newestId])
 
 	const submit = (e: FormEvent) => {
@@ -314,7 +347,15 @@ function Conversation({
 			)
 			if (res.ChatResult === PLAYER_BANNED) throw new Error('You can’t send messages while banned.')
 			if (res.ChatResult !== 0) throw new Error('That message couldn’t be sent.')
-			if (res.chatThread) setThread(res.chatThread)
+			const sent = res.chatThread
+			// Your own message is always scrolled to.
+			stick.current = true
+			if (sent) {
+				setThread((current) => ({
+					...sent,
+					messages: mergeMessages(sent.messages, current?.messages ?? []),
+				}))
+			}
 			setDraft('')
 			return ''
 		})
@@ -332,7 +373,13 @@ function Conversation({
 				</button>
 				<strong>{thread ? titleOf(thread, me, names) : ''}</strong>
 			</header>
-			<ol ref={log}>
+			<ol
+				ref={log}
+				onScroll={(e) => {
+					const el = e.currentTarget
+					stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < STICK_PX
+				}}
+			>
 				{shown.map((m) =>
 					m.senderPlayerId === SYSTEM_SENDER ? (
 						<li key={m.chatMessageId} className="notice">

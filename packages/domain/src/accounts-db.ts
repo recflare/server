@@ -146,9 +146,18 @@ export interface Account {
 	 */
 	passwordHash?: string
 	/**
+	 * Whether this account holds the admin role (backs GET /role/admin/:id and the
+	 * token's `role` claim). The top of the staff hierarchy: an admin inherits
+	 * developer and moderator (see `apps/auth`'s `accountRoles` and `@repo/jwt`'s
+	 * RBAC policy). Web-granting an admin is deliberately impossible — only an operator
+	 * grants it, via `runx admin grant-admin`. Absent/false means no role.
+	 */
+	isAdmin?: boolean
+	/**
 	 * Whether this account holds the developer role (backs GET /role/developer/:id
-	 * and the token's `role` claim). Not set by any player-facing flow — only an
-	 * operator grants it, via `runx admin grant-developer`. Absent/false means no role.
+	 * and the token's `role` claim). A developer inherits moderator. Granted by an
+	 * operator (`runx admin grant-developer`) or by an admin from the staff panel.
+	 * Absent/false means no role.
 	 */
 	isDeveloper?: boolean
 	/**
@@ -597,7 +606,7 @@ export async function listStudioAccounts(
  */
 export async function listFlaggedAccounts(
 	db: D1Database,
-	flag: 'isModerator' | 'isInfluencer' | 'isSandbox'
+	flag: 'isAdmin' | 'isDeveloper' | 'isModerator' | 'isInfluencer' | 'isSandbox'
 ): Promise<Account[]> {
 	const { results } = await db
 		.prepare(`SELECT data FROM account WHERE json_extract(data, ?1) = 1 ORDER BY account_id`)

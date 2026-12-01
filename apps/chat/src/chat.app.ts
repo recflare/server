@@ -48,6 +48,7 @@ import {
 	addThreadMember,
 	ChatThreadType,
 	createThread,
+	findThreadWithMembers,
 	getOrCreateThreadWithMembers,
 	getPartyThreadForPlayer,
 	getThreadForPlayer,
@@ -108,7 +109,7 @@ async function formMessageCount(c: Context<App>, fallback: number): Promise<numb
 /**
  * What a chat action reports back to the client — the reference's ChatResult, usually
  * alongside a payload but sometimes (the DM privacy check) as the whole body. Only these
- * four of the enum's twenty values are reachable here; `ChatResult` in openapi.ts records
+ * five of the enum's twenty values are reachable here; `ChatResult` in openapi.ts records
  * the rest, including the 15/16 privacy refusals nothing on this server can answer.
  */
 const CHAT_SUCCESS = 0
@@ -742,7 +743,9 @@ const app = new Hono<App>()
 				'same envelope a message carries and is stored verbatim, unparsed; the client also sends',
 				'it blank right after `/thread/withmembers`, which opens the thread without posting and',
 				'reports invalid-arguments. Answers a `{ chatThread, chatResult }` wrapper, not a bare',
-				'thread. Pushes ChatMessageReceived to every member (including the sender).',
+				'thread. Pushes ChatMessageReceived to every member (including the sender). A banned',
+				'caller gets 14 (PlayerBanned): nothing is created, posted or pushed, and `chatThread`',
+				'is the thread those players already share, or null.',
 			].join(' '),
 			security: AUTHED,
 			requestBody: form(CreateThreadRequest, 'The member ids and the first message'),
@@ -764,6 +767,16 @@ const app = new Hono<App>()
 			const members = [...new Set([id, ...(await memberIds(c))])]
 			if (members.length < 2 || members.length > MAX_THREAD_MEMBERS) return c.body(null, 400)
 
+			// Checked before anything is written: opening a thread pushes a notice to everyone
+			// named, so a refusal that came after it would still have reached them.
+			if (await isPlayerBanned(c.env.DB, id)) {
+				const existing = await findThreadWithMembers(c.env.DB, members)
+				return c.json({
+					chatThread: existing === null ? null : await getThreadForPlayer(c.env.DB, existing, id),
+					chatResult: CHAT_PLAYER_BANNED,
+				})
+			}
+
 			const { chatThreadId, created } = await getOrCreateThreadWithMembers(c.env.DB, members, id)
 			// A thread nobody has been told about is a thread nobody sees. Push its opening
 			// notice the moment it exists, rather than leaving the conversation to surface on
@@ -771,10 +784,9 @@ const app = new Hono<App>()
 			// called with an empty `messageContents`.
 			if (created) await pushThreadLatestMessage(c, chatThreadId)
 
-			const banned = await isPlayerBanned(c.env.DB, id)
 			const contents = (await formField(c, 'messageContents'))?.trim()
 			const posted =
-				banned || contents === undefined || contents === ''
+				contents === undefined || contents === ''
 					? null
 					: await postMessage(c.env.DB, {
 							chatThreadId,
@@ -791,11 +803,7 @@ const app = new Hono<App>()
 			// The reference answers a wrapper here, not a bare thread.
 			return c.json({
 				chatThread: thread,
-				chatResult: banned
-					? CHAT_PLAYER_BANNED
-					: posted === null
-						? CHAT_INVALID_ARGUMENTS
-						: CHAT_SUCCESS,
+				chatResult: posted === null ? CHAT_INVALID_ARGUMENTS : CHAT_SUCCESS,
 			})
 		}
 	)
@@ -1185,12 +1193,14 @@ const app = new Hono<App>()
 				'fresh empty thread each call would bury the real conversation). Answers the thread with',
 				'a `messages` array — what `messageCount` sizes — rather than the list’s single',
 				'`latestMessage`, so the client can open straight into the conversation. The array is',
-				'always present, empty for a brand-new thread.',
+				'always present, empty for a brand-new thread. A banned caller can fetch a thread they',
+				'already share but cannot open a new one (403).',
 			].join(' '),
 			security: AUTHED,
 			requestBody: form(WithMembersRequest, 'The member ids and the page size'),
 			responses: {
 				200: json(ChatThreadWithMessagesDto, 'The thread with a page of its messages'),
+				403: { description: 'A banned caller naming members they share no thread with' },
 				400: {
 					description: [
 						'Fewer than 2 members (naming only yourself) or more than 50, counting the caller',
@@ -1209,7 +1219,18 @@ const app = new Hono<App>()
 			// rather than a lonely thread.
 			if (members.length < 2 || members.length > MAX_THREAD_MEMBERS) return c.body(null, 400)
 
-			const { chatThreadId, created } = await getOrCreateThreadWithMembers(c.env.DB, members, id)
+			// A banned player may reopen a conversation they are already in, not start one. The
+			// body here is a bare thread with no ChatResult to carry the refusal, hence the 403.
+			const banned = await isPlayerBanned(c.env.DB, id)
+			const existing = banned ? await findThreadWithMembers(c.env.DB, members) : null
+			if (banned && existing === null) {
+				return c.json({ error: 'You can’t start conversations while banned.' }, 403)
+			}
+
+			const { chatThreadId, created } =
+				existing === null
+					? await getOrCreateThreadWithMembers(c.env.DB, members, id)
+					: { chatThreadId: existing, created: false }
 			// The reported bug: this opened the thread silently, so the other player saw
 			// nothing until the first message landed. The opening notice is what tells them.
 			if (created) await pushThreadLatestMessage(c, chatThreadId)
@@ -1291,7 +1312,8 @@ const app = new Hono<App>()
 			[
 				'Any member may rename — there is no owner — and an empty name clears it back to unnamed,',
 				'which renders as the member list. The name is truncated to 128 characters rather than',
-				'rejected. Answers a bare ChatResult: 3 when the caller isn’t on the thread, 0 on success.',
+				'rejected. Answers a bare ChatResult: 3 when the caller isn’t on the thread, 14 when',
+				'they are banned, 0 on success.',
 			].join(' '),
 			{ requestBody: form(RenameThreadRequest, 'The new name') }
 		),
@@ -1462,7 +1484,8 @@ const app = new Hono<App>()
 						schema: { type: 'string' },
 					},
 				],
-				successDescription: '0 success · 3 caller not a member · 4 target already on the thread',
+				successDescription:
+					'0 success · 3 caller not a member · 4 target already on the thread · 14 caller banned',
 			}
 		),
 		async (c) => {
@@ -1473,6 +1496,9 @@ const app = new Hono<App>()
 			if (!(await isThreadMember(c.env.DB, chatThreadId, id))) {
 				return c.json(CHAT_MEMBERSHIP_NOT_FOUND)
 			}
+
+			// Adding someone pushes a notice to the whole thread, so a banned player can't.
+			if (await isPlayerBanned(c.env.DB, id)) return c.json(CHAT_PLAYER_BANNED)
 
 			const playerId = Number.parseInt(c.req.param('playerId'), 10)
 			if (await isThreadMember(c.env.DB, chatThreadId, playerId)) {
