@@ -14,8 +14,7 @@ import type { Env } from './context'
  * rec.net's own site did. The only one www still calls itself is `auth`, for the
  * Turnstile-gated signup grant (see `postAuthForm`).
  */
-const endpoints = (env: Env): Record<string, string> =>
-	buildEndpoints(env.DOMAIN, env.SUBDOMAINS)
+const endpoints = (env: Env): Record<string, string> => buildEndpoints(env.DOMAIN, env.SUBDOMAINS)
 
 export const authBase = (env: Env): string => endpoints(env).Auth
 export const accountsBase = (env: Env): string => endpoints(env).Accounts
@@ -27,6 +26,7 @@ export const matchBase = (env: Env): string => endpoints(env).Matchmaking
 export const cdnBase = (env: Env): string => endpoints(env).CDN
 export const storageBase = (env: Env): string => endpoints(env).Storage
 export const studioBase = (env: Env): string => endpoints(env).Studio
+export const chatBase = (env: Env): string => endpoints(env).Chat
 export const aiBase = (env: Env): string => endpoints(env).AI
 
 /**

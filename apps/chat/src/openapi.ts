@@ -143,7 +143,9 @@ export const ChatResult = z
  * and reports invalid-arguments (1), still with the thread attached.
  */
 export const CreateThreadResponse = z.object({
-	chatThread: ChatThreadDto,
+	chatThread: ChatThreadDto.nullable().describe(
+		'Null only for a banned caller with no such thread'
+	),
 	chatResult: ChatResult,
 })
 

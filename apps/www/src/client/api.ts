@@ -32,6 +32,7 @@ export interface Hosts {
 	cdn: string
 	storage: string
 	studio: string
+	chat: string
 	ai: string
 }
 
@@ -189,6 +190,16 @@ interface CallOptions {
 	refusal?: string
 }
 
+/** A refusal from a worker, keeping the HTTP status for a caller that acts on it. */
+export class CallError extends Error {
+	constructor(
+		message: string,
+		readonly status: number
+	) {
+		super(message)
+	}
+}
+
 /** Call a worker. Returns the parsed body, or throws with something worth showing. */
 export async function call<T = Record<string, unknown>>(
 	url: string,
@@ -225,7 +236,7 @@ export async function call<T = Record<string, unknown>>(
 		if (opts.refusal !== undefined && res.status === 400 && Object.keys(data).length === 0) {
 			throw new Error(opts.refusal)
 		}
-		throw new Error(errorMessage(data, res.status))
+		throw new CallError(errorMessage(data, res.status), res.status)
 	}
 	return data as T
 }

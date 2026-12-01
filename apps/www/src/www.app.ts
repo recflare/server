@@ -102,6 +102,7 @@ import {
 	apiBase,
 	authBase,
 	cdnBase,
+	chatBase,
 	imgBase,
 	matchBase,
 	notifyBase,
@@ -250,6 +251,7 @@ const app = new Hono<App>()
 				cdn: cdnBase(c.env),
 				storage: storageBase(c.env),
 				studio: studioBase(c.env),
+				chat: chatBase(c.env),
 				// The Roomie API key card on the account page saves and removes the player's key
 				// on `ai` directly; nothing about the key passes through www.
 				ai: aiBase(c.env),
@@ -922,38 +924,90 @@ const app = new Hono<App>()
 	// Registered before `/api/staff/reports/:id` so the literal path isn't captured as an
 	// id — `top-reported` is not a number, but the param route would still match it and
 	// answer a 400 instead of the list.
-	.get('/api/staff/reports/top-reported', requirePermission(PERMISSIONS.REPORTS_VIEW), topReportedHandler)
+	.get(
+		'/api/staff/reports/top-reported',
+		requirePermission(PERMISSIONS.REPORTS_VIEW),
+		topReportedHandler
+	)
 	.get('/api/staff/reports', requirePermission(PERMISSIONS.REPORTS_VIEW), searchReportsHandler)
 	.get('/api/staff/reports/:id', requirePermission(PERMISSIONS.REPORTS_VIEW), getReportHandler)
 	.post('/api/staff/reports/:id/ban', requirePermission(PERMISSIONS.REPORTS_ACT), banReportHandler)
 	.delete('/api/staff/reports/:id', requirePermission(PERMISSIONS.REPORTS_ACT), deleteReportHandler)
 	.get('/api/staff/bans', requirePermission(PERMISSIONS.REPORTS_VIEW), bansInForceHandler)
 	.get('/api/staff/players/:id', requirePermission(PERMISSIONS.PLAYERS_VIEW), playerHistoryHandler)
-	.get('/api/staff/players/:id/linked', requirePermission(PERMISSIONS.PLAYERS_VIEW), linkedAccountsHandler)
+	.get(
+		'/api/staff/players/:id/linked',
+		requirePermission(PERMISSIONS.PLAYERS_VIEW),
+		linkedAccountsHandler
+	)
 	// The staff card on a player's profile page — account fixes the game has no endpoint for.
 	// The gifts create value from nothing, so they are developer-only, not all staff.
-	.post('/api/staff/players/:id/gift-tokens', requirePermission(PERMISSIONS.GIFTS_SEND), giftTokensHandler)
+	.post(
+		'/api/staff/players/:id/gift-tokens',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftTokensHandler
+	)
 	// One id field for a custom avatar item, a skin or a consumable; the kind is resolved here.
-	.post('/api/staff/players/:id/gift-item', requirePermission(PERMISSIONS.GIFTS_SEND), giftItemHandler)
+	.post(
+		'/api/staff/players/:id/gift-item',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftItemHandler
+	)
 	.post('/api/staff/players/:id/gift-xp', requirePermission(PERMISSIONS.GIFTS_SEND), giftXpHandler)
 	// Everyone standing in a room, across all of its instances.
-	.post('/api/staff/rooms/:roomId/gift-tokens', requirePermission(PERMISSIONS.GIFTS_SEND), giftRoomTokensHandler)
+	.post(
+		'/api/staff/rooms/:roomId/gift-tokens',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftRoomTokensHandler
+	)
 	// The admin page's token drop: the same gift to everyone online at once.
-	.post('/api/staff/online/gift-tokens', requirePermission(PERMISSIONS.GIFTS_SEND), giftOnlineTokensHandler)
+	.post(
+		'/api/staff/online/gift-tokens',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftOnlineTokensHandler
+	)
 	// Its sibling: the same gift to every account whose Discord link holds a role, offline
 	// included — the supporter cron's audience, with an operator's amount and message.
-	.post('/api/staff/discord-roles/:roleId/gift-tokens', requirePermission(PERMISSIONS.GIFTS_SEND), giftRoleTokensHandler)
+	.post(
+		'/api/staff/discord-roles/:roleId/gift-tokens',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftRoleTokensHandler
+	)
 	// The daily role sweep, run now and answered with its summary (halt reason included) —
 	// the cron reports only to a log line, and this is the way to see why it wrote nothing.
-	.post('/api/staff/discord-roles/sync', requirePermission(PERMISSIONS.DISCORD_SYNC), syncDiscordRolesHandler)
+	.post(
+		'/api/staff/discord-roles/sync',
+		requirePermission(PERMISSIONS.DISCORD_SYNC),
+		syncDiscordRolesHandler
+	)
 	// Econ's weekly supporter gift, paid now: a bonus round for everyone holding a mapped role.
-	.post('/api/staff/discord-roles/supporter-gift', requirePermission(PERMISSIONS.DISCORD_SYNC), runDiscordRoleGiftHandler)
+	.post(
+		'/api/staff/discord-roles/supporter-gift',
+		requirePermission(PERMISSIONS.DISCORD_SYNC),
+		runDiscordRoleGiftHandler
+	)
 	// Rec Room Plus is worth tokens and a discount, so granting it is developer-only too.
-	.post('/api/staff/players/:id/grant-plus', requirePermission(PERMISSIONS.PLUS_GRANT), grantPlusHandler)
-	.post('/api/staff/players/:id/username-changes', requirePermission(PERMISSIONS.PLAYERS_FIX), addUsernameChangeHandler)
-	.post('/api/staff/players/:id/clear-password', requirePermission(PERMISSIONS.PLAYERS_FIX), clearPasswordHandler)
+	.post(
+		'/api/staff/players/:id/grant-plus',
+		requirePermission(PERMISSIONS.PLUS_GRANT),
+		grantPlusHandler
+	)
+	.post(
+		'/api/staff/players/:id/username-changes',
+		requirePermission(PERMISSIONS.PLAYERS_FIX),
+		addUsernameChangeHandler
+	)
+	.post(
+		'/api/staff/players/:id/clear-password',
+		requirePermission(PERMISSIONS.PLAYERS_FIX),
+		clearPasswordHandler
+	)
 	// Blanks the dorm's newest save so a player can go back to the 2023 client.
-	.post('/api/staff/players/:id/clear-dorm', requirePermission(PERMISSIONS.PLAYERS_FIX), clearDormHandler)
+	.post(
+		'/api/staff/players/:id/clear-dorm',
+		requirePermission(PERMISSIONS.PLAYERS_FIX),
+		clearDormHandler
+	)
 	// The signed-in developer's OWN sandbox flag: read it, and opt in or out. Developer-only:
 	// moderators get moderation tools and nothing else; `match` honours it on the next join.
 	.get('/api/staff/sandbox', requirePermission(PERMISSIONS.SANDBOX_USE), sandboxStatusHandler)
@@ -961,8 +1015,16 @@ const app = new Hono<App>()
 	// The admin page's Moderators / Influencers / Sandbox lists (`?flag=` picks one), and the
 	// setter for all three. Developer-only: two are roles, and the third
 	// moves someone else onto the sandbox Tachyon servers.
-	.get('/api/staff/account-flags', requirePermission(PERMISSIONS.ACCOUNT_FLAGS_MANAGE), listAccountFlagsHandler)
-	.put('/api/staff/account-flags', requirePermission(PERMISSIONS.ACCOUNT_FLAGS_MANAGE), setAccountFlagsHandler)
+	.get(
+		'/api/staff/account-flags',
+		requirePermission(PERMISSIONS.ACCOUNT_FLAGS_MANAGE),
+		listAccountFlagsHandler
+	)
+	.put(
+		'/api/staff/account-flags',
+		requirePermission(PERMISSIONS.ACCOUNT_FLAGS_MANAGE),
+		setAccountFlagsHandler
+	)
 	// Staff role management. Viewing a role's roster, and granting Moderator, need
 	// `staff-role:grant-moderator` (a developer or an admin). The SETTER re-checks per the
 	// role in its body: granting Developer additionally needs `staff-role:grant-developer`
@@ -979,9 +1041,21 @@ const app = new Hono<App>()
 	)
 	// RecFlare Studio / Avatar Studio / screen-share access. Developer-only: moderators get
 	// moderation tools and nothing else. The role lands on the player's next token.
-	.get('/api/staff/studio-access', requirePermission(PERMISSIONS.STUDIO_ACCESS_MANAGE), listStudioAccessHandler)
-	.post('/api/staff/studio-access', requirePermission(PERMISSIONS.STUDIO_ACCESS_MANAGE), grantStudioAccessHandler)
-	.delete('/api/staff/studio-access/:id', requirePermission(PERMISSIONS.STUDIO_ACCESS_MANAGE), revokeStudioAccessHandler)
+	.get(
+		'/api/staff/studio-access',
+		requirePermission(PERMISSIONS.STUDIO_ACCESS_MANAGE),
+		listStudioAccessHandler
+	)
+	.post(
+		'/api/staff/studio-access',
+		requirePermission(PERMISSIONS.STUDIO_ACCESS_MANAGE),
+		grantStudioAccessHandler
+	)
+	.delete(
+		'/api/staff/studio-access/:id',
+		requirePermission(PERMISSIONS.STUDIO_ACCESS_MANAGE),
+		revokeStudioAccessHandler
+	)
 	// The hand-curated discovery rows (`staffpicks`, `inkshowcase`, …) that `lists` serves
 	// for `/algorithmiclists/:slug`. Developer-only, like the rest of the admin page.
 	.get('/api/staff/lists', requirePermission(PERMISSIONS.LISTS_MANAGE), listCuratedRowsHandler)
