@@ -194,6 +194,7 @@ import {
 	RRPlusSignUpBonus,
 	SaveOutfitRequest,
 	SaveOutfitV4Response,
+	SendFreeGiftsErrorResponse,
 	SendFreeGiftsRequest,
 	SendFreeGiftsResponse,
 	SubscriptionResponse,
@@ -7216,7 +7217,7 @@ const app = new Hono<App>({ strict: false })
 			tags: ['Gifts'],
 			summary: 'Send Friend-o-tron free gifts',
 			description:
-				'Grants a cheese pizza and gift box to each distinct recipient, including self-gifts. Daily availability remains controlled by the client. Inventory and boxes are committed atomically before recipients are notified.',
+				'Grants a cheese pizza and gift box to each distinct recipient, including self-gifts. The client controls daily UI availability; the server also enforces a rolling 24-hour cooldown per sender. Inventory and boxes are committed atomically before recipients are notified.',
 			security: AUTHED,
 			requestBody: jsonBody(
 				SendFreeGiftsRequest,
@@ -7227,6 +7228,10 @@ const app = new Hono<App>({ strict: false })
 				400: json(ErrorResponse, 'Invalid request'),
 				401: UNAUTHORIZED_RESPONSE,
 				404: json(ErrorResponse, 'Recipient not found'),
+				429: json(
+					SendFreeGiftsErrorResponse,
+					'Sender is within the 24-hour cooldown; Retry-After is seconds until eligible'
+				),
 			},
 		}),
 		async (c) => {
@@ -7240,6 +7245,9 @@ const app = new Hono<App>({ strict: false })
 					return c.json({ error: 'Recipient not found' }, 404)
 			}
 
+			const now = Date.now()
+			const cooldownMs = 24 * 60 * 60 * 1000
+			const requestId = crypto.randomUUID()
 			const message = censorSwears(parsed.data.Message ?? '')
 			const drop: StoreGiftDrop = {
 				...toGameRewardDrop(0),
@@ -7247,31 +7255,66 @@ const app = new Hono<App>({ strict: false })
 				ConsumableItemDesc: '5hIAZ9wg5EyG1cILf4FS2A',
 				Context: 1300,
 			}
-			// Daily availability is controlled by the client's original local preferences.
-			// Commit inventory and boxes together, without a second server calendar gate.
-			const statements: D1PreparedStatement[] = []
+			// Reserve the cooldown and grant every recipient in one transaction. A rejected
+			// concurrent request writes nothing; a failed grant rolls the cooldown back.
+			const statements: D1PreparedStatement[] = [
+				c.env.DB.prepare(
+					`INSERT INTO free_gift_rate_limit(account_id,last_sent_at,request_id) VALUES(?1,?2,?3)
+				 ON CONFLICT(account_id) DO UPDATE SET last_sent_at=excluded.last_sent_at, request_id=excluded.request_id
+				 WHERE free_gift_rate_limit.last_sent_at <= ?4 RETURNING account_id`
+				).bind(id, now, requestId, now - cooldownMs),
+			]
 			for (const recipient of recipients) {
 				const content = toGiftContent(drop, message, 1, 0, 0, id, 1300)
 				const createdAt = new Date().toISOString()
 				statements.push(
 					c.env.DB.prepare(
 						`INSERT INTO consumable(account_id,consumable_item_desc,count,created_at)
-				 VALUES (?1,?2,1,?3)`
-					).bind(recipient, drop.ConsumableItemDesc, createdAt)
+				 SELECT ?1,?2,1,?3 WHERE EXISTS (SELECT 1 FROM free_gift_rate_limit WHERE account_id=?4 AND request_id=?5)`
+					).bind(recipient, drop.ConsumableItemDesc, createdAt, id, requestId)
 				)
 				statements.push(
 					c.env.DB.prepare(
 						`INSERT INTO received_gift(account_id,data,created_at)
 				 SELECT ?1,json_set(?2,'$.ConsumableMappingId',last_insert_rowid(),
 				 '$.ConsumablePreExistingCount',(SELECT COALESCE(SUM(count),0)-1 FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4)),?3
+				 WHERE EXISTS (SELECT 1 FROM free_gift_rate_limit WHERE account_id=?5 AND request_id=?6)
 				 RETURNING id`
-					).bind(recipient, JSON.stringify(content), createdAt, drop.ConsumableItemDesc)
+					).bind(
+						recipient,
+						JSON.stringify(content),
+						createdAt,
+						drop.ConsumableItemDesc,
+						id,
+						requestId
+					)
 				)
 			}
 			const results = await c.env.DB.batch<{ id: number }>(statements)
 
+			if (results[0]!.results.length === 0) {
+				const limit = await c.env.DB.prepare(
+					'SELECT last_sent_at FROM free_gift_rate_limit WHERE account_id=?1'
+				)
+					.bind(id)
+					.first<{ last_sent_at: number }>()
+				c.header(
+					'Retry-After',
+					String(
+						Math.max(1, Math.ceil(((limit?.last_sent_at ?? now) + cooldownMs - Date.now()) / 1000))
+					)
+				)
+				return c.json(
+					{
+						Success: false,
+						Error: 'You can send another free gift 24 hours after your last send.',
+						error_id: 'FreeGiftRateLimited',
+					},
+					429
+				)
+			}
 			for (const [index, recipient] of recipients.entries()) {
-				const giftId = results[1 + index * 2]!.results[0]!.id
+				const giftId = results[2 + index * 2]!.results[0]!.id
 				await pushGiftReceived(c, recipient, { id: giftId, drop }, message, id, 1300)
 			}
 			return c.json({ Success: true, Error: null, error_id: null })

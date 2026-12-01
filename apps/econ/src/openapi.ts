@@ -301,6 +301,12 @@ export const SendFreeGiftsResponse = z.object({
 	error_id: z.null(),
 })
 
+export const SendFreeGiftsErrorResponse = z.object({
+	Success: z.literal(false),
+	Error: z.string(),
+	error_id: z.literal('FreeGiftRateLimited'),
+})
+
 /**
  * `GET /api/incentivizedreferrals/progress` — how far the caller has got with the
  * refer-a-friend rewards: how many referrals have been verified, and which rewards they
