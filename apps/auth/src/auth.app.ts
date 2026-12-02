@@ -1357,7 +1357,8 @@ const app = new Hono<App>()
 				'that verifies, that identity is LINKED to the account — this is how a player who',
 				'signed up on one platform gets a cached login on a second device. The login is',
 				'never failed over the link: an unverifiable proof (or one over the per-identity',
-				'cap) just leaves the account without a cached login there.',
+				'cap) just leaves the account without a cached login there. `require_password=true`',
+				'opts out of the link: the login succeeds and the identity is left unlinked.',
 				'',
 				'**Two-factor sign-in** (opt-in per account, set on the website through',
 				'`/account/me/2fa/*`). A `password` grant on an account with a second factor is held',
@@ -1892,7 +1893,10 @@ const app = new Hono<App>()
 				// and it verified) proves the device's platform identity. Linking the two is
 				// what gives a player who signed up on Steam a cached login on their headset —
 				// they type their password once there, and never again.
-				if (verifiedPlatformId !== null) {
+				// `require_password=true` is the client declining exactly that: this sign-in is
+				// to stay a password one, so it links nothing and the next launch asks again.
+				// It only withholds a NEW link; one that already exists is left alone.
+				if (verifiedPlatformId !== null && body.require_password !== 'true') {
 					await linkLoginIdentity(
 						c.env.DB,
 						resolvedId,

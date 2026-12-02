@@ -1950,7 +1950,25 @@ describe('auth worker routes', () => {
 			expect(cached.status).toBe(200)
 		})
 
+		test('require_password=true logs in but links nothing', async () => {
+			// The client asking for a password sign-in to stay one: the proof verifies, the
+			// login stands, and the identity is left off the account.
+			await seedPasswordAccount(7109, 'nolink')
+			const metaId = '27061366730204321'
+			const login = await metaLogin(
+				`grant_type=password&username=nolink&password=${LOGIN_PASSWORD}` +
+					`&platform=1&platform_id=${metaId}&require_password=true` +
+					`&platform_auth=${encodeURIComponent(metaPlatformAuth())}`,
+				true
+			)
+			expect(login.status).toBe(200)
+			expect(decodePayload(login.json.access_token as string).sub).toBe('7109')
+			expect(await getLinksForAccount(env.DB, 7109)).toEqual([])
+			expect((await cachedLogins(1, metaId)).map((a) => a.accountId)).not.toContain(7109)
+		})
+
 		test('the first identity linked becomes the account primary; later ones just link', async () => {
+
 			await seedPasswordAccount(7101, 'multiplatform')
 			const metaId = '27061366730205678'
 			await metaLogin(

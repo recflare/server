@@ -211,7 +211,10 @@ export const TokenRequest = z.object({
 	require_password: z
 		.string()
 		.optional()
-		.describe('`true` when the client insists on a password grant; accepted and unused'),
+		.describe(
+			'`true` when the client insists on a password grant: the login then does NOT link ' +
+				'the verified `platform_auth` identity to the account, so no cached login follows'
+		),
 	device_id: z
 		.string()
 		.optional()
