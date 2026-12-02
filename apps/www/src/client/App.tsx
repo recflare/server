@@ -48,6 +48,7 @@ import { MessagesPage } from './Messages'
 import { ModerationPage, PlayerBanStatus } from './Moderation'
 import { PumpleBossFight } from './PumpleBossFight'
 import { RoomsPage } from './Rooms'
+import { ShirtMaker } from './ShirtMaker'
 import { StatsPage } from './Stats'
 import { STUDIO_ACCESS_KINDS, StudioAccessPage, StudioAccessPanel } from './StudioAccess'
 import { VideoUploadForm } from './VideoUpload'
@@ -6507,6 +6508,11 @@ function Dashboard({
 			id: 'avatar-upload',
 			label: 'Upload avatar items',
 			render: () => <AvatarUploadPanel account={account} navigate={navigate} />,
+		},
+		{
+			id: 'shirt-maker',
+			label: 'Shirt maker',
+			render: () => <ShirtMaker accountId={account.accountId} navigate={navigate} />,
 		},
 		// Only when the operator has Discord configured — otherwise the panel has nothing to
 		// offer and the tab is a promise the server can't keep. The claim also still lives at

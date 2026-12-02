@@ -158,7 +158,9 @@ const isErrorCode = (s: string) => /^[a-z][a-z\d]*(_[a-z\d]+)+$/.test(s)
  * malformed email with an empty 400), hence the last-resort line.
  */
 function errorMessage(data: Record<string, unknown>, status: number): string {
-	const error = typeof data.error === 'string' ? data.error : ''
+	// `api`'s custom-item routes answer in the client's PascalCase `{ Success, Error }` envelope.
+	const error =
+		typeof data.error === 'string' ? data.error : typeof data.Error === 'string' ? data.Error : ''
 	const description = typeof data.error_description === 'string' ? data.error_description : ''
 	return (
 		(error && !(isErrorCode(error) && description) && error) ||

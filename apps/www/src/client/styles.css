@@ -3361,3 +3361,31 @@ button.photo-cheer.cheered:hover:not(:disabled) {
 		display: block;
 	}
 }
+
+.shirt-preview canvas {
+	display: block;
+	width: 100%;
+	max-width: 720px;
+	height: auto;
+	margin: 12px 0;
+	border-radius: 8px;
+	background: repeating-conic-gradient(var(--surface-hi) 0 25%, var(--surface) 0 50%) 0 0 / 24px
+		24px;
+}
+
+.shirt-layer {
+	margin: 12px 0;
+	border: 1px solid var(--line);
+	border-radius: 8px;
+}
+
+.shirt-layer input[type='range'] {
+	padding: 0;
+}
+
+.shirt-picker input[type='color'] {
+	width: 72px;
+	height: 44px;
+	padding: 4px;
+	cursor: pointer;
+}
