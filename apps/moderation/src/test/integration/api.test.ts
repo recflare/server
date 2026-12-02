@@ -84,14 +84,34 @@ describe('GET /aimoderation/roomie/enabledForPlayer', () => {
 })
 
 describe('POST /aimoderation/roomie/conversation', () => {
-	it('accepts the conversation', async () => {
-		const res = await SELF.fetch(`${ORIGIN}/aimoderation/roomie/conversation`, {
+	const post = async (conversation: string) =>
+		SELF.fetch(`${ORIGIN}/aimoderation/roomie/conversation`, {
 			method: 'POST',
 			headers: { ...(await bearer('7')), 'Content-Type': 'application/x-www-form-urlencoded' },
-			body: new URLSearchParams({ conversation: '[]' }).toString(),
+			body: `conversation=${encodeURIComponent(conversation)}`,
 		})
+
+	it('accepts a clean conversation', async () => {
+		// As the client sends it: timestamped lines, tab and CRLF separators, %20 for spaces.
+		const res = await post(
+			"16:56:47 SYSTEM: You're feeling really thirsty! Briefly think out loud, as though talking to yourself. Limit your thought to no more than six words!\t\r\n\r\n16:56:47 AI: Need... water... now... badly.\r\n\r\n"
+		)
 		expect(res.status).toBe(200)
 		expect(await res.json()).toEqual({})
+	})
+
+	it('400s a conversation with a swear in it', async () => {
+		const res = await post('16:56:47 USER: hello\r\n\r\n16:56:49 AI: well, shit.\r\n\r\n')
+		expect(res.status).toBe(400)
+		expect(await res.text()).toBe('')
+	})
+
+	it('accepts a post with no conversation', async () => {
+		const res = await SELF.fetch(`${ORIGIN}/aimoderation/roomie/conversation`, {
+			method: 'POST',
+			headers: await bearer('7'),
+		})
+		expect(res.status).toBe(200)
 	})
 
 	it('401s without a bearer token', async () => {

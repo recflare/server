@@ -269,6 +269,34 @@ describe('GET /roomieai/user/facts', () => {
 	})
 })
 
+describe('POST /roomieai/user/processconversation', () => {
+	// Temporary: a canned memory, the fact under a random GUID.
+	it('answers the canned profile and fact', async () => {
+		const res = await SELF.fetch(`${ORIGIN}/roomieai/user/processconversation`, {
+			method: 'POST',
+			headers: await bearer('42'),
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({
+			UserFacts: [
+				{
+					Id: expect.stringMatching(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/),
+					Predicate: 'likes',
+					Object: 'recflare',
+					Emotion: 'excited',
+					CreatedAt: '2026-12-01T00:00:00Z',
+				},
+			],
+			UserContext: 'Plays most days; prefers co-op.',
+		})
+	})
+
+	it('401s without a bearer token', async () => {
+		const res = await SELF.fetch(`${ORIGIN}/roomieai/user/processconversation`, { method: 'POST' })
+		expect(res.status).toBe(401)
+	})
+})
+
 describe('GET /makerai/user/access', () => {
 	// Granted, and pinned whole: the casing is mixed on purpose (PascalCase `Success`/`Error`
 	// beside a snake_case `error_id`) and matches neither neighbour on this worker, so a
@@ -407,6 +435,7 @@ describe('GET /openapi.json', () => {
 			'GET /roomieai/user/facts',
 			'POST /realtime-session/create',
 			'POST /realtime-session/logs',
+			'POST /roomieai/user/processconversation',
 			'PUT /roomieai/key',
 			'PUT /roomieai/session/spend',
 		])

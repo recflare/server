@@ -484,6 +484,47 @@ const app = new Hono<App>()
 		}
 	)
 
+	// A conversation handed over to be turned into what Roomie remembers of the caller: the
+	// reply is the same `{ UserContext, UserFacts }` body `/roomieai/user/facts` serves.
+	//
+	// TEMPORARY: nothing here reads the conversation. Every caller is answered one canned fact
+	// and a canned profile, to see what the client does with a non-empty memory. The fact's
+	// `Id` is a fresh random GUID each time.
+	.post(
+		'/roomieai/user/processconversation',
+		describeRoute({
+			tags: ['Roomie AI', '2026'],
+			summary: 'Process a Roomie conversation into user facts',
+			description: [
+				'Posted with a Roomie conversation, to be distilled into what Roomie remembers of the',
+				'caller. TEMPORARY placeholder: the body is not read, and every caller gets the same',
+				'canned profile and a single canned fact under a freshly generated GUID `Id`.',
+			].join(' '),
+			security: AUTHED,
+			responses: {
+				200: json(RoomieUserFacts, 'A canned profile and fact (placeholder)'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+
+			return c.json({
+				UserFacts: [
+					{
+						Id: crypto.randomUUID(),
+						Predicate: 'likes',
+						Object: 'recflare',
+						Emotion: 'excited',
+						CreatedAt: '2026-12-01T00:00:00Z',
+					},
+				],
+				UserContext: 'Plays most days; prefers co-op.',
+			})
+		}
+	)
+
 	// Whether the caller may use Maker AI at all. Granted, like the Roomie budget reads and
 	// unlike the Game AI checks: this is a gate, not a model call, and refusing it hides the
 	// feature outright. (The balances below are still zeroed: the client reads its usage
