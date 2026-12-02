@@ -59,6 +59,7 @@ import {
 // module is plain D1 queries with no runtime deps, so it imports cleanly here.
 import { banEvasionMatch, resolveBan } from '../../api/src/bans-db'
 import { buildEndpoints } from '../../ns/src/endpoints'
+import { redeemLoginGrant } from './login-grant'
 import { verifyMetaNonce } from './meta-nonce'
 import {
 	CachedLogin,
@@ -266,6 +267,9 @@ const DEFAULT_MAX_ACCOUNTS_PER_DEVICE_ID = 3
  */
 const DEFAULT_PASSWORD_SIGNUP = false
 const PASSWORD_SIGNUP_DISABLED_DESCRIPTION = 'password signup is disabled'
+
+/** Temporary admin login grants (see context.ts `ADMIN_LOGIN_AS`) are OFF unless turned on. */
+const DEFAULT_ADMIN_LOGIN_AS = false
 
 /**
  * The build gates on `/connect/token`, both keyed on the grant's posted `ver` and both
@@ -1373,6 +1377,15 @@ const app = new Hono<App>()
 				'player linked by passing a password sign-in, `refresh_token` continues a session that',
 				'already passed, and the website’s Discord sign-in vouches for itself.',
 				'',
+				'**Temporary admin login** (opt-in per environment via `ADMIN_LOGIN_AS`, OFF by',
+				'default; see login-grant.ts). When the posted `password` is NOT the account’s real',
+				'one, it is given a second reading as a one-time password an operator minted out of',
+				'band (`just admin login-as`). A match signs in as the account for support/debugging',
+				'without its password; it skips the second factor and links no device, writes no',
+				'login time or IP onto the target, and is audited as `impersonation_login`. The real',
+				'password always wins, so a grant can never lock an owner out, and with the switch',
+				'off the path is dead — a wrong password simply fails.',
+				'',
 				'**Platform identity.** An account can be reached from several platform identities;',
 				'the links are the one thing both the picker and `cached_login` consult, and only a',
 				'VERIFIED identity is ever linked. Two platforms can be verified. Steam (`0`) posts a',
@@ -1651,6 +1664,11 @@ const app = new Hono<App>()
 			//    — closing the id/username-only takeover. New accounts establish a password
 			//    via create_account or /account/me/changepassword.
 			let accountId: string
+			// Set when the password grant was satisfied by a temporary admin login grant
+			// (login-grant.ts) rather than the account's real password. An impersonation
+			// sign-in must not rewrite the target's login history or link the operator's
+			// device, so a few steps below are skipped when this is true.
+			let impersonating = false
 			if (grantType === 'create_account') {
 				// A rollout-gated build can't sign UP: the account it would mint has no Discord
 				// link, so it could never hold the role the gate wants. Refused before anything
@@ -1876,37 +1894,80 @@ const app = new Hono<App>()
 				// — this closes the id/username-only takeover.
 				const storedHash = await getPasswordHash(c.env.DB, resolvedId)
 				const password = typeof body.password === 'string' ? body.password : ''
-				if (!storedHash || !(await verifyPassword(password, storedHash))) {
-					return c.json(
-						{ error: 'invalid_grant', error_description: 'invalid account_id or password' },
-						400
-					)
+				const passwordOk = storedHash !== null && (await verifyPassword(password, storedHash))
+				// The account's own password is checked FIRST. Only when it isn't the real
+				// password does the posted value get a second reading as a temporary admin login
+				// grant (login-grant.ts), and only when `ADMIN_LOGIN_AS` is on. The real password
+				// therefore always wins, a player can never be locked out by a grant, and with
+				// the switch off this is dead code — the sign-in fails exactly as before. An
+				// account with no stored hash still has no real credential, so only a live grant
+				// can sign into it; a bare id/username can't.
+				if (!passwordOk) {
+					const redeemed =
+						flagVar(c.env.ADMIN_LOGIN_AS, DEFAULT_ADMIN_LOGIN_AS) &&
+						(await redeemLoginGrant(c.env.DB, resolvedId, password))
+					if (!redeemed) {
+						// Same answer whether the password was wrong or no grant was found: a
+						// caller learns nothing about whether a grant exists.
+						return c.json(
+							{ error: 'invalid_grant', error_description: 'invalid account_id or password' },
+							400
+						)
+					}
+					impersonating = true
 				}
-				// Two-factor sign-in (opt-in, two-factor.ts): held here, after the password and
-				// before the link and the login are recorded below. Only this grant is held —
-				// see the route description for why cached_login, refresh_token and the
-				// website's identity_assertion are not.
-				const challenge = await secondFactorChallenge(c, body, resolvedId)
-				if (challenge) return challenge
 				accountId = String(resolvedId)
-				// The password proved the account; the platform proof (when the client sent one
-				// and it verified) proves the device's platform identity. Linking the two is
-				// what gives a player who signed up on Steam a cached login on their headset —
-				// they type their password once there, and never again.
-				// `require_password=true` is the client declining exactly that: this sign-in is
-				// to stay a password one, so it links nothing and the next launch asks again.
-				// It only withholds a NEW link; one that already exists is left alone.
-				if (verifiedPlatformId !== null && body.require_password !== 'true') {
-					await linkLoginIdentity(
-						c.env.DB,
-						resolvedId,
-						verifiedPlatform ?? 0,
-						verifiedPlatformId,
-						intVar(c.env.MAX_ACCOUNTS_PER_PLATFORM_ID, DEFAULT_MAX_ACCOUNTS_PER_PLATFORM_ID)
-					)
+				if (impersonating) {
+					// An impersonation sign-in is NOT a player login. It skips the second factor
+					// (the grant, minted by an operator with full D1 access, is itself the extra
+					// credential — prompting the target's authenticator would only block the
+					// operator), links no device (the operator's headset must never gain a cached
+					// login to the player's account), and writes no login time, login context or
+					// IP onto the target, so the player's own history and the ban-evasion IP
+					// trail aren't rewritten by who signed in on their behalf. It is instead
+					// recorded as its own audit action.
+					try {
+						await writeAuditLog(c.env.DB, {
+							playerId: resolvedId,
+							action: 'impersonation_login',
+							data: { ip: clientIp, grantType, deviceId, deviceClass, version: version ?? null },
+						})
+					} catch (err) {
+						// A failed audit insert must not turn a successful redemption into a 500,
+						// but it must be loud — an unaudited impersonation is the one thing this
+						// path should never do quietly.
+						logger.error('could not write an impersonation_login audit log row', {
+							accountId,
+							error: err instanceof Error ? err.message : String(err),
+						})
+					}
+					logger.info('impersonation sign-in', { accountId, grantType })
+				} else {
+					// Two-factor sign-in (opt-in, two-factor.ts): held here, after the password
+					// and before the link and the login are recorded below. Only this grant is
+					// held — see the route description for why cached_login, refresh_token and the
+					// website's identity_assertion are not.
+					const challenge = await secondFactorChallenge(c, body, resolvedId)
+					if (challenge) return challenge
+					// The password proved the account; the platform proof (when the client sent
+					// one and it verified) proves the device's platform identity. Linking the two
+					// is what gives a player who signed up on Steam a cached login on their
+					// headset — they type their password once there, and never again.
+					// `require_password=true` is the client declining exactly that: this sign-in
+					// is to stay a password one, so it links nothing and the next launch asks
+					// again. It only withholds a NEW link; one that already exists is left alone.
+					if (verifiedPlatformId !== null && body.require_password !== 'true') {
+						await linkLoginIdentity(
+							c.env.DB,
+							resolvedId,
+							verifiedPlatform ?? 0,
+							verifiedPlatformId,
+							intVar(c.env.MAX_ACCOUNTS_PER_PLATFORM_ID, DEFAULT_MAX_ACCOUNTS_PER_PLATFORM_ID)
+						)
+					}
+					await setLastLoginTime(c.env.DB, resolvedId, new Date().toISOString())
+					await setLoginContext(c.env.DB, resolvedId, { deviceId, deviceClass, ip: clientIp })
 				}
-				await setLastLoginTime(c.env.DB, resolvedId, new Date().toISOString())
-				await setLoginContext(c.env.DB, resolvedId, { deviceId, deviceClass, ip: clientIp })
 			}
 
 			// The rollout gate: a build under staged rollout (`rolloutGameBuilds`) is for staff
@@ -2028,9 +2089,15 @@ const app = new Hono<App>()
 			// change mid-session, and the history is what the ban-evasion IP arm and the staff
 			// panel read (see @repo/domain's account-ip-db). One UPSERT, after the token is
 			// minted, so the row means a grant that actually happened.
-			await recordAccountIp(c.env.DB, Number(accountId), clientIp, {
-				country: requestCountry(c.req.raw),
-			})
+			// Skipped for an impersonation sign-in: the address belongs to the operator, not
+			// the player, and folding it into the target's IP history would both mislead the
+			// staff panel and feed the ban-evasion IP arm a false association. The redemption
+			// is audited where it happens instead.
+			if (!impersonating) {
+				await recordAccountIp(c.env.DB, Number(accountId), clientIp, {
+					country: requestCountry(c.req.raw),
+				})
+			}
 
 			// A STAFF sign-in is an audit event in its own right. What these accounts then do is
 			// recorded against them on the `audit_log` table (`notify` files every `/internal/*`
@@ -2048,7 +2115,10 @@ const app = new Hono<App>()
 			// a staffer's successful sign-in into a 500. It leaves a loud line in the worker log
 			// instead — the one thing a gap in an audit trail should never do quietly.
 			const staffRoles =
-				roleAccount && grantType !== 'refresh_token'
+				// Not for impersonation: the staff account didn't sign in, an operator signed
+				// in AS them (recorded as impersonation_login above); a staff_login row here
+				// would read as the staffer themselves coming in.
+				roleAccount && grantType !== 'refresh_token' && !impersonating
 					? STAFF_ROLES.filter((role) => holdsRole(roleAccount, role))
 					: []
 			if (staffRoles.length > 0) {

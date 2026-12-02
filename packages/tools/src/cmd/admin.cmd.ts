@@ -42,6 +42,7 @@ import type { D1ExecResult } from '../d1'
  *   runx admin reload-plus     <amount> [--dry-run] [--remote]
  *   runx admin cai-load        [--file <export.json>] [--dry-run] [--remote]
  *   runx admin cai-grant-legacy [--dry-run [--account <id> | --username <name>]] [--remote]
+ *   runx admin login-as        --username alice [--minutes 10] [--remote]
  */
 
 /**
@@ -577,6 +578,88 @@ const caiGrantLegacy = new Command('cai-grant-legacy')
 		console.log(chalk.green(`✓ ${granted} custom avatar item(s) granted on ${target(remote)}`))
 	})
 
+/**
+ * A readable one-time password: four groups of four from an unambiguous alphabet (no
+ * 0/O/1/I/l), e.g. `k7Qm-x2Vd-9pLr-Tn4w`. ~82 bits of entropy, which the login grant's
+ * 5-attempt burn and short lifetime make far more than enough — the grouping is for an
+ * operator to read it out or paste it, not a security margin.
+ */
+function randomLoginPassword(): string {
+	const alphabet = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+	const bytes = crypto.getRandomValues(new Uint8Array(16))
+	const chars = Array.from(bytes, (b) => alphabet[b % alphabet.length])
+	return [0, 4, 8, 12].map((i) => chars.slice(i, i + 4).join('')).join('-')
+}
+
+const loginAs = new Command('login-as')
+	.description("Mint a temporary one-time password to sign into an account (needs ADMIN_LOGIN_AS=on)")
+	.option('--account <id>', 'Account id to target')
+	.option('--username <name>', 'Username to target (case-insensitive)')
+	.option('--minutes <n>', 'How long the temporary password stays valid', '10')
+	.option('--local', 'Target the local dev database (the default).', false)
+	.option('--remote', 'Target the deployed database instead of the local dev database.', false)
+	.action(async (opts) => {
+		const { where, label } = whereClause(opts.account, opts.username)
+		const remote = resolveRemote(opts)
+		const minutes = Number(opts.minutes)
+		if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+			throw new Error('--minutes must be a whole number of minutes between 1 and 1440')
+		}
+
+		// Resolve the account first: we key the grant (and the audit row) by account id, and a
+		// clear "no such account" beats a silent no-op INSERT that matched nothing.
+		const found = await execSql<{ accountId: number; username: string | null }>(
+			`SELECT json_extract(data, '$.accountId') AS accountId,
+				json_extract(data, '$.username') AS username
+			 FROM account WHERE ${where}`,
+			remote
+		)
+		const account = found.results[0]
+		if (!account) throw new Error(`no account found for ${label} on ${target(remote)}`)
+
+		const password = randomLoginPassword()
+		const hash = await hashPassword(password)
+		const now = Math.floor(Date.now() / 1000)
+		const expiresAt = now + minutes * 60
+
+		await execSql(
+			`INSERT INTO account_login_grant (account_id, code_hash, attempts, created_at, expires_at)
+			 VALUES (${account.accountId}, '${sqlStr(hash)}', 0, ${now}, ${expiresAt})
+			 ON CONFLICT (account_id) DO UPDATE SET
+				code_hash = excluded.code_hash,
+				attempts = 0,
+				created_at = excluded.created_at,
+				expires_at = excluded.expires_at`,
+			remote
+		)
+
+		// A durable record that a grant was minted, beside the `impersonation_login` the worker
+		// writes when it is redeemed. The CLI has no operator identity to attribute it to
+		// (anyone who can run this already has full D1 access), so the row documents the act,
+		// not an author.
+		const auditData = JSON.stringify({ expiresInMinutes: minutes, source: 'cli login-as' })
+		await execSql(
+			`INSERT INTO audit_log (player_id, action, data, date)
+			 VALUES (${account.accountId}, 'impersonation_grant_created', '${sqlStr(auditData)}', '${new Date().toISOString()}')`,
+			remote,
+			'api'
+		)
+
+		const loginName = account.username ?? String(account.accountId)
+		console.log(`Minted a temporary login for ${label} on ${target(remote)}`)
+		console.log('')
+		console.log(`  ${chalk.bold('Sign in as:')}  ${loginName}`)
+		console.log(`  ${chalk.bold('Password:')}    ${chalk.green(password)}`)
+		console.log(`  ${chalk.bold('Valid for:')}   ${minutes} minute(s), one use`)
+		console.log('')
+		console.log(
+			chalk.yellow(
+				'Requires ADMIN_LOGIN_AS=on for this environment. The account owner can still sign in\n' +
+					'with their real password; this does not change or reveal it.'
+			)
+		)
+	})
+
 const lookup = new Command('lookup')
 	.description('Print an account by id or username')
 	.option('--account <id>', 'Account id to look up')
@@ -644,6 +727,7 @@ export const adminCmd = new Command('admin')
 	.addCommand(reloadPlus)
 	.addCommand(caiLoad)
 	.addCommand(caiGrantLegacy)
+	.addCommand(loginAs)
 	.addCommand(lookup)
 	.addHelpText(
 		'after',
@@ -666,5 +750,7 @@ Examples:
   $ runx admin cai-load --remote --file path/to/export.json
   $ runx admin cai-grant-legacy --remote            # owned legacy items → their custom avatar items
   $ runx admin cai-grant-legacy --remote --dry-run --username alice   # what alice would get
+  $ runx admin login-as --username alice --remote    # one-time password to sign in as alice
+  $ runx admin login-as --account 5 --minutes 30     # valid 30 min instead of the default 10
   $ runx admin lookup --username alice --remote`
 	)

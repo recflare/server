@@ -196,6 +196,32 @@ total, the largest and the median (`--limit <n>`, default 50). With `--account <
 `--username <name>` it lists that player's missing items instead: name, custom avatar item
 id, and the inventory row that earns each one.
 
+### `login-as` — temporary one-time password to sign into an account
+
+```sh
+bun runx admin login-as --username alice --remote
+bun runx admin login-as --account 5 --minutes 30
+```
+
+Mints a random, single-use password for support/staff to sign into a player's account (to
+reproduce a problem) **without** knowing or changing that account's real password. It prints
+the username to sign in with and the temporary password; type both at the normal sign-in
+screen. The grant:
+
+- is honoured **only** while `ADMIN_LOGIN_AS=on` for that environment (see below). With the
+  switch off, the temporary password is never consulted and the sign-in just fails.
+- lasts `--minutes` (default 10, max 1440) and is **single use** — redeeming it deletes it,
+  and five wrong guesses burn it.
+- never blocks the owner: their real password is always checked first and still works.
+- signs in **without** the target's second factor, and writes no login time, login context or
+  IP onto their account — the operator's device is never linked and the player's history isn't
+  rewritten. The sign-in is recorded in `audit_log` as `impersonation_login` (and the mint as
+  `impersonation_grant_created`).
+
+Minting again for the same account replaces the previous grant. Enable the feature by setting
+`ADMIN_LOGIN_AS=on` (a `RECFLARE_*` var in `.env`, like the other worker vars); it is **off by
+default**.
+
 ### `lookup` — print an account
 
 ```sh

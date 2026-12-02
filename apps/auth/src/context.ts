@@ -54,6 +54,16 @@ export type Env = SharedHonoEnv & {
 	 */
 	PASSWORD_SIGNUP?: string | number | boolean
 	/**
+	 * Whether temporary admin login grants are honoured (see src/login-grant.ts). A grant is
+	 * minted out of band with `just admin login-as <account>` so support/staff can sign into a
+	 * player's account to reproduce a problem, without knowing or changing that account's
+	 * password. `on`/`off` (or true/false, 1/0); unset means OFF, so the path is dead until a
+	 * server turns it on deliberately. Read through `flagVar`. With it off, a posted temporary
+	 * password is never consulted — the sign-in just fails like any wrong password — so a grant
+	 * left in the table (or minted while the switch was on) is inert once the switch is off.
+	 */
+	ADMIN_LOGIN_AS?: string | number | boolean
+	/**
 	 * Which linked arms a ban is enforced through, as a comma-separated list out of `ip`
 	 * and `platform` — or `off` for neither. Unset means BOTH: a ban reaches the accounts
 	 * that share a proven platform identity or an IP with the banned one, and refuses a

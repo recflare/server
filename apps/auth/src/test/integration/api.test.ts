@@ -50,6 +50,7 @@ import {
 	STUDIO_CLIENT_SECRET,
 	STUDIO_DEVICE_SCHEMA_DDL,
 } from '../../studio-device'
+import { LOGIN_GRANT_SCHEMA_DDL } from '../../login-grant'
 import { base32Decode, hotp, totpStep, TWO_FACTOR_SCHEMA_DDL } from '../../two-factor'
 
 import type { Env } from '../../context'
@@ -100,6 +101,8 @@ beforeAll(async () => {
 	// The audit trail a staff sign-in is recorded on. Owned by the `api` worker, whose
 	// migrations don't run here, so build it from the mirrored DDL.
 	for (const stmt of AUDIT_LOG_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// Temporary admin login grants (owned by the auth worker, migration 0022).
+	for (const stmt of LOGIN_GRANT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 
 	// Seed the accounts the credential-login tests use, each with LOGIN_PASSWORD set.
 	const hash = await hashPassword(LOGIN_PASSWORD)
@@ -3474,5 +3477,132 @@ describe('two-factor sign-in', () => {
 		)
 		expect(await off.json()).toEqual({ success: true })
 		expect((await login('TotpOff')).status).toBe(200)
+	})
+})
+
+describe('temporary admin login grants', () => {
+	const WRONG = { error: 'invalid_grant', error_description: 'invalid account_id or password' }
+
+	/** Run `fn` with `ADMIN_LOGIN_AS` forced to `value` (undefined = unset), then restore. */
+	async function withLoginAs<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
+		const original = env.ADMIN_LOGIN_AS
+		if (value === undefined) delete env.ADMIN_LOGIN_AS
+		else env.ADMIN_LOGIN_AS = value
+		try {
+			return await fn()
+		} finally {
+			if (original === undefined) delete env.ADMIN_LOGIN_AS
+			else env.ADMIN_LOGIN_AS = original
+		}
+	}
+
+	/** Mint a grant the way the CLI does: a hashed one-time password, valid `ttl` seconds. */
+	async function mintGrant(accountId: number, password: string, ttl = 600): Promise<void> {
+		const now = Math.floor(Date.now() / 1000)
+		await env.DB.prepare(
+			`INSERT INTO account_login_grant (account_id, code_hash, attempts, created_at, expires_at)
+			 VALUES (?1, ?2, 0, ?3, ?4)
+			 ON CONFLICT (account_id) DO UPDATE SET
+				code_hash = excluded.code_hash, attempts = 0,
+				created_at = excluded.created_at, expires_at = excluded.expires_at`
+		)
+			.bind(accountId, await hashPassword(password), now, now + ttl)
+			.run()
+	}
+
+	const loginAs = (username: string, password: string) =>
+		postToken(`grant_type=password&username=${username}&password=${password}`)
+
+	const grantRow = (accountId: number) =>
+		env.DB.prepare('SELECT attempts FROM account_login_grant WHERE account_id = ?1')
+			.bind(accountId)
+			.first<{ attempts: number }>()
+
+	test('a temporary password signs in, is single-use, and leaves no login trace', async () => {
+		await seedAccount(9200, 'GrantPlayer')
+		await mintGrant(9200, 'temp-pass-xyz')
+
+		await withLoginAs('on', async () => {
+			const res = await loginAs('GrantPlayer', 'temp-pass-xyz')
+			expect(res.status).toBe(200)
+			expect(decodePayload(res.json.access_token as string).sub).toBe('9200')
+			// Burned: the same password no longer works.
+			expect(await grantRow(9200)).toBeNull()
+			expect((await loginAs('GrantPlayer', 'temp-pass-xyz')).json).toEqual(WRONG)
+		})
+
+		// The target's own login time was not rewritten by the impersonation sign-in.
+		const account = await env.DB.prepare(
+			"SELECT json_extract(data, '$.lastLoginTime') AS t FROM account WHERE json_extract(data, '$.accountId') = 9200"
+		).first<{ t: string | null }>()
+		expect(account?.t).toBeNull()
+	})
+
+	test('the redemption is recorded as an impersonation_login audit row', async () => {
+		await seedAccount(9201, 'GrantAudit')
+		await mintGrant(9201, 'temp-audit')
+		await withLoginAs('on', async () => {
+			expect((await loginAs('GrantAudit', 'temp-audit')).status).toBe(200)
+		})
+		const row = await env.DB.prepare(
+			"SELECT action FROM audit_log WHERE player_id = 9201 AND action = 'impersonation_login'"
+		).first<{ action: string }>()
+		expect(row?.action).toBe('impersonation_login')
+	})
+
+	test('a grant is inert while ADMIN_LOGIN_AS is off', async () => {
+		await seedAccount(9202, 'GrantOff')
+		await mintGrant(9202, 'temp-off')
+		await withLoginAs(undefined, async () => {
+			const res = await loginAs('GrantOff', 'temp-off')
+			expect(res.status).toBe(400)
+			expect(res.json).toEqual(WRONG)
+		})
+		// Not consulted, so not burned: it still works once the switch is on.
+		await withLoginAs('on', async () => {
+			expect((await loginAs('GrantOff', 'temp-off')).status).toBe(200)
+		})
+	})
+
+	test("the account's real password still wins and is never blocked by a grant", async () => {
+		await seedAccount(9203, 'GrantReal')
+		await mintGrant(9203, 'temp-real')
+		await withLoginAs('on', async () => {
+			const res = await loginAs('GrantReal', LOGIN_PASSWORD)
+			expect(res.status).toBe(200)
+			// The real-password login didn't spend the grant.
+			expect((await grantRow(9203))?.attempts).toBe(0)
+		})
+	})
+
+	test('a grant is burned after too many wrong guesses', async () => {
+		await seedAccount(9204, 'GrantBrute')
+		await mintGrant(9204, 'the-real-temp')
+		await withLoginAs('on', async () => {
+			for (let i = 0; i < 5; i++) {
+				expect((await loginAs('GrantBrute', 'nope')).json).toEqual(WRONG)
+			}
+			// Burned: the correct temporary password no longer redeems.
+			expect(await grantRow(9204)).toBeNull()
+			expect((await loginAs('GrantBrute', 'the-real-temp')).json).toEqual(WRONG)
+		})
+	})
+
+	test('an expired grant never matches', async () => {
+		await seedAccount(9205, 'GrantExpired')
+		await mintGrant(9205, 'temp-expired', -1)
+		await withLoginAs('on', async () => {
+			expect((await loginAs('GrantExpired', 'temp-expired')).json).toEqual(WRONG)
+		})
+	})
+
+	test('a grant can sign into an account that has no password of its own', async () => {
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(JSON.stringify({ accountId: 9206, username: 'GrantNoPass' }))
+			.run()
+		await mintGrant(9206, 'temp-nopass')
+		await withLoginAs('on', async () => {
+			expect((await loginAs('GrantNoPass', 'temp-nopass')).status).toBe(200)
+		})
 	})
 })
