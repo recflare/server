@@ -245,6 +245,62 @@ export const RealtimeSessionGranted = z.object({
 	}),
 })
 
+/** `POST /roomieai/chat` — one prompt, as the client posts it. */
+export const RoomieChatBody = z.object({
+	Model: z
+		.string()
+		.nullable()
+		.optional()
+		.describe('The model to answer with. The client sends null: the server picks'),
+	Prompt: z.string().describe('The whole prompt, put to the model as-is'),
+})
+
+/** `POST /roomieai/describeimagefile` — the multipart form the client posts. */
+export const DESCRIBE_IMAGE_BODY: OpenAPIV3_1.RequestBodyObject = {
+	description: 'A question and the screen capture it is about',
+	content: {
+		'multipart/form-data': {
+			schema: {
+				type: 'object',
+				required: ['request.Prompt', 'file'],
+				properties: {
+					'request.Prompt': {
+						type: 'string',
+						description: 'The client’s framing and the player’s question, put to the model as-is',
+					},
+					file: {
+						type: 'string',
+						format: 'binary',
+						description: 'The screen capture: JPEG (what the client sends), PNG, WebP or GIF',
+					},
+				},
+			},
+		},
+	},
+}
+
+/**
+ * A one-shot answer (a chat reply, a described screenshot): PascalCase `Value`/`Success`/`Error` beside a snake_case
+ * `error_id`, as the client declares it.
+ */
+export const AiAnswerGranted = z.object({
+	Value: z.object({
+		AIResponse: z.array(z.string()).describe('The model’s answer to the prompt, as a single entry'),
+		Cost: z.number().describe('Roomie energy the call cost. Always 0: it is billed to the key'),
+	}),
+	Success: z.literal(true),
+	Error: z.null(),
+	error_id: z.null(),
+})
+
+/** A refused one-shot prompt, in the same envelope. */
+export const AiAnswerDenied = z.object({
+	Value: z.null(),
+	Success: z.literal(false),
+	Error: z.string().describe('Why, in words for the player'),
+	error_id: z.null(),
+})
+
 /** `POST /realtime-session/logs` — the logs are accepted and discarded. */
 export const RealtimeLogsAccepted = z.object({
 	success: z.literal(true),

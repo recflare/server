@@ -435,6 +435,8 @@ describe('GET /openapi.json', () => {
 			'GET /roomieai/user/facts',
 			'POST /realtime-session/create',
 			'POST /realtime-session/logs',
+			'POST /roomieai/chat',
+			'POST /roomieai/describeimagefile',
 			'POST /roomieai/user/processconversation',
 			'PUT /roomieai/key',
 			'PUT /roomieai/session/spend',
@@ -777,6 +779,193 @@ describe('Roomie conversation with a saved key', () => {
 		const body = (await (await openSession('604')).json()) as { success: boolean; error: string }
 		expect(body.success).toBe(false)
 		expect(body.error).toMatch(/credit/)
+	})
+})
+
+describe('POST /roomieai/chat', () => {
+	// What the 20260323 client posts for an outfit roast, shortened.
+	const PROMPT =
+		"I am playing Rec Room and I want you to roast me. Make it spicy.\r\nI am wearing\r\n, 'Krampus Winter Mittens' as Wrist\r\nBe concise.\r\n"
+
+	async function chat(sub: string, body: unknown = { Model: null, Prompt: PROMPT }) {
+		return SELF.fetch(`${ORIGIN}/roomieai/chat`, {
+			method: 'POST',
+			headers: { ...(await bearer(sub, '20260323.14')), 'Content-Type': 'application/json' },
+			body: typeof body === 'string' ? body : JSON.stringify(body),
+		})
+	}
+
+	const sentToOpenAi = async () =>
+		JSON.parse((await lastOpenAiRequest())!.body) as { model: string; messages: unknown }
+
+	beforeAll(async () => {
+		await putKey('800', GOOD_KEY)
+	})
+
+	it('puts the prompt to OpenAI on the caller’s key, and answers its text', async () => {
+		const res = await chat('800')
+		expect(res.status).toBe(200)
+		const text = await res.text()
+		expect(text).not.toContain(GOOD_KEY)
+		expect(JSON.parse(text)).toEqual({
+			Value: { AIResponse: ['Nice mittens, Krampus.'], Cost: 0 },
+			Success: true,
+			Error: null,
+			error_id: null,
+		})
+
+		expect((await lastOpenAiRequest())?.authorization).toBe(`Bearer ${GOOD_KEY}`)
+		const sent = await sentToOpenAi()
+		// `Model: null` is what the client sends: the server picks.
+		expect(sent.model).toBe('gpt-4.1-mini')
+		expect(sent.messages).toEqual([{ role: 'user', content: PROMPT }])
+	})
+
+	it('uses a model the request names, and its own for anything that is not one', async () => {
+		await chat('800', { Model: 'gpt-5-mini', Prompt: PROMPT })
+		expect((await sentToOpenAi()).model).toBe('gpt-5-mini')
+		await chat('800', { Model: 'not a model\n', Prompt: PROMPT })
+		expect((await sentToOpenAi()).model).toBe('gpt-4.1-mini')
+		await chat('800', { Prompt: PROMPT })
+		expect((await sentToOpenAi()).model).toBe('gpt-4.1-mini')
+	})
+
+	it('refuses a caller with no key, without calling OpenAI', async () => {
+		const res = await chat('801')
+		expect(res.status).toBe(200)
+		expect(await res.json()).toMatchObject({ Success: false, error_id: null, Value: null })
+		expect(await lastOpenAiRequest()).toBeNull()
+	})
+
+	it.each([
+		['no prompt', { Model: null }],
+		['an empty prompt', { Model: null, Prompt: '  ' }],
+		['a prompt that is not text', { Prompt: 42 }],
+		['a malformed body', 'not json'],
+	])('refuses %s, without calling OpenAI', async (_label, body) => {
+		const res = await chat('800', body)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toMatchObject({ Success: false, Value: null })
+		expect(await lastOpenAiRequest()).toBeNull()
+	})
+
+	it('passes OpenAI’s refusal on, without its message', async () => {
+		const ring = (await parseKeyring(KEYRING))!
+		await storeSealed(802, await sealKey(ring, 802, REVOKED_KEY))
+		const text = await (await chat('802')).text()
+		expect(text).not.toContain(REVOKED_KEY.slice(0, 12))
+		const body = JSON.parse(text) as { Success: boolean; Error: string }
+		expect(body.Success).toBe(false)
+		expect(body.Error).toMatch(/rejected/)
+	})
+
+	it('401s without a bearer token', async () => {
+		const res = await SELF.fetch(`${ORIGIN}/roomieai/chat`, { method: 'POST' })
+		expect(res.status).toBe(401)
+		expect(await res.text()).toBe('')
+	})
+})
+
+describe('POST /roomieai/describeimagefile', () => {
+	const PROMPT =
+		'This is a screen capture from RecRoom. Keep your response short.This is the question player is asking: "Is there a dart in front of me?".'
+	// JPEG magic and a few bytes: the stub never decodes it.
+	const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+
+	/** The form the client posts: `request.Prompt` and a JPEG named `file.bin`. */
+	async function describeImageFile(sub: string, parts: { prompt?: string; file?: Blob } = {}) {
+		const form = new FormData()
+		const { prompt = PROMPT, file = new Blob([JPEG], { type: 'image/jpeg' }) } = parts
+		if (prompt !== '') form.set('request.Prompt', prompt)
+		if (file.size > 0) form.set('file', file, 'file.bin')
+		return SELF.fetch(`${ORIGIN}/roomieai/describeimagefile`, {
+			method: 'POST',
+			headers: await bearer(sub, '20260323.14'),
+			body: form,
+		})
+	}
+
+	beforeAll(async () => {
+		await putKey('700', GOOD_KEY)
+	})
+
+	it('puts the prompt and image to OpenAI on the caller’s key, and answers its text', async () => {
+		const res = await describeImageFile('700')
+		expect(res.status).toBe(200)
+		const text = await res.text()
+		expect(text).not.toContain(GOOD_KEY)
+		expect(JSON.parse(text)).toEqual({
+			Value: { AIResponse: ['Yes, a dart is right in front of you.'], Cost: 0 },
+			Success: true,
+			Error: null,
+			error_id: null,
+		})
+
+		const sent = await lastOpenAiRequest()
+		expect(sent?.authorization).toBe(`Bearer ${GOOD_KEY}`)
+		const body = JSON.parse(sent!.body) as {
+			model: string
+			messages: Array<{ role: string; content: unknown[] }>
+		}
+		expect(body.model).toBe('gpt-4.1-mini')
+		expect(body.messages).toEqual([
+			{
+				role: 'user',
+				content: [
+					{ type: 'text', text: PROMPT },
+					{
+						type: 'image_url',
+						image_url: { url: `data:image/jpeg;base64,${btoa(String.fromCharCode(...JPEG))}` },
+					},
+				],
+			},
+		])
+	})
+
+	it('refuses a caller with no key, without calling OpenAI', async () => {
+		const res = await describeImageFile('701')
+		expect(res.status).toBe(200)
+		expect(await res.json()).toMatchObject({ Success: false, error_id: null, Value: null })
+		expect(await lastOpenAiRequest()).toBeNull()
+	})
+
+	it.each([
+		['no prompt', { prompt: '' }],
+		['no file', { file: new Blob([]) }],
+		['a file that is not an image', { file: new Blob(['hello'], { type: 'text/plain' }) }],
+	])('refuses %s, without calling OpenAI', async (_label, parts) => {
+		const res = await describeImageFile('700', parts)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toMatchObject({ Success: false, Value: null })
+		expect(await lastOpenAiRequest()).toBeNull()
+	})
+
+	it('refuses a body that is not a form', async () => {
+		const res = await SELF.fetch(`${ORIGIN}/roomieai/describeimagefile`, {
+			method: 'POST',
+			headers: { ...(await bearer('700')), 'Content-Type': 'application/json' },
+			body: '{}',
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toMatchObject({ Success: false, Value: null })
+	})
+
+	it('passes OpenAI’s refusal on, without its message', async () => {
+		const ring = (await parseKeyring(KEYRING))!
+		await storeSealed(702, await sealKey(ring, 702, QUOTA_KEY))
+		const body = (await (await describeImageFile('702')).json()) as {
+			Success: boolean
+			Error: string
+		}
+		expect(body.Success).toBe(false)
+		expect(body.Error).toMatch(/credit/)
+		expect(body.Error).not.toContain('exceeded')
+	})
+
+	it('401s without a bearer token', async () => {
+		const res = await SELF.fetch(`${ORIGIN}/roomieai/describeimagefile`, { method: 'POST' })
+		expect(res.status).toBe(401)
+		expect(await res.text()).toBe('')
 	})
 })
 

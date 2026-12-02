@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer'
 import { Hono } from 'hono'
 import { describeRoute, openAPIRouteHandler } from 'hono-openapi'
 import { useWorkersLogger } from 'workers-tagged-logger'
@@ -17,8 +18,11 @@ import { withCleanSpec, withDefaultCors, withNotFound, withOnError } from '@repo
 import { validateAndGetAccountId, validateAndGetBuild } from '@repo/jwt'
 
 import {
+	AiAnswerDenied,
+	AiAnswerGranted,
 	AUTHED,
 	boolQuery,
+	DESCRIBE_IMAGE_BODY,
 	GameAiAccessDenied,
 	GameAiAccessGranted,
 	GameAiSpendSummaryDenied,
@@ -35,6 +39,7 @@ import {
 	RealtimeSessionDenied,
 	RealtimeSessionGranted,
 	RoomieAiAccess,
+	RoomieChatBody,
 	RoomieKeyError,
 	RoomieKeyPutBody,
 	RoomieKeyStatus,
@@ -43,18 +48,22 @@ import {
 	UNAUTHORIZED_RESPONSE,
 } from './openapi'
 import {
+	askModel,
+	DEFAULT_CHAT_MODEL,
 	DEFAULT_REALTIME_MODEL,
+	DESCRIBABLE_IMAGE_TYPES,
 	isOpenAiKeyShape,
 	mintClientSecret,
 	openKey,
 	parseKeyring,
+	requestedChatModel,
 	requestedRealtimeModel,
 	sealKey,
 } from './roomie-key'
 
 import type { Context } from 'hono'
 import type { App } from './context'
-import type { Keyring, MintResult } from './roomie-key'
+import type { Keyring, MintResult, OpenAiFailure } from './roomie-key'
 
 /**
  * AI Worker. Serves the access checks and budget reads the client makes before offering
@@ -244,6 +253,57 @@ const MINT_REFUSALS: Record<Exclude<MintResult, { ok: true }>['reason'], string>
 	quota: 'Your OpenAI account is out of credit or over its rate limit. Check billing on OpenAI.',
 	unavailable: 'OpenAI could not be reached. Please try again later.',
 }
+
+/** What the player is told when OpenAI turned a one-shot prompt (chat, screenshot) down, by why. */
+const ASK_REFUSALS: Record<OpenAiFailure['reason'], string> = {
+	rejected: MINT_REFUSALS.rejected,
+	forbidden:
+		'Your OpenAI API key is not allowed to use the model Roomie asks for. Check its permissions.',
+	model: 'Your OpenAI project cannot use the model Roomie asks for.',
+	quota: MINT_REFUSALS.quota,
+	unavailable: MINT_REFUSALS.unavailable,
+}
+
+/** Screenshot questions one account may ask per {@link DESCRIBE_WINDOW_SECONDS}; each is a billed model call. */
+const DESCRIBE_LIMIT = 120
+const DESCRIBE_WINDOW_SECONDS = 60 * 60
+
+/** The largest screenshot taken (bytes). The client's are ~60 KB JPEGs. */
+const DESCRIBE_MAX_IMAGE_BYTES = 4 * 1024 * 1024
+
+/** The longest prompt taken (characters). The client's is a sentence around the player's question. */
+const DESCRIBE_MAX_PROMPT_CHARS = 4000
+
+/** Chat prompts one account may send per {@link CHAT_WINDOW_SECONDS}; each is a billed model call. */
+const CHAT_LIMIT = 120
+const CHAT_WINDOW_SECONDS = 60 * 60
+
+/** The longest chat prompt taken (characters). The client's roast prompt is under a thousand. */
+const CHAT_MAX_PROMPT_CHARS = 16_000
+
+/**
+ * The reply to a one-shot prompt (a chat, a described screenshot), as the client reads it: PascalCase `Value`/`Success`/
+ * `Error` beside a snake_case `error_id` (the 20260323 envelope, as the Game AI grant), with
+ * the answer as the single entry of `AIResponse`. `Cost` is what the call cost the player in
+ * Roomie energy: nothing, the call being billed to their own OpenAI key.
+ */
+const aiReply = (text: string) => ({
+	Value: { AIResponse: [text], Cost: 0 },
+	Success: true,
+	Error: null,
+	error_id: null,
+})
+
+/**
+ * A refused one-shot prompt, in the same envelope. Only the success body has been seen
+ * from the reference server; this refusal is that envelope's evident failure form.
+ */
+const aiRefusal = (error: string) => ({
+	Value: null,
+	Success: false,
+	Error: error,
+	error_id: null,
+})
 
 /** What the website shows when OpenAI turned a key down at save time, by why. */
 const KEY_SAVE_REFUSALS: Record<
@@ -692,6 +752,153 @@ const app = new Hono<App>()
 					ClientSecret: minted.clientSecret,
 				},
 			})
+		}
+	)
+
+	// One prompt, one answer — the client's text features that aren't a voice conversation
+	// (the outfit roast: "I am playing Rec Room and I want you to roast me…"). Made by this
+	// worker on the caller's own OpenAI key, like the screenshot question below, and answered
+	// in the same envelope.
+	.post(
+		'/roomieai/chat',
+		describeRoute({
+			tags: ['Roomie AI', '2026'],
+			summary: 'Answer one prompt',
+			description: [
+				'Posted with `{ Model, Prompt }`. The prompt is put, whole and alone, to an OpenAI',
+				'model on the caller’s own saved key (`PUT /roomieai/key`) and the model’s answer is',
+				'returned as the one entry of `Value.AIResponse`; `Cost` is always 0. The client sends',
+				'`Model: null`, and the server picks; a model it does name is used. Calls are capped',
+				'per account per hour. Nothing is stored: not the prompt, not the answer.',
+				'',
+				'Refused — a 200 with `Success: false` and the reason in `Error` — when no key is',
+				'saved, the body carries no prompt, or OpenAI turns the request down.',
+			].join(' '),
+			security: AUTHED,
+			requestBody: jsonBody(RoomieChatBody, 'The prompt'),
+			responses: {
+				200: json(z.union([AiAnswerGranted, AiAnswerDenied]), 'The model’s answer, or a refusal'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+
+			if (!(await keyOnFile(c, id))) {
+				return c.json(aiRefusal('Roomie chat is not available on this server'))
+			}
+			const body = (await c.req.json().catch(() => null)) as {
+				Model?: unknown
+				Prompt?: unknown
+			} | null
+			const prompt = body?.Prompt
+			if (typeof prompt !== 'string' || prompt.trim() === '') {
+				return c.json(aiRefusal('No prompt was sent.'))
+			}
+			const { allowed } = await takeRateLimit(
+				c.env.DB,
+				`roomie_chat:${id}`,
+				CHAT_LIMIT,
+				CHAT_WINDOW_SECONDS
+			)
+			if (!allowed) {
+				return c.json(aiRefusal('Roomie has been asked too often. Try again later.'))
+			}
+			const apiKey = await openStoredKey(c, id)
+			if (apiKey === null) {
+				return c.json(
+					aiRefusal(
+						'Your saved OpenAI API key could not be read. Save it again on your account page.'
+					)
+				)
+			}
+			const answered = await askModel(
+				c.env.OPENAI,
+				apiKey,
+				requestedChatModel(body?.Model),
+				prompt.slice(0, CHAT_MAX_PROMPT_CHARS)
+			)
+			if (!answered.ok) return c.json(aiRefusal(ASK_REFUSALS[answered.reason]))
+
+			return c.json(aiReply(answered.text))
+		}
+	)
+
+	// A screenshot and a question about it ("Is there a dart in front of me?"), from the
+	// client mid-conversation. The other call here that reaches a real model, and like the
+	// session it runs on the caller's own OpenAI key — but this one is made BY this worker
+	// (the client sends the image here, not to OpenAI), and is billed to that key per call.
+	.post(
+		'/roomieai/describeimagefile',
+		describeRoute({
+			tags: ['Roomie AI', '2026'],
+			summary: 'Describe a screenshot for Roomie',
+			description: [
+				'Posted as `multipart/form-data` with `request.Prompt` (the client’s framing plus the',
+				'player’s question) and `file` (a screen capture; the client sends a JPEG named',
+				'`file.bin`). The prompt and image are put to an OpenAI vision model on the caller’s',
+				'own saved key (`PUT /roomieai/key`) and the model’s answer is returned as the one entry of `Value.AIResponse`; `Cost` is always 0. Calls are',
+				'capped per account per hour. Nothing is stored: not the image, the prompt or the answer.',
+				'',
+				'Refused — a 200 with `Success: false` and the reason in `Error` —',
+				'when no key is saved, the form carries no usable prompt or image, or OpenAI turns the',
+				'request down.',
+			].join(' '),
+			security: AUTHED,
+			requestBody: DESCRIBE_IMAGE_BODY,
+			responses: {
+				200: json(z.union([AiAnswerGranted, AiAnswerDenied]), 'The model’s answer, or a refusal'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+
+			if (!(await keyOnFile(c, id))) {
+				return c.json(aiRefusal('Roomie cannot look at images on this server'))
+			}
+			const form = await c.req.formData().catch(() => null)
+			const prompt = form?.get('request.Prompt')
+			const file = form?.get('file')
+			if (typeof prompt !== 'string' || prompt.trim() === '' || !(file instanceof File)) {
+				return c.json(aiRefusal('No image or question was sent.'))
+			}
+			if (
+				file.size === 0 ||
+				file.size > DESCRIBE_MAX_IMAGE_BYTES ||
+				!DESCRIBABLE_IMAGE_TYPES.includes(file.type)
+			) {
+				return c.json(aiRefusal('That image cannot be read.'))
+			}
+			const { allowed } = await takeRateLimit(
+				c.env.DB,
+				`roomie_describe:${id}`,
+				DESCRIBE_LIMIT,
+				DESCRIBE_WINDOW_SECONDS
+			)
+			if (!allowed) {
+				return c.json(aiRefusal('Roomie has looked at too many images. Try again later.'))
+			}
+			const apiKey = await openStoredKey(c, id)
+			if (apiKey === null) {
+				return c.json(
+					aiRefusal(
+						'Your saved OpenAI API key could not be read. Save it again on your account page.'
+					)
+				)
+			}
+			const described = await askModel(
+				c.env.OPENAI,
+				apiKey,
+				DEFAULT_CHAT_MODEL,
+				prompt.slice(0, DESCRIBE_MAX_PROMPT_CHARS),
+				{ type: file.type, base64: Buffer.from(await file.arrayBuffer()).toString('base64') }
+			)
+			if (!described.ok) return c.json(aiRefusal(ASK_REFUSALS[described.reason]))
+
+			return c.json(aiReply(described.text))
 		}
 	)
 

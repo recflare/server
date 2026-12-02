@@ -166,13 +166,46 @@ export type MintResult =
 /** How long to wait for OpenAI before calling it unavailable (ms). */
 const MINT_TIMEOUT_MS = 10_000
 
-/** Why OpenAI turned a mint down, by its status. */
-function mintFailure(status: number): Exclude<MintResult, { ok: true }>['reason'] {
+/** Why OpenAI turned a request down, by its status. */
+function openAiFailure(status: number): OpenAiFailure['reason'] {
 	if (status === 401) return 'rejected'
 	if (status === 403) return 'forbidden'
 	if (status === 429) return 'quota'
 	if (status === 400 || status === 404 || status === 422) return 'model'
 	return 'unavailable'
+}
+
+/** A refused OpenAI call: see {@link MintResult} for what each reason means. */
+export type OpenAiFailure = Exclude<MintResult, { ok: true }>
+
+/**
+ * POST `body` as JSON to OpenAI with `apiKey`, answering the parsed reply or why there is
+ * none. The response body of a refusal is never read (see the module comment).
+ */
+async function openAiPost(
+	fetcher: Pick<Fetcher, 'fetch'> | undefined,
+	apiKey: string,
+	path: string,
+	body: unknown,
+	timeoutMs: number
+): Promise<{ ok: true; status: number; body: unknown } | OpenAiFailure> {
+	const url = `https://api.openai.com${path}`
+	const init: RequestInit = {
+		method: 'POST',
+		headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+		body: JSON.stringify(body),
+		signal: AbortSignal.timeout(timeoutMs),
+	}
+	let res: Response
+	try {
+		// The global fetch is called bare: workerd throws "Illegal invocation" when it is
+		// invoked as a method of some other object (`{ fetch }.fetch(...)`).
+		res = await (fetcher ? fetcher.fetch(url, init) : fetch(url, init))
+	} catch {
+		return { ok: false, reason: 'unavailable', status: 0 }
+	}
+	if (!res.ok) return { ok: false, reason: openAiFailure(res.status), status: res.status }
+	return { ok: true, status: res.status, body: await res.json().catch(() => null) }
 }
 
 /**
@@ -186,32 +219,96 @@ export async function mintClientSecret(
 	apiKey: string,
 	model: string
 ): Promise<MintResult> {
-	const url = 'https://api.openai.com/v1/realtime/client_secrets'
-	const init: RequestInit = {
-		method: 'POST',
-		headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
-		body: JSON.stringify({
+	const res = await openAiPost(
+		fetcher,
+		apiKey,
+		'/v1/realtime/client_secrets',
+		{
 			expires_after: { anchor: 'created_at', seconds: CLIENT_SECRET_TTL_SECONDS },
 			session: { type: 'realtime', model },
-		}),
-		signal: AbortSignal.timeout(MINT_TIMEOUT_MS),
-	}
-	let res: Response
-	try {
-		// The global fetch is called bare: workerd throws "Illegal invocation" when it is
-		// invoked as a method of some other object (`{ fetch }.fetch(...)`).
-		res = await (fetcher ? fetcher.fetch(url, init) : fetch(url, init))
-	} catch {
-		return { ok: false, reason: 'unavailable', status: 0 }
-	}
-	if (!res.ok) return { ok: false, reason: mintFailure(res.status), status: res.status }
-	const body = (await res.json().catch(() => null)) as {
-		value?: unknown
-		session?: { id?: unknown }
-	} | null
+		},
+		MINT_TIMEOUT_MS
+	)
+	if (!res.ok) return res
+	const body = res.body as { value?: unknown; session?: { id?: unknown } } | null
 	if (!body || typeof body.value !== 'string' || body.value === '') {
 		return { ok: false, reason: 'unavailable', status: res.status }
 	}
 	const sessionId = typeof body.session?.id === 'string' ? body.session.id : null
 	return { ok: true, clientSecret: body.value, sessionId }
+}
+
+// ---- One-shot answers (`POST /roomieai/chat`, `POST /roomieai/describeimagefile`) -------
+
+/**
+ * The model a one-shot prompt is answered with when the game names none — which is what it
+ * does (`"Model": null` on a chat, no model field at all with a screenshot). A small
+ * multimodal one: the prompts ask for a few lines, and a screenshot is a small JPEG.
+ */
+export const DEFAULT_CHAT_MODEL = 'gpt-4.1-mini'
+
+/**
+ * The model a chat request asks for: its `Model` when that is a plausible model name,
+ * otherwise {@link DEFAULT_CHAT_MODEL}. Only a shape check, as {@link requestedRealtimeModel}.
+ */
+export function requestedChatModel(model: unknown): string {
+	return typeof model === 'string' && /^[A-Za-z0-9._:-]{1,100}$/.test(model)
+		? model
+		: DEFAULT_CHAT_MODEL
+}
+
+/** The image types OpenAI's vision input takes. */
+export const DESCRIBABLE_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+
+/** How long to wait for an answer (ms): a model call, unlike the mint. */
+const ASK_TIMEOUT_MS = 30_000
+
+/** A ceiling on the answer; the game's own prompts already ask for a short one. */
+const ASK_MAX_TOKENS = 600
+
+export type AskResult = { ok: true; text: string } | OpenAiFailure
+
+/**
+ * Put one prompt — and, optionally, an image it is about, inline as a data URL — to OpenAI
+ * with `apiKey` (`POST /v1/chat/completions`) and answer the model's text. This one IS
+ * billed, to the player's own key, per call.
+ */
+export async function askModel(
+	fetcher: Pick<Fetcher, 'fetch'> | undefined,
+	apiKey: string,
+	model: string,
+	prompt: string,
+	image?: { type: string; base64: string }
+): Promise<AskResult> {
+	const res = await openAiPost(
+		fetcher,
+		apiKey,
+		'/v1/chat/completions',
+		{
+			model,
+			max_completion_tokens: ASK_MAX_TOKENS,
+			messages: [
+				{
+					role: 'user',
+					content: image
+						? [
+								{ type: 'text', text: prompt },
+								{
+									type: 'image_url',
+									image_url: { url: `data:${image.type};base64,${image.base64}` },
+								},
+							]
+						: prompt,
+				},
+			],
+		},
+		ASK_TIMEOUT_MS
+	)
+	if (!res.ok) return res
+	const body = res.body as { choices?: Array<{ message?: { content?: unknown } }> } | null
+	const text = body?.choices?.[0]?.message?.content
+	if (typeof text !== 'string' || text.trim() === '') {
+		return { ok: false, reason: 'unavailable', status: res.status }
+	}
+	return { ok: true, text: text.trim() }
 }
