@@ -268,9 +268,16 @@ const NO_TACHYON_SERVER: TachyonServer = { hostPort: '', serverId: '' }
  * `roomInstanceId` 0 means the caller resolved to no instance at all (they're in no
  * room, or named one that doesn't exist); they get no server rather than server one.
  */
-function tachyonServerFor(pool: TachyonServer[], roomInstanceId: number): TachyonServer {
+function tachyonServerFor(
+	pool: TachyonServer[],
+	roomInstanceId: number,
+	eventId = 0
+): TachyonServer {
 	if (pool.length === 0 || roomInstanceId <= 0) return NO_TACHYON_SERVER
-	return pool[roomInstanceId % pool.length] ?? NO_TACHYON_SERVER
+	// Every instance of one multi-instance event shares a server: Tachyon mirrors a
+	// broadcaster (avatar, voice, chat) and counts the In Event total across the instances
+	// it hosts, so instances spread over the pool would never see each other.
+	return pool[(eventId > 0 ? eventId : roomInstanceId) % pool.length] ?? NO_TACHYON_SERVER
 }
 
 /**
@@ -3663,7 +3670,8 @@ const app = new Hono<App>()
 					isSandbox: account?.isSandbox === true,
 					isRollout: isRolloutGameVersion(await callerVersion(c), tachyonRolloutGameBuilds(c.env)),
 				}),
-				roomInstanceId
+				roomInstanceId,
+				roomInstanceId > 0 ? await instanceEventId(c.env.DB, roomInstanceId) : 0
 			)
 
 			// Identifies the player to Photon. Signed with the shared JWT secret; the token's
