@@ -1757,8 +1757,10 @@ async function substituteRoom(
  * Whether {@link resolveRoomInstance} applies the room's accessibility gate
  * ({@link canEnterRoom}): `true` for the room routes, `'ignore-presence'` for the instance
  * clear (gated, but a player's presence in the room doesn't admit them), `false` otherwise.
+ * `'staff'` is the room routes' gate for a caller holding `rooms:moderate`: admitted to any
+ * room, but still a room route — an unpublished room's one shared private session applies.
  */
-type AccessibilityGate = boolean | 'ignore-presence'
+type AccessibilityGate = boolean | 'ignore-presence' | 'staff'
 
 /**
  * Resolve a room by `:room` path segment (numeric id or name) from D1, then find a
@@ -1819,6 +1821,7 @@ async function resolveRoomInstance(
 	// actually entered, after any substitution, and before an instance exists.
 	if (
 		gateOnAccessibility &&
+		gateOnAccessibility !== 'staff' &&
 		!(await canEnterRoom(c.env.DB, room, ownerId, gateOnAccessibility !== 'ignore-presence'))
 	) {
 		logger.info('matchmake refused: room is not published and player is not admitted', {
@@ -1950,7 +1953,9 @@ async function resolveRoomInstance(
  * The one gate that is these routes' alone is the room's ACCESSIBILITY (see
  * {@link canEnterRoom}): a room that isn't published answers `RoomIsPrivate` (25) to anyone
  * but its creator, its role holders and its invitees, in either join mode — a private
- * instance of an unpublished room is still a way into it. Those it does admit always get
+ * instance of an unpublished room is still a way into it. Staff holding `rooms:moderate`
+ * are admitted to any room (a room nobody else can enter is one nobody can moderate),
+ * though a room ban still refuses them. Those it does admit always get
  * a PRIVATE instance of it, whatever `JoinMode` they posted — and the SAME one: an
  * unpublished room has a single private instance per subroom and build, shared by
  * everyone it admits (see `getSharedPrivateInstance`).
@@ -1964,6 +1969,8 @@ async function matchmakeIntoRoom(c: Context<App>) {
 	const { joinMode, additionalPlayerIds } = await readMatchmakeBody(c)
 	const rawSubRoomId = c.req.param('subRoomId')
 	const subRoomId = rawSubRoomId === undefined ? undefined : Number.parseInt(rawSubRoomId, 10)
+	const roles = await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get())
+	const staff = roles !== null && (await can(roles, PERMISSIONS.ROOMS_MODERATE))
 	const { instance, errorCode } = await resolveRoomInstance(
 		c,
 		c.req.param('roomId') ?? '',
@@ -1971,8 +1978,8 @@ async function matchmakeIntoRoom(c: Context<App>) {
 		id,
 		subRoomId,
 		// Named by id, so the room's own accessibility is the gate (canEnterRoom): an
-		// unpublished room refuses everyone but its people and its invitees with 25.
-		true
+		// unpublished room refuses everyone but its people, its invitees and staff with 25.
+		staff ? 'staff' : true
 	)
 	if (!instance) return matchmakeResult(c, errorCode, null)
 	await enterRoom(c, id, instance)

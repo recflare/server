@@ -3995,6 +3995,28 @@ describe('auth-gated endpoints', () => {
 		expect((await v2('/matchmake/v2/room/6', '44', 2)).RoomInstance?.RoomId).toBe(6)
 		expect(await v1('/matchmake/room/6', '46', '2')).toEqual(refused(25))
 
+		// Staff holding `rooms:moderate` (moderator and up) enter with no role or invite, on
+		// both spellings of the route.
+		const staffPost = async (path: string, sub: string, roles: string[]) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}${path}`, {
+					method: 'POST',
+					headers: {
+						...(await bearer(sub, undefined, roles)),
+						'Content-Type': 'application/json',
+					},
+					body: JSON.stringify({ JoinMode: 2 }),
+				})
+			).json()) as {
+				roomInstance?: { roomId: number } | null
+				RoomInstance?: { RoomId: number } | null
+			}
+		const viaV1 = await staffPost('/matchmake/room/6', '9882', ['moderator'])
+		expect(viaV1.roomInstance?.roomId).toBe(6)
+		const viaV2 = await staffPost('/matchmake/v2/room/6', '9883', ['developer'])
+		expect(viaV2.RoomInstance?.RoomId).toBe(6)
+		await env.DB.prepare('DELETE FROM presence WHERE account_id IN (9882, 9883)').run()
+
 		// A live room invite INTO THAT ROOM admits the invitee — and is not consumed, so a
 		// retry works. An invite to some other room is no key to this one.
 		await env.DB.prepare(
