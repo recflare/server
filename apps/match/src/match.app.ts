@@ -1325,7 +1325,9 @@ function roomInstanceFromRoom(
 	photonRoomId: string,
 	subRoomId?: number,
 	eventId = 0,
-	isInProgress = false
+	isInProgress = false,
+	/** The instance's own name when it differs from the room's: an event's instance carries the event's. */
+	name?: string
 ) {
 	const f = instanceFieldsFromRoom(room, subRoomId)
 	// The same region the connection info names its Photon apps for — see photonApps.
@@ -1343,7 +1345,7 @@ function roomInstanceFromRoom(
 		photonRegion: region,
 		photonRegionId: region,
 		photonRoomId,
-		name: f.name,
+		name: name || f.name,
 		maxCapacity: f.maxCapacity,
 		isFull: false,
 		isPrivate: isPrivate || f.isDorm,
@@ -1794,6 +1796,12 @@ async function resolveRoomInstance(
 	const { room, subRoomId } = await substituteRoom(c, requested, requestedSubRoomId)
 
 	const f = instanceFieldsFromRoom(room, subRoomId)
+	// An event's instances are named after the event: the 2026 client's profile and friends
+	// status shows only the instance's name, so this is how "in <event>" reaches it.
+	if (eventId > 0) {
+		const event = await getEventById(c.env.DB, eventId)
+		if (event?.Name) f.name = event.Name
+	}
 
 	// A banned player never gets an instance. This is the whole enforcement of a room
 	// ban: the Photon room id only ever reaches a player through a matchmake, so
@@ -1884,7 +1892,8 @@ async function resolveRoomInstance(
 				f.roomId,
 				gameVersion,
 				f.subRoomId,
-				currentInstanceId
+				currentInstanceId,
+				eventId
 			)
 		: privateInstance
 			? null
@@ -1924,7 +1933,8 @@ async function resolveRoomInstance(
 			instance.photonRoomId,
 			f.subRoomId,
 			instance.eventId,
-			instance.isInProgress
+			instance.isInProgress,
+			f.name
 		),
 		errorCode: MatchmakingErrorCode.Success,
 	}
@@ -3384,7 +3394,9 @@ const app = new Hono<App>()
 				stored.roomInstanceId,
 				stored.photonRoomId,
 				stored.subRoomId,
-				stored.eventId
+				stored.eventId,
+				false,
+				stored.eventId > 0 ? stored.name : undefined
 			)
 			await enterRoom(c, id, instance)
 			return matchmakeResult(c, 0, instance)

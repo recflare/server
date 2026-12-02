@@ -4093,6 +4093,71 @@ describe('auth-gated endpoints', () => {
 		})
 	})
 
+	test('an event in an unpublished room has its own session, named after the event', async () => {
+		// Room 6 is unpublished: its people share ONE private session. An event held there
+		// must not be that session — joining the room must not land in the event — and the
+		// event's instance carries the event's name, which is all the 2026 status line shows.
+		await env.DB.prepare('DELETE FROM room_instance WHERE room_id = 6').run()
+		await env.DB.prepare('DELETE FROM presence WHERE account_id = 42').run()
+		await env.DB.prepare('INSERT OR IGNORE INTO event (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					PlayerEventId: 13,
+					CreatorPlayerId: 42,
+					ImageName: null,
+					RoomId: 6,
+					SubRoomId: null,
+					ClubId: null,
+					Name: 'Party In Six',
+					Description: '',
+					StartTime: '2020-11-29T22:00:00Z',
+					EndTime: '2099-01-01T00:00:00Z',
+					AttendeeCount: 1,
+					State: 0,
+					Accessibility: 1,
+					IsMultiInstance: true,
+					SupportMultiInstanceRoomChat: true,
+					DefaultBroadcastPermissions: 0,
+					CanRequestBroadcastPermissions: 0,
+				})
+			)
+			.run()
+		type Body = {
+			errorCode: number
+			roomInstance: { roomInstanceId: number; eventId: number; name: string } | null
+		}
+		const join = async (path: string) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}${path}`, {
+					method: 'POST',
+					headers: { ...(await bearer('42')), 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: 'JoinMode=0',
+				})
+			).json()) as Body
+
+		const inEvent = await join('/matchmake/event/13')
+		expect(inEvent.errorCode).toBe(0)
+		expect(inEvent.roomInstance).toMatchObject({ eventId: 13, name: 'Party In Six' })
+		const stored = await env.DB.prepare('SELECT data FROM room_instance WHERE id = ?1')
+			.bind(inEvent.roomInstance!.roomInstanceId)
+			.first<{ data: string }>()
+		expect((JSON.parse(stored!.data) as { name: string }).name).toBe('Party In Six')
+
+		// The room's own session is a different one, named after the room.
+		const inRoom = await join('/matchmake/room/6')
+		expect(inRoom.errorCode).toBe(0)
+		expect(inRoom.roomInstance!.eventId).toBe(0)
+		expect(inRoom.roomInstance!.roomInstanceId).not.toBe(inEvent.roomInstance!.roomInstanceId)
+		expect(inRoom.roomInstance!.name).not.toBe('Party In Six')
+
+		// And back to the event lands in the event's session again, not the room's.
+		const back = await join('/matchmake/event/13')
+		expect(back.roomInstance).toMatchObject({
+			roomInstanceId: inEvent.roomInstance!.roomInstanceId,
+			eventId: 13,
+		})
+	})
+
 	test('an unpublished room has ONE private instance, shared by everyone it admits', async () => {
 		// Start clean: an earlier case may have left room 6 sessions and presence behind,
 		// and which instance a matchmake lands in is the whole point here.
