@@ -152,8 +152,12 @@ export interface CatalogRow {
  * (which `GET /api/avatar/v1/defaultunlocked` serves verbatim) and what the store rows
  * resolve against.
  *
- * `AvatarItemId` is nullable and `Tooltip` may be null; both are true of the captured data and
- * the client reads them that way. Do not tighten either to keep a projection simple.
+ * `Tooltip` may be null; that is true of the captured data and the client reads it that way.
+ * `AvatarItemId` is always a NUMBER on the wire: the store dump says `0` for an item with no
+ * legacy row id (51 listings), the table stores that as NULL, and it is projected back to `0`.
+ * Served as `null` it cost the client the whole `lockeditems/bulk` response
+ * (`RecNetMalformedResponseException`), exactly as a null `CreatedAt` did — and with it the
+ * locked hair colours that route resolves.
  *
  * `CreatedAt` and `ThumbnailImage` are OPTIONAL, never null: the capture this record mirrors
  * carried a date on most rows and simply had no key on the rest — the permanent hair dyes
@@ -171,7 +175,7 @@ export interface CatalogAvatarItem {
 	Tooltip: string | null
 	Rarity: number
 	TagList: string | null
-	AvatarItemId: number | null
+	AvatarItemId: number
 	IsBaseAvatarItem: boolean
 	CreatedAt?: string
 	ThumbnailImage?: string
@@ -235,7 +239,8 @@ export function toCatalogAvatarItem(row: CatalogAvatarItemRow): CatalogAvatarIte
 		Tooltip: row.tooltip,
 		Rarity: row.rarity,
 		TagList: row.tag_list,
-		AvatarItemId: row.avatar_item_id,
+		// Never null — see the record's note. 0 is the dump's own "none".
+		AvatarItemId: row.avatar_item_id ?? 0,
 		IsBaseAvatarItem: row.is_base_avatar_item === 1,
 		// Absent rather than null when the row has none — see the record's note.
 		...(row.created_at !== null ? { CreatedAt: row.created_at } : {}),

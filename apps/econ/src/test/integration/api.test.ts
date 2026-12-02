@@ -173,9 +173,17 @@ const NEWER_ONLY = (() => {
  * rather than the whole load: the table is rebuilt per test file, and fifty rows say what three
  * thousand would.
  */
-const SEEDED_AVATAR_ITEMS = buildCatalogLoad(storeListings)
-	.rows.filter((r) => r.values[CATALOG_INSERT_COLUMNS.indexOf('kind')] === CatalogKind.AvatarItem)
-	.slice(0, 50)
+const ALL_AVATAR_ITEM_ROWS = buildCatalogLoad(storeListings).rows.filter(
+	(r) => r.values[CATALOG_INSERT_COLUMNS.indexOf('kind')] === CatalogKind.AvatarItem
+)
+const SEEDED_AVATAR_ITEMS = [
+	...ALL_AVATAR_ITEM_ROWS.slice(0, 50),
+	// Plus one the store lists with `AvatarItemId: 0`, which loads as a NULL `avatar_item_id` —
+	// the row that once reached the client as `"AvatarItemId": null`.
+	ALL_AVATAR_ITEM_ROWS.find(
+		(r) => r.values[CATALOG_INSERT_COLUMNS.indexOf('avatar_item_id')] === null
+	)!,
+]
 
 /**
  * Items the generated `sf3.json` sells, resolved FROM the file rather than hardcoded.
@@ -5418,6 +5426,12 @@ describe('econ endpoints', () => {
 		expect(whole).toHaveLength(catalogueSize)
 		expect(whole[0]).toMatchObject({ AvatarItemDesc: first.AvatarItemDesc, PlatformMask: -1 })
 		expect(await ask(undefined)).toHaveLength(catalogueSize)
+		// `AvatarItemId` is a number on EVERY record, 0 where the item has none. One `null` costs
+		// the client the whole response (`RecNetMalformedResponseException`), and the locked hair
+		// colours it resolves through this route with it.
+		const ids = (whole as unknown as Array<{ AvatarItemId: unknown }>).map((i) => i.AvatarItemId)
+		expect(ids.filter((id) => typeof id !== 'number')).toEqual([])
+		expect(ids).toContain(0)
 
 		// No auth needed, and a body that will not parse falls back to the catalogue rather than
 		// erroring.
@@ -5957,15 +5971,12 @@ describe('econ endpoints', () => {
 				listing.PurchasableItemId
 			)
 			// A skin's or a consumable's thumbnail is blanked — the dump names a PNG per item that
-			// this server does not have — and a drop with Context -1 (the hair dyes and the dice
-			// skins) is served with Context 0. Nothing else about a drop changes.
+			// this server does not have. Nothing else about a drop changes — its `Context` included,
+			// which is -1 on the hair dyes and the dice skins and is served as the game served it.
 			const blanked =
 				listing.GiftDrop.EquipmentModificationGuid !== '' ||
 				listing.GiftDrop.ConsumableItemDesc !== ''
-			const expectedDrop = {
-				...listing.GiftDrop,
-				Context: listing.GiftDrop.Context === -1 ? 0 : listing.GiftDrop.Context,
-			}
+			const expectedDrop = listing.GiftDrop
 			expect(served.GiftDrop).toEqual(
 				blanked ? { ...expectedDrop, ThumbnailImageName: '' } : expectedDrop
 			)
@@ -9835,8 +9846,9 @@ describe('catalog', () => {
 		// it is stored, not indexed, and never looked up by.
 		const shared = await searchCatalog(env.DB, CatalogKind.AvatarItem, 'a')
 		expect(shared.filter((r) => r.avatar_item_id === 9503)).toHaveLength(2)
+		// "No id" is NULL in the table and 0 on the wire — the client's decoder refuses a null.
 		const dye = await getAvatarItem(env.DB, 'pQNfh-3DsEGWfiIls6Qf6g')
-		expect(dye?.AvatarItemId).toBeNull()
+		expect(dye?.AvatarItemId).toBe(0)
 		expect(dye?.AvatarItemType).toBe(1)
 	})
 
