@@ -60,6 +60,7 @@ import {
 import {
 	countGoing,
 	SCHEMA_DDL as EVENTS_SCHEMA_DDL,
+	FALLBACK_EVENT_IMAGE,
 	getEventAttendees,
 	getEventResponse,
 } from '../../events-db'
@@ -9814,7 +9815,7 @@ describe('player events', () => {
 			clubId: null,
 			name: 'Open Mic',
 			description: 'come hang',
-			imageName: '', // empty string, not the record's null
+			imageName: FALLBACK_EVENT_IMAGE, // no picture, no room picture: the default
 			startTime: `${event.StartTime.slice(0, -1)}.0000000Z`,
 			endTime: `${event.EndTime.slice(0, -1)}.0000000Z`,
 			attendeeCount: 1,
@@ -9843,7 +9844,7 @@ describe('player events', () => {
 			SubRoomId: null,
 			ClubId: null,
 			// The envelope's ImageName is a string: the record's null reads as "" here.
-			ImageName: '',
+			ImageName: FALLBACK_EVENT_IMAGE,
 			AttendeeCount: 1,
 			Accessibility: 1,
 			IsMultiInstance: false,
@@ -10086,7 +10087,7 @@ describe('player events', () => {
 				ImageName: string
 			}>
 		).find((e) => e.PlayerEventId === imageless.PlayerEventId)!
-		expect(withoutImage.ImageName).toBe('')
+		expect(withoutImage.ImageName).toBe(FALLBACK_EVENT_IMAGE)
 		expect(Object.hasOwn(entry, 'State')).toBe(false)
 
 		// Paged like the other feeds.
@@ -10281,8 +10282,8 @@ describe('player events', () => {
 		expect(events[0]).toEqual(asBase(running))
 		expect(Object.keys(events[0]!)).toHaveLength(17)
 		expect(Object.hasOwn(events[0]!, 'State')).toBe(false)
-		// An event created with no banner reads `""` here, never the record's null.
-		expect(events[0]!.ImageName).toBe('')
+		// An event created with no banner is served its room's picture, else the default.
+		expect(events[0]!.ImageName).toBe(FALLBACK_EVENT_IMAGE)
 
 		// A room with nothing scheduled, and a room id nothing knows about, are both empty.
 		expect(await (await get('/api/playerevents/v1/room/999999')).json()).toEqual([])
@@ -10355,7 +10356,7 @@ describe('player events', () => {
 			[upcoming.PlayerEventId, 0],
 		])
 		const first = answered.Responses[0]!
-		expect(first.PlayerEvent).toEqual(asRecord(liveEvent, null))
+		expect(first.PlayerEvent).toEqual(asRecord(liveEvent))
 		expect(Object.keys(first.PlayerEventResponse).sort()).toEqual([
 			'CreatedAt',
 			'PlayerEventId',
@@ -10425,7 +10426,7 @@ describe('player events', () => {
 			Name: 'Profile Open',
 			AttendeeCount: 2,
 			Accessibility: 1,
-			ImageName: '',
+			ImageName: FALLBACK_EVENT_IMAGE,
 			BroadcastingRoomInstanceId: null,
 		})
 		expect(entry.PlayerEvent).not.toHaveProperty('State')
@@ -11029,7 +11030,7 @@ describe('player events', () => {
 
 		// And it stuck — read back as the bare record, which the envelope's event is not.
 		expect(await (await get(`/api/playerevents/v1/${event.PlayerEventId}`)).json()).toEqual(
-			asRecord(body.PlayerEvent, null)
+			asRecord(body.PlayerEvent)
 		)
 	})
 
@@ -11042,13 +11043,47 @@ describe('player events', () => {
 		})
 		const updated = ((await res.json()) as PlayerEventResult).PlayerEvent
 		expect(updated.ClubId).toBeNull()
-		// Cleared on the record, which the envelope reports as "" — its ImageName is a string.
-		expect(updated.ImageName).toBe('')
+		// Cleared on the record; with no room picture it is served the default.
+		expect(updated.ImageName).toBe(FALLBACK_EVENT_IMAGE)
 		expect(
 			((await (await get(`/api/playerevents/v1/${event.PlayerEventId}`)).json()) as PlayerEvent)
 				.ImageName
-		).toBeNull()
+		).toBe(FALLBACK_EVENT_IMAGE)
+		// The fallback is served, never stored: the record itself still holds null.
+		const raw = await env.DB.prepare("SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1")
+			.bind(event.PlayerEventId)
+			.first<{ img: string | null }>()
+		expect(raw!.img).toBeNull()
 		expect(updated.SubRoomId).toBe(6)
+	})
+
+	test('an event without a picture is served its room picture, which is never stored', async () => {
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(JSON.stringify({ RoomId: 97_501, Name: 'Pictured', ImageName: 'room-pic.png' }))
+			.run()
+		const event = await create({ RoomId: 97_501, Name: 'No Banner' })
+		expect(event.ImageName).toBe('room-pic.png')
+		const read = async () =>
+			((await (await get(`/api/playerevents/v1/${event.PlayerEventId}`)).json()) as PlayerEvent)
+				.ImageName
+		expect(await read()).toBe('room-pic.png')
+		const stored = async () =>
+			(
+				await env.DB.prepare("SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1")
+					.bind(event.PlayerEventId)
+					.first<{ img: string | null }>()
+			)!.img
+		expect(await stored()).toBeNull()
+
+		// An RSVP rewrites the event (its attendee count) and must not save the fallback.
+		await post('/api/playerevents/v1/respond', { PlayerEventId: event.PlayerEventId, Type: 0 }, '43')
+		expect(await stored()).toBeNull()
+
+		// A picture of its own wins.
+		await env.DB.prepare("UPDATE event SET data = json_set(data, '$.ImageName', 'own.png') WHERE id = ?1")
+			.bind(event.PlayerEventId)
+			.run()
+		expect(await read()).toBe('own.png')
 	})
 
 	test('POST /api/playerevents/v2/delete/:eventId removes the event, its RSVPs and its tags', async () => {
@@ -11317,7 +11352,7 @@ describe('player events', () => {
 		expect((await putJson('/api/playerevents/v2/999999/tags', ['nope'])).status).toBe(404)
 
 		// Nothing moved.
-		expect(await (await get(`/api/playerevents/v1/${id}`)).json()).toEqual(asRecord(event, null))
+		expect(await (await get(`/api/playerevents/v1/${id}`)).json()).toEqual(asRecord(event))
 	}, 20_000)
 })
 

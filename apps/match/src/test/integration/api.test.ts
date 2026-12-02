@@ -2016,6 +2016,54 @@ describe('auth-gated endpoints', () => {
 		}
 	})
 
+	test('every instance of one multi-instance event is assigned the same Tachyon server', async () => {
+		// Tachyon mirrors an event's broadcaster and counts its In Event total across the
+		// instances one process hosts, so an event's instances must not be spread over the pool.
+		const original = env.TACHYON_HOST_PORT
+		try {
+			env.TACHYON_HOST_PORT = '198.51.100.10:7777,198.51.100.10:7778,198.51.100.11:7777,198.51.100.12:7777'
+			const voiceFor = async (player: string, roomInstanceId: number) => {
+				const res = await exports.default.fetch(
+					`${ORIGIN}/player/connection-info?roomInstanceId=${roomInstanceId}`,
+					{ headers: await bearer(player) }
+				)
+				return ((await res.json()) as { value: { voiceServerId: string } }).value.voiceServerId
+			}
+			const eventId = 4242
+			const first = await createRoomInstance(env.DB, {
+				ownerAccountId: 974,
+				roomId: 2,
+				photonRoomId: 'tachyon-event-a',
+				maxCapacity: 12,
+				eventId,
+			})
+			const second = await createRoomInstance(env.DB, {
+				ownerAccountId: 975,
+				roomId: 2,
+				photonRoomId: 'tachyon-event-b',
+				maxCapacity: 12,
+				eventId,
+			})
+			expect(second.roomInstanceId).toBe(first.roomInstanceId + 1)
+			const server = `tachyon-${(eventId % 4) + 1}`
+			expect(await voiceFor('974', first.roomInstanceId)).toBe(server)
+			expect(await voiceFor('975', second.roomInstanceId)).toBe(server)
+
+			// An instance that belongs to no event is still spread by its own id.
+			const plain = await createRoomInstance(env.DB, {
+				ownerAccountId: 976,
+				roomId: 2,
+				photonRoomId: 'tachyon-plain',
+				maxCapacity: 12,
+			})
+			expect(await voiceFor('976', plain.roomInstanceId)).toBe(
+				`tachyon-${(plain.roomInstanceId % 4) + 1}`
+			)
+		} finally {
+			env.TACHYON_HOST_PORT = original
+		}
+	})
+
 	test('a sandbox account is served out of the sandbox Tachyon pool, a rollout build out of the rollout one', async () => {
 		// Sandbox accounts run against their own Tachyon servers, so the whole pool is swapped
 		// for them; selection inside it is the same instance-id round-robin as the live pool.
@@ -4042,6 +4090,71 @@ describe('auth-gated endpoints', () => {
 		expect(await v2('/matchmake/v2/room/97300/97300', '9896')).toMatchObject({
 			ErrorCode: 25,
 			RoomInstance: null,
+		})
+	})
+
+	test('an event in an unpublished room has its own session, named after the event', async () => {
+		// Room 6 is unpublished: its people share ONE private session. An event held there
+		// must not be that session — joining the room must not land in the event — and the
+		// event's instance carries the event's name, which is all the 2026 status line shows.
+		await env.DB.prepare('DELETE FROM room_instance WHERE room_id = 6').run()
+		await env.DB.prepare('DELETE FROM presence WHERE account_id = 42').run()
+		await env.DB.prepare('INSERT OR IGNORE INTO event (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					PlayerEventId: 13,
+					CreatorPlayerId: 42,
+					ImageName: null,
+					RoomId: 6,
+					SubRoomId: null,
+					ClubId: null,
+					Name: 'Party In Six',
+					Description: '',
+					StartTime: '2020-11-29T22:00:00Z',
+					EndTime: '2099-01-01T00:00:00Z',
+					AttendeeCount: 1,
+					State: 0,
+					Accessibility: 1,
+					IsMultiInstance: true,
+					SupportMultiInstanceRoomChat: true,
+					DefaultBroadcastPermissions: 0,
+					CanRequestBroadcastPermissions: 0,
+				})
+			)
+			.run()
+		type Body = {
+			errorCode: number
+			roomInstance: { roomInstanceId: number; eventId: number; name: string } | null
+		}
+		const join = async (path: string) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}${path}`, {
+					method: 'POST',
+					headers: { ...(await bearer('42')), 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: 'JoinMode=0',
+				})
+			).json()) as Body
+
+		const inEvent = await join('/matchmake/event/13')
+		expect(inEvent.errorCode).toBe(0)
+		expect(inEvent.roomInstance).toMatchObject({ eventId: 13, name: 'Party In Six' })
+		const stored = await env.DB.prepare('SELECT data FROM room_instance WHERE id = ?1')
+			.bind(inEvent.roomInstance!.roomInstanceId)
+			.first<{ data: string }>()
+		expect((JSON.parse(stored!.data) as { name: string }).name).toBe('Party In Six')
+
+		// The room's own session is a different one, named after the room.
+		const inRoom = await join('/matchmake/room/6')
+		expect(inRoom.errorCode).toBe(0)
+		expect(inRoom.roomInstance!.eventId).toBe(0)
+		expect(inRoom.roomInstance!.roomInstanceId).not.toBe(inEvent.roomInstance!.roomInstanceId)
+		expect(inRoom.roomInstance!.name).not.toBe('Party In Six')
+
+		// And back to the event lands in the event's session again, not the room's.
+		const back = await join('/matchmake/event/13')
+		expect(back.roomInstance).toMatchObject({
+			roomInstanceId: inEvent.roomInstance!.roomInstanceId,
+			eventId: 13,
 		})
 	})
 

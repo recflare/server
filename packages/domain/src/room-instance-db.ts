@@ -652,9 +652,18 @@ export async function getSharedPrivateInstance(
 	gameVersion: string,
 	subRoomId: number,
 	excludeInstanceId?: number,
+	eventId = 0,
 	now = Math.floor(Date.now() / 1000)
 ): Promise<RoomInstanceDto | null> {
-	const binds: Array<number | string> = [roomId, gameBuild(gameVersion) ?? '', subRoomId, now]
+	// An event's session and the room's own private session are never the same instance:
+	// joining the room must not land in its event, nor an event in the plain session.
+	const binds: Array<number | string> = [
+		roomId,
+		gameBuild(gameVersion) ?? '',
+		subRoomId,
+		now,
+		eventId,
+	]
 	let exclude = ''
 	if (excludeInstanceId !== undefined) {
 		binds.push(excludeInstanceId)
@@ -664,6 +673,7 @@ export async function getSharedPrivateInstance(
 		.prepare(
 			`SELECT data FROM room_instance
 			 WHERE room_id = ?1 AND game_version = ?2 AND sub_room_id = ?3
+			   AND COALESCE(event_id, 0) = ?5
 			   AND is_private = 1 AND is_full = 0
 			   AND matchmaking_policy != ${MatchmakingPolicy.Ignore} ${exclude}
 			 ORDER BY (

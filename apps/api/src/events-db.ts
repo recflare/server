@@ -87,7 +87,27 @@ export const SCHEMA_DDL: string[] = [
  * included, carries the live value without a second query.
  */
 function eventColumns(table = 'event'): string {
-	return `json_set(${table}.data, '$.BroadcastingRoomInstanceId', event_broadcast.room_instance_id) AS data`
+	return `json_set(${table}.data,
+		'$.BroadcastingRoomInstanceId', event_broadcast.room_instance_id,
+		'$.ImageName', ${servedImageSql(table)}) AS data`
+}
+
+/** What an event with no picture of its own, in a room with none either, is served with. */
+export const FALLBACK_EVENT_IMAGE = 'Placeholder.png'
+
+/**
+ * The picture an event is SERVED with: its own, else its room's, else
+ * {@link FALLBACK_EVENT_IMAGE} — never empty. The client loads `ImageName` as-is, and an empty
+ * or null one leaves the event without a thumbnail. Read-time only, like
+ * `BroadcastingRoomInstanceId`: the stored value stays what the creator set (see
+ * {@link writeEvent}), so a later room picture still shows through.
+ */
+function servedImageSql(table: string): string {
+	return `COALESCE(
+		NULLIF(json_extract(${table}.data, '$.ImageName'), ''),
+		NULLIF((SELECT json_extract(room.data, '$.ImageName') FROM room
+			WHERE room.room_id = json_extract(${table}.data, '$.RoomId')), ''),
+		'${FALLBACK_EVENT_IMAGE}')`
 }
 
 /** The join behind {@link eventColumns}. */
@@ -716,7 +736,8 @@ export async function createEvent(
 	// Tags ride along with the write but live in their own table — they are not part of
 	// the stored blob, since that blob is the DTO every read serves verbatim.
 	if (input.tags !== undefined) await setEventTags(db, event.PlayerEventId, input.tags)
-	return event
+	// Read back, so the answer carries the picture it is served with (servedImageSql).
+	return (await getEventById(db, event.PlayerEventId)) ?? event
 }
 
 /**
@@ -864,10 +885,20 @@ export async function getEventAttendees(
  * value (see {@link EVENT_COLUMNS}) and is dropped here, so an edit never freezes a
  * broadcast's state into the record.
  */
-async function writeEvent(db: D1Database, event: PlayerEvent): Promise<void> {
+async function writeEvent(
+	db: D1Database,
+	event: PlayerEvent,
+	imageChanged = false
+): Promise<void> {
 	const { BroadcastingRoomInstanceId: _live, ...stored } = event
+	// The `ImageName` a read hands back is the SERVED picture (see servedImageSql), so unless
+	// this write sets a new one, the stored value is kept rather than the fallback saved.
 	await db
-		.prepare('UPDATE event SET data = ?1 WHERE id = ?2')
+		.prepare(
+			imageChanged
+				? 'UPDATE event SET data = ?1 WHERE id = ?2'
+				: "UPDATE event SET data = json_set(?1, '$.ImageName', json_extract(data, '$.ImageName')) WHERE id = ?2"
+		)
 		.bind(JSON.stringify(stored), event.PlayerEventId)
 		.run()
 }
@@ -907,11 +938,12 @@ export async function updateEvent(
 		CanRequestBroadcastPermissions:
 			input.canRequestBroadcastPermissions ?? event.CanRequestBroadcastPermissions,
 	}
-	await writeEvent(db, updated)
+	await writeEvent(db, updated, input.imageName !== undefined)
 	// A body that says nothing about tags leaves them alone, like every other field
 	// here; an explicit `[]` clears them.
 	if (input.tags !== undefined) await setEventTags(db, eventId, input.tags)
-	return updated
+	// Read back, so the answer carries the picture it is served with.
+	return (await getEventById(db, eventId)) ?? updated
 }
 
 /**
