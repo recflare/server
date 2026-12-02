@@ -1325,6 +1325,22 @@ export const PlayerEventAccessibilityRequest = z.object({
 		),
 })
 
+/**
+ * `PUT /api/playerevents/v2/{eventId}/multiinstance` form body. Booleans arrive .NET-cased
+ * (`True`/`False`); the permission fields carry the broadcast-permission enum NAME. Note
+ * `supportsMultiInstanceRoomChat` — with an `s` the record's `SupportMultiInstanceRoomChat`
+ * lacks. An absent field keeps its stored value.
+ */
+export const PlayerEventMultiInstanceRequest = z.object({
+	isMultiInstance: z.string().optional().describe('`True` or `False`'),
+	supportsMultiInstanceRoomChat: z.string().optional().describe('`True` or `False`'),
+	defaultBroadcastPermissions: z
+		.string()
+		.optional()
+		.describe('`None`, `RoomOwners` or `All` (case-insensitive) — or its value'),
+	canRequestBroadcastPermissions: z.string().optional().describe('Same form'),
+})
+
 /** `PUT /api/playerevents/v2/{eventId}/name` form body. */
 export const PlayerEventNameRequest = z.object({
 	name: z.string().describe('The new title; blank is refused — an event always has a name'),

@@ -10887,6 +10887,69 @@ describe('player events', () => {
 		expect(again[0]!.data).toMatchObject({ name: 'Renamed' })
 	})
 
+	test('the multi-instance edit stores the four settings and pushes PlayerEventUpdated', async () => {
+		const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+		const event = await create({ RoomId: 3, Name: 'Multi', StartTime: at(HOUR) })
+		const id = event.PlayerEventId
+		await post('/api/playerevents/v1/respond', { PlayerEventId: id, Type: 0 }, '2')
+
+		const put = async (fields: Record<string, string>, as = '42') =>
+			exports.default.fetch(`${ORIGIN}/api/playerevents/v2/${id}/multiinstance`, {
+				method: 'PUT',
+				headers: { ...(await bearer(as)), 'content-type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams(fields),
+			})
+
+		// The client's own body: .NET booleans, enum NAMES for the permissions, and
+		// `supportsMultiInstanceRoomChat` with the `s` the record's key lacks.
+		await hub.fetch('http://do/all', { method: 'DELETE' })
+		const res = await put({
+			isMultiInstance: 'True',
+			supportsMultiInstanceRoomChat: 'True',
+			defaultBroadcastPermissions: 'RoomOwners',
+			canRequestBroadcastPermissions: 'All',
+		})
+		expect(res.status).toBe(200)
+		const body = (await res.json()) as { Result: number; PlayerEvent: Record<string, unknown> }
+		expect(body.Result).toBe(0)
+		expect(body.PlayerEvent).toMatchObject({
+			PlayerEventId: id,
+			Name: 'Multi',
+			IsMultiInstance: true,
+			SupportMultiInstanceRoomChat: true,
+			DefaultBroadcastPermissions: 256,
+			CanRequestBroadcastPermissions: 2147483647,
+		})
+		const sent = (await (await hub.fetch('http://do/all')).json()) as Array<{
+			playerId: number
+			notificationType: number
+			data: Record<string, unknown>
+		}>
+		expect(sent.map((s) => [s.playerId, s.notificationType])).toEqual([
+			[2, 81], // PlayerEventUpdated
+			[42, 81],
+		])
+		expect(sent[0]!.data).toMatchObject({
+			playerEventId: id,
+			isMultiInstance: true,
+			defaultBroadcastPermissions: 256,
+		})
+
+		// An absent field keeps its stored value.
+		const partial = await put({ isMultiInstance: 'False', defaultBroadcastPermissions: 'None' })
+		expect(((await partial.json()) as typeof body).PlayerEvent).toMatchObject({
+			IsMultiInstance: false,
+			SupportMultiInstanceRoomChat: true,
+			DefaultBroadcastPermissions: 0,
+			CanRequestBroadcastPermissions: 2147483647,
+		})
+
+		// Unreadable values are refused, and only the creator may edit.
+		expect((await put({ defaultBroadcastPermissions: 'Everyone' })).status).toBe(400)
+		expect((await put({ isMultiInstance: 'yes' })).status).toBe(400)
+		expect((await put({ isMultiInstance: 'True' }, '2')).status).toBe(403)
+	})
+
 	test('deleting an event pushes PlayerEventDeleted to everyone who was Going, and only them', async () => {
 		const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
 		const event = await create({ RoomId: 3, Name: 'Doomed', StartTime: at(HOUR) })
