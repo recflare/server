@@ -12,6 +12,9 @@ export type Env = SharedHonoEnv & {
 	// uploads are written here under a per-FileType subfolder; the `cdn` worker
 	// serves them back.
 	CDN_ASSETS: R2Bucket
+	// Shared `recflare` D1 database. This worker owns the `file` table on it: who uploaded
+	// the files nothing else accounts for (the developer videos).
+	DB: D1Database
 	/**
 	 * Cloudflare account id for the R2 S3 endpoint (`<id>.r2.cloudflarestorage.com`), which the
 	 * developer video upload presigns against (src/video-upload.ts) — the one thing the

@@ -3,6 +3,14 @@ import { describeRoute, openAPIRouteHandler } from 'hono-openapi'
 import { useWorkersLogger } from 'workers-tagged-logger'
 
 import {
+	getFileByIdForPlayer,
+	getFileForPlayer,
+	listFilesForPlayer,
+	markFileDeleted,
+	markFileUploaded,
+	recordFile,
+} from '@repo/domain'
+import {
 	intVar,
 	logger,
 	SNIFFED_IMAGE_FORMATS,
@@ -23,12 +31,16 @@ import {
 import {
 	AUTHED,
 	ErrorResponse,
+	FileDeleteResponse,
+	FileListResponse,
 	json,
 	jsonBody,
 	text,
 	UNAUTHORIZED_RESPONSE,
 	UPLOAD_REQUEST_BODY,
 	UploadResponse,
+	VideoUploadCompleteRequest,
+	VideoUploadCompleteResponse,
 	VideoUploadRequest,
 	VideoUploadResponse,
 } from './openapi'
@@ -332,7 +344,9 @@ const app = new Hono<App>()
 				'the CDN R2 bucket, the `key` it lands under (`video/<name>-<id>.<ext>`, served by the',
 				'`cdn` worker at `/video/<name>`) and the `Content-Type` the `PUT` must send. The file',
 				'itself goes browser → R2, never through this worker. `.mp4`, `.m4v`, `.webm` and `.mov`',
-				'are accepted. 503 until the operator configures the R2 credentials.',
+				'are accepted. 503 until the operator configures the R2 credentials. Each issued URL is',
+				'recorded on the `file` table against the caller; follow the `PUT` with',
+				'`POST /upload/video/complete` so the row learns the file landed and how big it is.',
 			].join(' '),
 			requestBody: jsonBody(VideoUploadRequest, 'The name of the file about to be uploaded'),
 			responses: {
@@ -362,7 +376,15 @@ const app = new Hono<App>()
 			}
 
 			const uploadUrl = await presignVideoUpload(config, plan)
-			// No audit table here (storage has no database), so the log line is the record.
+			// The record of who uploaded this. Written before the URL is handed over, and a
+			// failure here fails the request: an upload nobody can be held to is not issued.
+			await recordFile(c.env.DB, {
+				key: plan.key,
+				playerId: id,
+				kind: 'video',
+				filename,
+				contentType: plan.contentType,
+			})
 			logger.info('developer issued a video upload url', { accountId: id, key: plan.key })
 			return c.json({
 				uploadUrl,
@@ -370,6 +392,144 @@ const app = new Hono<App>()
 				contentType: plan.contentType,
 				expiresIn: VIDEO_UPLOAD_TTL_SECONDS,
 			})
+		}
+	)
+	// The other half of the video upload's record. The file went browser → R2, so nothing here
+	// saw it arrive: the page says "done", and the bucket — not the page — says how big it is.
+	.post(
+		'/upload/video/complete',
+		describeRoute({
+			tags: ['Upload'],
+			summary: 'Confirm a developer video upload',
+			security: AUTHED,
+			description: [
+				'Developer-only. Takes the `{ key }` that `POST /upload/video` issued to this caller,',
+				'once the `PUT` has succeeded, and stamps its `file` row with the upload time and the',
+				'object’s size as the bucket reports it. Repeatable. 404 for a key this caller was',
+				'never issued, or one nothing has been uploaded under yet.',
+			].join(' '),
+			requestBody: jsonBody(VideoUploadCompleteRequest, 'The key of the finished upload'),
+			responses: {
+				200: json(VideoUploadCompleteResponse, 'The confirmed upload'),
+				401: UNAUTHORIZED_RESPONSE,
+				403: json(ErrorResponse, 'A valid token without the `developer` role'),
+				404: json(ErrorResponse, 'Not a key issued to this caller, or nothing uploaded yet'),
+			},
+		}),
+		async (c) => {
+			const secret = await c.env.JWT_SECRET.get()
+			const id = await validateAndGetAccountId(c.req.raw, secret)
+			if (id === null) return c.body(null, 401)
+			const roles = await validateAndGetRoles(c.req.raw, secret)
+			if (!(await can(roles, PERMISSIONS.VIDEO_UPLOAD))) return c.json({ error: 'Forbidden' }, 403)
+
+			const body = (await c.req.json().catch(() => ({}))) as { key?: unknown }
+			const key = typeof body.key === 'string' ? body.key : ''
+			// The row comes first, so this only ever looks in the bucket for a key the caller
+			// was issued — never an arbitrary one.
+			if (key === '' || (await getFileForPlayer(c.env.DB, key, id)) === null) {
+				return c.json({ error: 'No upload was issued to you under that key' }, 404)
+			}
+			const object = await c.env.CDN_ASSETS.head(key)
+			if (object === null) {
+				return c.json({ error: 'Nothing has been uploaded under that key yet' }, 404)
+			}
+			await markFileUploaded(c.env.DB, key, id, object.size)
+			logger.info('developer video upload landed', { accountId: id, key, size: object.size })
+			return c.json({ key, size: object.size })
+		}
+	)
+	// A staffer's own one-off uploads (the `file` table): what they put in the bucket, so they
+	// can find a link again or take a file down. Own files only — the row's `player_id` is the
+	// gate on every read and on the delete.
+	.get(
+		'/files',
+		describeRoute({
+			tags: ['Files'],
+			summary: 'List the caller’s uploaded files',
+			security: AUTHED,
+			description: [
+				'Developer-only. The caller’s own uploads that are in the bucket, newest first. An',
+				'upload that was issued but never confirmed is looked up in the bucket here: found, it',
+				'is confirmed and listed; not found, it is left out (nothing was uploaded).',
+			].join(' '),
+			responses: {
+				200: json(FileListResponse, 'The caller’s files'),
+				401: UNAUTHORIZED_RESPONSE,
+				403: json(ErrorResponse, 'A valid token without the `developer` role'),
+			},
+		}),
+		async (c) => {
+			const secret = await c.env.JWT_SECRET.get()
+			const id = await validateAndGetAccountId(c.req.raw, secret)
+			if (id === null) return c.body(null, 401)
+			const roles = await validateAndGetRoles(c.req.raw, secret)
+			if (!(await can(roles, PERMISSIONS.VIDEO_UPLOAD))) return c.json({ error: 'Forbidden' }, 403)
+
+			const rows = await listFilesForPlayer(c.env.DB, id)
+			// A row with no size was never confirmed: the page closed before it could report
+			// back, or the upload never happened. The bucket knows which — and a file that IS
+			// there must be listed, or its uploader could never delete it.
+			const files = await Promise.all(
+				rows.map(async (row) => {
+					let size = row.size
+					if (size === null) {
+						const object = await c.env.CDN_ASSETS.head(row.key)
+						if (object === null) return null
+						await markFileUploaded(c.env.DB, row.key, id, object.size)
+						size = object.size
+					}
+					return {
+						id: row.file_id,
+						key: row.key,
+						kind: row.kind,
+						filename: row.filename,
+						contentType: row.content_type,
+						size,
+						createdAt: row.created_at,
+					}
+				})
+			)
+			return c.json({ files: files.filter((file) => file !== null) })
+		}
+	)
+	.delete(
+		'/files/:id',
+		describeRoute({
+			tags: ['Files'],
+			summary: 'Delete one of the caller’s uploaded files',
+			security: AUTHED,
+			description: [
+				'Developer-only. Removes the object from the bucket and marks the file deleted; the',
+				'row is kept as the record of who uploaded it. 404 for a file that is not the',
+				'caller’s, or is already deleted. A copy the CDN or a browser already cached can',
+				'outlive the object.',
+			].join(' '),
+			responses: {
+				200: json(FileDeleteResponse, 'The file was deleted'),
+				401: UNAUTHORIZED_RESPONSE,
+				403: json(ErrorResponse, 'A valid token without the `developer` role'),
+				404: json(ErrorResponse, 'Not one of the caller’s files'),
+			},
+		}),
+		async (c) => {
+			const secret = await c.env.JWT_SECRET.get()
+			const id = await validateAndGetAccountId(c.req.raw, secret)
+			if (id === null) return c.body(null, 401)
+			const roles = await validateAndGetRoles(c.req.raw, secret)
+			if (!(await can(roles, PERMISSIONS.VIDEO_UPLOAD))) return c.json({ error: 'Forbidden' }, 403)
+
+			const fileId = Number(c.req.param('id'))
+			const file = Number.isSafeInteger(fileId)
+				? await getFileByIdForPlayer(c.env.DB, fileId, id)
+				: null
+			if (file === null) return c.json({ error: 'That is not one of your files' }, 404)
+
+			// Object first, then the row: see markFileDeleted.
+			await c.env.CDN_ASSETS.delete(file.key)
+			await markFileDeleted(c.env.DB, file.file_id)
+			logger.info('developer deleted an uploaded file', { accountId: id, key: file.key })
+			return c.json({ success: true })
 		}
 	)
 	.post(

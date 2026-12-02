@@ -50,8 +50,19 @@ serves it at `/video/<name>`.
 
 Signing needs an R2 API token (the `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` Secrets Store
 bindings) and the account id (`RECFLARE_R2_ACCOUNT_ID`). Until they are set the route
-answers 503. There is no audit table here, so each issued URL is a log line with the account and
-key.
+answers 503.
+
+Each issued URL is a row on the `file` table (`apps/storage/migrations/0001_file.sql`): the key,
+the account it was issued to, and the name they gave the file. Because the file never passes
+through the worker, the page follows its `PUT` with `POST /upload/video/complete` `{ key }`, which
+finds the object in the bucket and stamps the row with `uploaded_at` and its `size`. A row with
+neither is an upload that was started and never finished (or whose page closed first).
+
+`GET /files` lists the caller's own files and `DELETE /files/:id` takes one down — both
+developer-only and scoped to the caller. The list checks the bucket for any upload that was never
+confirmed, so a file whose page closed early still shows up. A delete removes the object and keeps
+the row, stamped `deleted_at`. The `cdn` serves videos with a 30-day `Cache-Control`, so a copy
+already cached at the edge or in a browser can outlive the object.
 
 ### CORS
 

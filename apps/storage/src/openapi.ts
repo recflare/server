@@ -79,6 +79,29 @@ export const VideoUploadResponse = z.object({
 	expiresIn: z.number().describe('Seconds the URL stays valid'),
 })
 
+/** `POST /upload/video/complete` success body: the upload as the `file` table now records it. */
+export const VideoUploadCompleteResponse = z.object({
+	key: z.string().describe('The object key that was confirmed'),
+	size: z.number().describe('The stored object’s size in bytes, as the bucket reports it'),
+})
+
+/** One of the caller's uploaded files, as `GET /files` lists it. */
+export const FileEntry = z.object({
+	id: z.number().describe('The file’s id — what `DELETE /files/{id}` takes'),
+	key: z.string().describe('The object key; the `cdn` serves `/<key>`'),
+	kind: z.string().describe('Which upload made it, e.g. `video`'),
+	filename: z.string().describe('What the uploader called the file'),
+	contentType: z.string(),
+	size: z.number().describe('Bytes, as the bucket reports them'),
+	createdAt: z.string().describe('ISO-8601 time the upload was issued'),
+})
+
+/** `GET /files` success body: the caller's own files, newest first. */
+export const FileListResponse = z.object({ files: z.array(FileEntry) })
+
+/** `DELETE /files/{id}` success body. */
+export const FileDeleteResponse = z.object({ success: z.boolean() })
+
 /** The `{ error }` body the 400s carry. */
 export const ErrorResponse = z.object({ error: z.string() })
 
@@ -87,6 +110,11 @@ export const ErrorResponse = z.object({ error: z.string() })
 /** `POST /upload/video` JSON body: just the name of the file about to be uploaded. */
 export const VideoUploadRequest = z.object({
 	filename: z.string().describe('The file name, e.g. `intro.mp4`; its extension picks the type'),
+})
+
+/** `POST /upload/video/complete` JSON body: the key `POST /upload/video` issued. */
+export const VideoUploadCompleteRequest = z.object({
+	key: z.string().describe('The `key` from `POST /upload/video`, once the `PUT` has succeeded'),
 })
 
 /**

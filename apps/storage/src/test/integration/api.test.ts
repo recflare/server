@@ -1,6 +1,8 @@
 import { adminSecretsStore, env, SELF } from 'cloudflare:test'
 import { beforeAll, expect, it } from 'vitest'
 
+import { FILE_SCHEMA_DDL } from '@repo/domain'
+
 import type { Env } from '../../context'
 
 declare module 'cloudflare:test' {
@@ -15,6 +17,8 @@ const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
 beforeAll(async () => {
 	// Seed the shared JWT signing key into the local Secrets Store so .get() resolves.
 	await adminSecretsStore(env.JWT_SECRET).create('test-signing-key')
+	// The `file` table the video upload records to (this worker's own migration).
+	for (const ddl of FILE_SCHEMA_DDL) await env.DB.prepare(ddl).run()
 })
 
 // Mint a token the way the `auth` worker does, signing with the shared test key seeded into the JWT_SECRET store, so the
@@ -354,10 +358,13 @@ it('GET /openapi.json documents every route', async () => {
 		)
 	)
 	expect([...documented].sort()).toEqual([
+		'DELETE /files/{id}',
 		'GET /',
+		'GET /files',
 		'POST /upload',
 		'POST /upload/unityassets',
 		'POST /upload/video',
+		'POST /upload/video/complete',
 	])
 
 	// Every operation carries a summary — a path present but undescribed is not
@@ -605,4 +612,120 @@ it('POST /upload/video issues a presigned PUT pinned to the video content type',
 		key: string
 	}>()
 	expect(again.key).not.toBe(body.key)
+})
+
+// Who uploaded the big files: every issued URL is a `file` row against the caller, and the
+// row learns the size only when the uploader reports back and the bucket confirms it. Runs
+// after the test above, which seeds the R2 credentials.
+it('POST /upload/video records the upload, and /complete stamps it with the bucket’s size', async () => {
+	const complete = async (body: unknown, headers: Record<string, string>) =>
+		SELF.fetch(`${ORIGIN}/upload/video/complete`, {
+			method: 'POST',
+			headers: { ...headers, 'content-type': 'application/json' },
+			body: JSON.stringify(body),
+		})
+	const row = (key: string) =>
+		env.DB.prepare('SELECT * FROM file WHERE key = ?1').bind(key).first<{
+			player_id: number
+			kind: string
+			filename: string
+			content_type: string
+			size: number | null
+			created_at: string
+			uploaded_at: string | null
+		}>()
+
+	const dev = await bearer('77', ['developer'])
+	const { key } = await (
+		await videoUpload({ filename: 'Launch Trailer.webm' }, dev)
+	).json<{ key: string }>()
+
+	// Issued: filed against the caller under the name they gave it, with no size yet.
+	expect(await row(key)).toMatchObject({
+		player_id: 77,
+		kind: 'video',
+		filename: 'Launch Trailer.webm',
+		content_type: 'video/webm',
+		size: null,
+		uploaded_at: null,
+	})
+
+	// Gated like the upload itself.
+	expect((await complete({ key }, {})).status).toBe(401)
+	expect((await complete({ key }, await bearer('77', ['moderator']))).status).toBe(403)
+	// Nothing in the bucket yet, so there is nothing to confirm.
+	expect((await complete({ key }, dev)).status).toBe(404)
+	expect((await row(key))?.uploaded_at).toBeNull()
+
+	// The browser's PUT, which goes to R2 and never through the worker.
+	await env.CDN_ASSETS.put(key, new Uint8Array(1234))
+
+	// Another developer cannot confirm (or probe) an upload that is not theirs.
+	expect((await complete({ key }, await bearer('78', ['developer']))).status).toBe(404)
+	expect((await complete({}, dev)).status).toBe(404)
+	expect((await row(key))?.size).toBeNull()
+
+	const res = await complete({ key }, dev)
+	expect(res.status).toBe(200)
+	// The size is the bucket's, not anything the caller claimed.
+	expect(await res.json()).toEqual({ key, size: 1234 })
+	const confirmed = await row(key)
+	expect(confirmed?.size).toBe(1234)
+	expect(confirmed?.uploaded_at).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+})
+
+// Staff manage their own one-off uploads: the list is the caller's files and nobody else's,
+// and a delete takes the object out of the bucket while the row stays as the record.
+it('GET /files lists only the caller’s uploads, and DELETE /files/:id removes one', async () => {
+	const files = async (headers: Record<string, string>) =>
+		SELF.fetch(`${ORIGIN}/files`, { headers })
+	const remove = async (id: number, headers: Record<string, string>) =>
+		SELF.fetch(`${ORIGIN}/files/${id}`, { method: 'DELETE', headers })
+	const list = async (headers: Record<string, string>) =>
+		(
+			await (
+				await files(headers)
+			).json<{ files: Array<{ id: number; key: string; size: number }> }>()
+		).files
+
+	expect((await files({})).status).toBe(401)
+	expect((await files(await bearer('90', ['moderator']))).status).toBe(403)
+
+	const mine = await bearer('90', ['developer'])
+	const theirs = await bearer('91', ['developer'])
+	const issue = async (filename: string, headers: Record<string, string>) =>
+		(await (await videoUpload({ filename }, headers)).json<{ key: string }>()).key
+
+	// Uploaded, but the page closed before it could confirm: found in the bucket by the list.
+	const landed = await issue('landed.mp4', mine)
+	await env.CDN_ASSETS.put(landed, new Uint8Array(500))
+	// Issued and never uploaded: nothing to show.
+	await issue('abandoned.mp4', mine)
+	const other = await issue('other.mp4', theirs)
+	await env.CDN_ASSETS.put(other, new Uint8Array(7))
+
+	const listed = await list(mine)
+	expect(listed).toMatchObject([{ key: landed, size: 500 }])
+	const fileId = listed[0]!.id
+
+	// Not theirs to delete, and not a file at all.
+	expect((await remove(fileId, {})).status).toBe(401)
+	expect((await remove(fileId, theirs)).status).toBe(404)
+	expect((await remove(999_999, mine)).status).toBe(404)
+	expect(await env.CDN_ASSETS.head(landed)).not.toBeNull()
+
+	const res = await remove(fileId, mine)
+	expect(res.status).toBe(200)
+	expect(await res.json()).toEqual({ success: true })
+	expect(await env.CDN_ASSETS.head(landed)).toBeNull()
+	expect(await list(mine)).toEqual([])
+	// The record of who uploaded it survives the file.
+	const row = await env.DB.prepare('SELECT player_id, deleted_at FROM file WHERE file_id = ?1')
+		.bind(fileId)
+		.first<{ player_id: number; deleted_at: string | null }>()
+	expect(row?.player_id).toBe(90)
+	expect(row?.deleted_at).toMatch(/^\d{4}-/)
+	// Gone is gone: a second delete finds nothing, and the other developer's file is untouched.
+	expect((await remove(fileId, mine)).status).toBe(404)
+	expect(await list(theirs)).toMatchObject([{ key: other, size: 7 }])
 })

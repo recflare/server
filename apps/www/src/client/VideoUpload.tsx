@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 import { call, useAction, where } from './api'
 
@@ -8,6 +8,10 @@ import { call, useAction, where } from './api'
  * `storage` only SIGNS the upload (`POST /upload/video`, developer tokens only); the file goes
  * from this page straight to R2 with the presigned `PUT` it hands back, so a large video never
  * crosses a Worker. The `cdn` worker then serves it at `/video/<name>`, the URL shown here.
+ * `storage` records who it issued each upload to (its `file` table); the page reports back when
+ * the `PUT` is done so that record learns the file's size. That record is also what the list
+ * under the form is read from: the signed-in developer's own uploads, each with its link and a
+ * delete (`GET /files`, `DELETE /files/:id`).
  * `XMLHttpRequest` rather than `fetch` because only it reports upload progress.
  */
 
@@ -15,6 +19,27 @@ interface Issued {
 	uploadUrl: string
 	key: string
 	contentType: string
+}
+
+/** One of the caller's uploads, as `storage`'s `GET /files` lists it. */
+interface UploadedFile {
+	id: number
+	key: string
+	filename: string
+	size: number
+	createdAt: string
+}
+
+/** A byte count at the precision anyone reads one at: `512 KB`, `1.4 GB`. */
+function formatSize(bytes: number): string {
+	const units = ['B', 'KB', 'MB', 'GB', 'TB']
+	let value = bytes
+	let unit = 0
+	while (value >= 1024 && unit < units.length - 1) {
+		value /= 1024
+		unit++
+	}
+	return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
 }
 
 /** PUT `file` to the presigned URL, reporting 0..1 as bytes go out. */
@@ -53,6 +78,39 @@ export function VideoUploadForm() {
 	const [progress, setProgress] = useState<number | null>(null)
 	const [url, setUrl] = useState('')
 	const { pending, error, done, run } = useAction()
+	const [files, setFiles] = useState<UploadedFile[] | null>(null)
+	const [listError, setListError] = useState('')
+	const [deleting, setDeleting] = useState<number | null>(null)
+
+	const loadFiles = useCallback(async () => {
+		try {
+			const { files } = await call<{ files: UploadedFile[] }>(`${where().storage}/files`, {
+				authed: true,
+			})
+			setFiles(files)
+			setListError('')
+		} catch (err) {
+			setListError(err instanceof Error ? err.message : String(err))
+		}
+	}, [])
+
+	useEffect(() => {
+		void loadFiles()
+	}, [loadFiles])
+
+	const remove = async (target: UploadedFile) => {
+		if (!confirm(`Delete ${target.filename}? Its link will stop working.`)) return
+		setDeleting(target.id)
+		try {
+			await call(`${where().storage}/files/${target.id}`, { method: 'DELETE', authed: true })
+			setFiles((current) => current?.filter((f) => f.id !== target.id) ?? null)
+			setListError('')
+		} catch (err) {
+			setListError(err instanceof Error ? err.message : String(err))
+		} finally {
+			setDeleting(null)
+		}
+	}
 
 	return (
 		<section className="card">
@@ -75,9 +133,17 @@ export function VideoUploadForm() {
 								json: { filename: file.name },
 							})
 							await putFile(issued.uploadUrl, file, issued.contentType, setProgress)
+							// Tell `storage` it landed, so its record of who uploaded what also says how
+							// big. The video is already up, so a failure here must not read as a failed
+							// upload — the record just stays "issued".
+							await call(`${where().storage}/upload/video/complete`, {
+								authed: true,
+								json: { key: issued.key },
+							}).catch(() => undefined)
 							const link = `${where().cdn}/${issued.key}`
 							setUrl(link)
 							setFile(null)
+							void loadFiles()
 							return 'Uploaded.'
 						} finally {
 							setProgress(null)
@@ -114,6 +180,42 @@ export function VideoUploadForm() {
 					{pending ? 'Uploading…' : 'Upload'}
 				</button>
 			</form>
+			<h3>Your uploads</h3>
+			{listError && <p className="error">{listError}</p>}
+			{files === null ? (
+				listError ? null : (
+					<p className="muted">Loading…</p>
+				)
+			) : files.length === 0 ? (
+				<p className="muted">You haven’t uploaded anything.</p>
+			) : (
+				<ul className="studio-access-list">
+					{files.map((f) => {
+						const link = `${where().cdn}/${f.key}`
+						return (
+							<li key={f.id} className="studio-access-row">
+								<span>
+									<a href={link} target="_blank" rel="noreferrer">
+										<strong>{f.filename}</strong>
+									</a>
+									<span className="muted">
+										{' '}
+										· {formatSize(f.size)} · {new Date(f.createdAt).toLocaleDateString()}
+									</span>
+								</span>
+								<span>
+									<button type="button" onClick={() => void navigator.clipboard.writeText(link)}>
+										Copy link
+									</button>{' '}
+									<button type="button" disabled={deleting !== null} onClick={() => void remove(f)}>
+										{deleting === f.id ? 'Deleting…' : 'Delete'}
+									</button>
+								</span>
+							</li>
+						)
+					})}
+				</ul>
+			)}
 		</section>
 	)
 }
