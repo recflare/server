@@ -20,4 +20,14 @@
   the owned/creator refusals are checked against the RECEIVER — so a creator may gift their own. `GET /econ/customAvatarItems/v1/owned` is that table
   joined to the item record PLUS everything the caller created (drafts included): a creator
   owns their own through `CreatorAccountId`, and the bag refuses to sell it to them.
+
+- `GET /api/purchasePromotions/v2/promotion` (query: the item's `ItemPurchaseMethodId.Type`
+  with `.NumberId` or `.Guid`) answers `{ Type, StarterPackPromotion,
+  FreeItemsWithRRPlusPromotion, LimitedTimeDiscountPromotion, PurchaseCampaignPromotion }`:
+  `Type` is numeric (StarterPack 0, FreeItemsWithRRPlus 1, LimitedTimeDiscount 2,
+  PurchaseCampaign 3) and only the matching sub-object need be non-null. "No promotion" is a
+  200 with the literal body `null` — the client sets its "null response allowed" flag on
+  this call. That is read from the flag, NOT confirmed against a live client. Never `{}` or
+  `[]`: `{}` deserializes to null on this build and throws Malformed Response. The route is
+  a stub that always answers `null`.
 </client-contract-notes>

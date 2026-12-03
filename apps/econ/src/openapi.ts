@@ -969,6 +969,41 @@ export const WishlistItemDto = z.object({
 export const WishlistItemList = z.array(WishlistItemDto)
 
 /**
+ * `GET /api/purchasePromotions/v2/promotion` — the promotion the client shows against an
+ * item it is about to sell, or the literal `null` for none. `Type` picks which ONE of the
+ * four sub-objects is filled; the rest are null. The element types of the id lists and the
+ * exact nullable number types inside the sub-objects are unresolved.
+ */
+export const PurchasePromotion = z
+	.object({
+		Type: z
+			.int()
+			.describe('0 = StarterPack; 1 = FreeItemsWithRRPlus; 2 = LimitedTimeDiscount; 3 = PurchaseCampaign'),
+		StarterPackPromotion: z
+			.object({ PurchaseReminderId: z.unknown(), BonusItemIds: z.array(z.unknown()) })
+			.nullable(),
+		FreeItemsWithRRPlusPromotion: z
+			.object({ RRPlusSignUpBonusId: z.unknown(), BonusItemIds: z.array(z.unknown()) })
+			.nullable(),
+		LimitedTimeDiscountPromotion: z
+			.object({
+				Type: z.int().describe('0 = PercentOff; 1 = SetPrice'),
+				PercentOff: z.number().nullable(),
+				SetPrice: z.number().nullable(),
+				DurationInMinutes: z.number().nullable(),
+				EndsAt: z.string().nullable(),
+			})
+			.nullable(),
+		PurchaseCampaignPromotion: z
+			.object({
+				PurchaseCampaignId: z.unknown(),
+				BonusSelectableGrantableIds: z.array(z.unknown()),
+			})
+			.nullable(),
+	})
+	.nullable()
+
+/**
  * The envelope `wishlist/add` and `wishlist/remove` answer in — the same `{ Value, Success,
  * Error, error_id }` the room-currency writes use. The client reads `add`’s `Value` and
  * discards `remove`’s, but parses both as this shape: a bare entry or a 204 fails the same

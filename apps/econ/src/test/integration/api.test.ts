@@ -972,6 +972,16 @@ describe('econ endpoints', () => {
 		expect(await res.json()).toEqual([])
 	})
 
+	test('GET /api/purchasePromotions/v2/promotion answers the literal null', async () => {
+		const res = await exports.default.fetch(
+			`${ORIGIN}/api/purchasePromotions/v2/promotion?ItemPurchaseMethodId.Type=0&ItemPurchaseMethodId.NumberId=1`,
+			{ headers: await bearer() }
+		)
+		expect(res.status).toBe(200)
+		expect(res.headers.get('content-type')).toContain('application/json')
+		expect(await res.text()).toBe('null')
+	})
+
 	test('GET /api/itemWishlists/v1/wishlist/:accountId 401s without a token, returns []', async () => {
 		const anon = await exports.default.fetch(`${ORIGIN}/api/itemWishlists/v1/wishlist/207`)
 		expect(anon.status).toBe(401)
@@ -9572,6 +9582,7 @@ describe('econ endpoints', () => {
 			'GET /api/makerai/checkfreetrialeligibility',
 			'GET /api/objectives/v1/cleargroup',
 			'GET /api/objectives/v1/myprogress',
+			'GET /api/purchasePromotions/v2/promotion',
 			'GET /api/roomEarningsDistributions/v1/earningsDistribution/{roomId}',
 			'GET /api/roomconsumables/v1/roomConsumable/room/{roomId}',
 			'GET /api/roomconsumables/v1/roomConsumable/room/{roomId}/me',

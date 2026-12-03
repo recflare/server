@@ -157,6 +157,7 @@ import {
 	OwnsRoomKeysResponse,
 	PlayerRoomInventoryItemDto,
 	PurchasableItemsRequest,
+	PurchasePromotion,
 	PurchaseRoomConsumableRequest,
 	PurchaseRoomConsumableResponse,
 	PurchaseRoomCurrencyEnvelope,
@@ -3686,6 +3687,28 @@ const app = new Hono<App>({ strict: false })
 			if (id === null) return unauthorized(c)
 			return c.json(await getWishlist(c.env.DB, id))
 		}
+	)
+
+	// The promotion on an item the client is about to sell (a starter pack, free items with
+	// RR+, a limited-time discount, a purchase campaign). No promotions are run yet, so this
+	// answers the literal `null` — the client sends this call with its "null response
+	// allowed" flag, which reads as "no promotion". NOT `{}` or `[]`: `{}` deserializes to
+	// null on this build and throws Malformed Response. The query (the item's
+	// `ItemPurchaseMethodId.NumberId` or `.Guid`, among others) is ignored until there is
+	// something to look up.
+	.get(
+		'/api/purchasePromotions/v2/promotion',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'The promotion on an item',
+			description: [
+				'The promotion that applies to the item named in the query, or the literal `null`',
+				'when there is none. No promotions are run yet, so this always answers `null` and',
+				'ignores its query. Never `{}` or `[]` — the client fails to parse those.',
+			].join('\n'),
+			responses: { 200: json(PurchasePromotion, 'The promotion, or `null` for none') },
+		}),
+		(c) => c.json(null)
 	)
 
 	// Another player's item wishlist, by account id — what the client reads to show what
