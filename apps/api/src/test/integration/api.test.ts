@@ -34,6 +34,7 @@ import {
 import '../../api.app'
 
 import { PLATFORM_SCHEMA_DDL } from '../../../../auth/src/platform-db'
+import { INVENTORY_CUSTOM_SCHEMA_DDL } from '../../../../econ/src/inventory-custom-db'
 import { SCHEMA_DDL as MESSAGE_SCHEMA_DDL } from '../../../../chat/src/message-db'
 import {
 	createThread,
@@ -206,6 +207,7 @@ beforeAll(async () => {
 	// Platform identity links (owned by the auth worker) — the sharp arm of the
 	// ban-evasion resolution matches on them.
 	for (const stmt of PLATFORM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of INVENTORY_CUSTOM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 
 	// Warnings table (owned by the api worker) — moderator-issued warnings land here.
 	for (const stmt of WARNINGS_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -1420,11 +1422,12 @@ describe('public endpoints', () => {
 		expect(await search('?skip=99&take=10')).toEqual([])
 		expect(await search('?take=0')).toEqual([])
 
-		// `includeCoachItems` picks a SIDE of the catalog rather than widening it: `True` is the
-		// Coach's stock content alone (the storefront tab), `False` the players' alone (the
-		// user-generated-content tab), and the two never overlap. Absent is both. The client
-		// capitalises its booleans, so the comparison folds case.
-		expect((await search('?includeCoachItems=True')).map((i) => i.Name)).toEqual(['Coach Hat'])
+		// `includeCoachItems` widens rather than picking a side: `True` is the players' items
+		// PLUS the Coach's (same as absent), `False` the players' alone. The client capitalises
+		// its booleans, so the comparison folds case.
+		expect((await search('?includeCoachItems=True')).map((i) => i.Name)).toEqual(
+			all.map((i) => i.Name)
+		)
 		expect((await search('?includeCoachItems=false')).map((i) => i.Name)).toEqual([
 			'Trousers A',
 			'Shirt B',
@@ -1473,14 +1476,14 @@ describe('public endpoints', () => {
 
 		// The whole storefront query the client actually sends, unchanged — the parameters that
 		// aren't acted on yet must be accepted rather than 400 or throw, and `includeCoachItems=True`
-		// narrows it to the stock content.
+		// serves the Coach's items alongside the players' in the slots asked for.
 		const real = await search(
 			'?outfitTypes=0&outfitTypes=2&outfitTypes=3&outfitTypes=10&outfitTypes=20&outfitTypes=100' +
 				'&outfitTypes=101&outfitTypes=102&outfitTypes=103&outfitTypes=200&outfitTypes=300' +
 				'&outfitTypes=301&includePurchaseInfos=True&includeCoachItems=True&ordering=0&skip=0' +
 				'&take=100&unityAssetTarget=0&unityAssetVersion=3'
 		)
-		expect(real.map((i) => i.Name)).toEqual(['Coach Hat'])
+		expect(real.map((i) => i.Name)).toEqual(all.map((i) => i.Name))
 		// `includePurchaseInfos=True` notwithstanding: nothing prices a custom item here yet, so
 		// the field is null on every item and the parameter changes nothing.
 		expect(real.every((i) => i.PurchaseInfo === null)).toBe(true)
@@ -1861,6 +1864,45 @@ describe('public endpoints', () => {
 		expect(
 			(await search('?outfitTypes=105&includeCoachItems=False')).map((i) => i.CustomAvatarItemId)
 		).toEqual([shirt.CustomAvatarItemId])
+		// The custom-shirt query the client sends with `includeCoachItems=True` still finds the
+		// player's shirt: the flag adds the Coach's items, it does not take the players' away.
+		// Read as "Coach only", this came back empty.
+		expect(
+			(
+				await search(
+					'?itemTypes=-1&outfitTypes=105&minPrice=0&maxPrice=10000&includePurchaseInfos=True' +
+						'&includeCoachItems=True&ordering=0&skip=0&take=1000&unityAssetTarget=0' +
+						'&unityAssetVersion=5'
+				)
+			).map((i) => i.CustomAvatarItemId)
+		).toEqual([shirt.CustomAvatarItemId])
+
+		// `isOwned=True` narrows to what the CALLER owns: what they bought (`inventory_custom`,
+		// written by `econ` at purchase) or made. It was once ignored, and "owned" listed the
+		// whole store. Account 300 bought the wings; 205 made the shirt; 301 has nothing.
+		await env.DB.prepare(
+			'INSERT INTO inventory_custom (account_id, custom_avatar_item_id, acquired_at) VALUES (?1, ?2, ?3)'
+		)
+			.bind(300, wings.CustomAvatarItemId, new Date().toISOString())
+			.run()
+		const owned = async (sub: string | null, query = '?isOwned=True&includeCoachItems=True') => {
+			const res = await exports.default.fetch(
+				`${ORIGIN}/api/customAvatarItems/v1/search${query}`,
+				sub === null ? {} : { headers: await bearer(sub) }
+			)
+			expect(res.status, query).toBe(200)
+			return ((await res.json()) as Array<{ Name: string }>).map((i) => i.Name)
+		}
+		expect(await owned('300')).toEqual(['Skeletal Wings'])
+		expect(await owned('205')).toEqual(['Skeleton Tee'])
+		expect(await owned('301')).toEqual([])
+		// It ANDs with the rest: the buyer's wings are not a custom shirt.
+		expect(await owned('300', '?isOwned=True&outfitTypes=105')).toEqual([])
+		// No token is nobody's shelf — empty, not a 401 and not the whole catalog.
+		expect(await owned(null)).toEqual([])
+		// Anything but true is no filter.
+		expect((await owned('301', '?isOwned=False')).sort()).toEqual(['Skeletal Wings', 'Skeleton Tee'])
+		await env.DB.prepare('DELETE FROM inventory_custom').run()
 
 		// A player-made shirt still carries the full shape — empty saves, empty tags — so the
 		// client decodes both kinds through one parser.

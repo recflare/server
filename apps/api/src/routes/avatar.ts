@@ -890,12 +890,14 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				'rather than no results, since the client sends every type it can render.',
 				'`minPrice`/`maxPrice` bound the price, inclusive.',
 				'`skip`/`take` page the results, `take` capped at 200.',
-				'`includeCoachItems` picks a SIDE of the catalog: `true` serves only the Coach’s',
-				'stock content (account 1), `false` only player-made items, and leaving it out serves',
-				'both. The client’s storefront tab sends `True` and its user-generated-content tab',
-				'`False`, so the two never overlap.',
+				'`includeCoachItems` says whether the Coach’s stock content (account 1) is included:',
+				'`false` serves only player-made items, while `true` and leaving it out both serve',
+				'player-made AND Coach items together — it never narrows to the Coach alone.',
 				'`creatorAccountId` narrows to one author’s items — what a player’s creations list',
 				'sends (`creatorAccountId=<id>&includeCoachItems=False`); still published items only.',
+				'`isOwned=True` narrows to what the CALLER owns — bought or made — and is the one',
+				'parameter that reads the Bearer token: without a valid one it matches nothing.',
+				'Any other value, or none, is no filter.',
 				'`outfitTypes` values are `RecRoom.Avatars.OutfitType` ordinals; the user-generated-',
 				'content tab sends 105 (`CustomShirt`) alone, the storefront tab a dozen slots.',
 				'`itemTypes` (a separate enum: All -1, None 0, Shirt 1 — not the outfit type),',
@@ -956,7 +958,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 					in: 'query',
 					required: false,
 					description:
-						'true: only the Coach’s stock items; false: only player-made items; absent: both',
+						'false: only player-made items; true or absent: player-made and Coach items both',
 					schema: { type: 'boolean' },
 				},
 				{
@@ -965,6 +967,14 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 					required: false,
 					description: 'Only items this account made',
 					schema: { type: 'integer' },
+				},
+				{
+					name: 'isOwned',
+					in: 'query',
+					required: false,
+					description:
+						'true: only items the caller (by Bearer token) bought or made; otherwise no filter',
+					schema: { type: 'boolean' },
 				},
 				{
 					name: 'unityAssetTarget',
@@ -987,7 +997,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				?.map((v) => Number.parseInt(v, 10))
 				.filter((n) => Number.isInteger(n))
 
-			// Three-way: `True` is the Coach's side of the store, `False` the players', absent both.
+			// `False` is the players' items alone; `True` and absent are both sides together.
 			// The client capitalises its booleans (`includeCoachItems=True`), so this is folded
 			// before comparing; anything that isn't recognisably true or false is treated as absent.
 			const coach = c.req.query('includeCoachItems')?.toLowerCase()
@@ -1000,10 +1010,21 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				return Number.isInteger(n) ? n : undefined
 			}
 
+			// `isOwned=True` is about the caller, so it is the one filter that needs a token. The
+			// search is otherwise anonymous and stays so: no token means nobody's shelf, which is
+			// empty, rather than a 401 on a browse call or the whole catalog passed off as owned.
+			let ownedByAccountId: number | undefined
+			if (c.req.query('isOwned')?.toLowerCase() === 'true') {
+				const callerId = await authedId(c)
+				if (callerId === null) return c.json([])
+				ownedByAccountId = callerId
+			}
+
 			const items = await searchCustomAvatarItems(c.env.DB, {
 				searchQuery: c.req.query('searchQuery'),
 				outfitTypes,
 				includeCoachItems,
+				ownedByAccountId,
 				creatorAccountId: int('creatorAccountId'),
 				minPrice: int('minPrice'),
 				maxPrice: int('maxPrice'),

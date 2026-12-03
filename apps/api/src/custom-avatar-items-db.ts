@@ -463,11 +463,10 @@ export interface CustomAvatarItemSearch {
 	 */
 	outfitTypes?: number[]
 	/**
-	 * WHICH SIDE of the catalog to serve, not whether to add one to the other: `true` is the
-	 * Coach's stock content ONLY, `false` is player-made content ONLY, and undefined is both.
-	 * The client browses the store's two tabs with this — its storefront call says `True`
-	 * and its user-generated-content call says `False` — so "include" reads as a toggle
-	 * between them, never as a superset.
+	 * Whether the Coach's stock content is INCLUDED alongside the players': `false` leaves it
+	 * out (player-made content only); `true` and undefined both serve everything. It never
+	 * narrows to the Coach alone — the client sends `True` with `outfitTypes=105`, a slot only
+	 * players author, and read as "Coach only" that search came back empty.
 	 */
 	includeCoachItems?: boolean
 	/**
@@ -477,6 +476,13 @@ export interface CustomAvatarItemSearch {
 	 * matches nothing, as the two conditions read.
 	 */
 	creatorAccountId?: number
+	/**
+	 * Only items this account OWNS (`isOwned=True`, with the caller's id): what they bought —
+	 * a row in `inventory_custom`, the table the `econ` worker writes at purchase — or made,
+	 * the same two halves `econ`'s owned read serves. One more AND, so it is still published,
+	 * token-priced items only.
+	 */
+	ownedByAccountId?: number
 	/** Lowest price to include, inclusive. */
 	minPrice?: number
 	/** Highest price to include, inclusive. */
@@ -506,10 +512,11 @@ export const SEARCH_MAX_TAKE = 200
  * how an empty IN () clause reads in SQL: the client sends every type it can render, so treating
  * an absent parameter as "match nothing" would empty the store.
  *
- * `includeCoachItems` SPLITS the catalog by author rather than widening it: `true` is the Coach's
- * items alone, `false` everyone else's alone, absent both. The client's storefront tab sends
- * `True` and its user-generated-content tab sends `False`, and the two must not overlap — read
- * as "stock plus players'", the storefront would show every player's item too.
+ * `includeCoachItems` WIDENS, as it is named: `false` drops the Coach's items and leaves the
+ * players', `true` (and absent) serves both. It was once read as a toggle between two sides —
+ * `true` the Coach's alone — and the client's `outfitTypes=105&includeCoachItems=True` search
+ * returned nothing, every custom shirt being a player's. What keeps the storefront tab to its
+ * own shelf is the `outfitTypes` it sends, not this flag.
  *
  * `creatorAccountId` narrows to one author. It was ignored until it was noticed that a player's
  * creations list (which sends it) was serving the whole player-made catalog under every name.
@@ -552,13 +559,18 @@ export async function searchCustomAvatarItems(
 	if (outfitTypes.length > 0) {
 		where.push(`outfit_type IN (${outfitTypes.map((t) => bind(t)).join(', ')})`)
 	}
-	if (search.includeCoachItems === true) {
-		where.push(`creator_account_id = ${bind(COACH_ACCOUNT_ID)}`)
-	} else if (search.includeCoachItems === false) {
+	if (search.includeCoachItems === false) {
 		where.push(`creator_account_id != ${bind(COACH_ACCOUNT_ID)}`)
 	}
 	if (search.creatorAccountId !== undefined) {
 		where.push(`creator_account_id = ${bind(search.creatorAccountId)}`)
+	}
+	if (search.ownedByAccountId !== undefined) {
+		const owner = bind(search.ownedByAccountId)
+		where.push(
+			`(creator_account_id = ${owner} OR custom_avatar_item_id IN` +
+				` (SELECT custom_avatar_item_id FROM inventory_custom WHERE account_id = ${owner}))`
+		)
 	}
 	if (search.minPrice !== undefined) where.push(`price >= ${bind(search.minPrice)}`)
 	if (search.maxPrice !== undefined) where.push(`price <= ${bind(search.maxPrice)}`)

@@ -157,11 +157,10 @@ export function blankAssetHash(hash: unknown): unknown {
  *
  * `CreatorAccountId` is overridden to {@link COACH_ACCOUNT_ID} whatever the export said. An
  * imported item is first-party content by definition, and the creator id is what makes it so
- * here: the storefront tab finds stock items by `creator_account_id = 1`
- * (`includeCoachItems=True`), and a sale pays the creator. An export from another server
- * carries THAT server's creator ids — an item filed under one of those would vanish from the
- * storefront into the user-generated tab, and its price would be paid to whichever local
- * account happened to share the number.
+ * here: `includeCoachItems=False` leaves stock items out by `creator_account_id = 1`, and a
+ * sale pays the creator. An export from another server carries THAT server's creator ids —
+ * an item filed under one of those would pass for a player's in the user-generated listings,
+ * and its price would be paid to whichever local account happened to share the number.
  *
  * Each save's `ThumbnailFileName` is prefixed with {@link SAVE_THUMBNAIL_PREFIX}, which is where
  * this server serves those images from, and its `UnityAssetHash`/`UnityAsset2Hash` are blanked
