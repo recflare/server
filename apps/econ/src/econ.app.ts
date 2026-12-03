@@ -227,6 +227,7 @@ import {
 	findPurchaseOffer,
 	getPurchaseOffers,
 	getRoomBalance,
+	getRoomBalances,
 	getRoomCurrencies,
 	getRoomCurrency,
 	spendRoomCurrency,
@@ -4685,7 +4686,7 @@ const app = new Hono<App>({ strict: false })
 				'empty list, which the client reads as "this room has no currency of its own".',
 				'',
 				'These are DEFINITIONS, not balances — what a player holds of one is',
-				'`getAllBalances`, which is still a stub.',
+				'`getAllBalances`.',
 			].join('\n'),
 			parameters: [
 				{
@@ -5495,8 +5496,39 @@ const app = new Hono<App>({ strict: false })
 			return purchaseOfferEnvelope(c, offer)
 		}
 	)
-	.get('/api/roomcurrencies/v1/getAllBalances', listRoute('Room balances', 'Empty stub'), (c) =>
-		c.json([])
+	.get(
+		'/api/roomcurrencies/v1/getAllBalances',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Room currency balances for the caller',
+			security: AUTHED,
+			parameters: [{ name: 'roomId', in: 'query', required: true, schema: { type: 'integer' } }],
+			responses: {
+				200: json(RoomCurrencyBalance.array(), 'Persisted balances for the caller in this room'),
+				400: { description: 'Invalid roomId' },
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+			const rawRoomId = c.req.query('roomId')?.trim() ?? ''
+			const roomId = Number(rawRoomId)
+			if (!/^\d+$/.test(rawRoomId) || !Number.isSafeInteger(roomId) || roomId <= 0)
+				return c.body(null, 400)
+			// 20260323.14 RoomCurrencies (9573960) requests roomId and decodes
+			// List<CurrencyBalance>. Reload persisted balances on every room entry.
+			const balances = await getRoomBalances(c.env.DB, roomId, accountId)
+			const modifiedAt = new Date().toISOString()
+			return c.json(
+				balances.map((balance) => ({
+					AccountId: balance.PlayerId,
+					CurrencyId: balance.CurrencyId,
+					Balance: balance.Amount,
+					ModifiedAt: modifiedAt,
+				}))
+			)
+		}
 	)
 
 	// What one player holds of one room currency. Any signed-in caller may read any player's,

@@ -1,4 +1,10 @@
 <client-contract-notes>
+- `/api/config/v2` must include `RoomCurrencyConfig.AwardCurrencyCooldownSeconds`.
+  In 20260323.14 the getter at 9574640 falls back to 60 seconds when it is absent;
+  RoomCurrencyManager's award coroutine at FAF4EA subtracts elapsed request time
+  and waits the remainder before sending the next batch. Supply 1 second so CV2
+  awards remain responsive across room/subroom transitions without a native patch.
+
 - Player image lists (`api`: `/api/images/v5|v4/player/:id`, `/api/images/v3/feed/player/:id`)
   must use the `toImagesPlayer` projection — `Id` → `SavedImageId`, `Type` →
   `SavedImageType`, no `TaggedPlayerIds`. Serving the raw `SavedImage` renders blank

@@ -1115,6 +1115,17 @@ describe('public endpoints', () => {
 		)
 	})
 
+	test('the config supplies the room currency award batch interval', async () => {
+		const res = await exports.default.fetch(`${ORIGIN}/api/config/v2`)
+		expect(res.status).toBe(200)
+		const config = (await res.json()) as {
+			RoomCurrencyConfig: { AwardCurrencyCooldownSeconds: number }
+		}
+		// Missing config makes 20260323.14 fall back to 60 seconds between batches,
+		// so repeated CV2 awards appear stuck even though the first award succeeds.
+		expect(config.RoomCurrencyConfig).toEqual({ AwardCurrencyCooldownSeconds: 1 })
+	})
+
 	test('the config carries the room key limit', async () => {
 		const res = await exports.default.fetch(`${ORIGIN}/api/config/v2`)
 		expect(res.status).toBe(200)

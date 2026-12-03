@@ -383,6 +383,9 @@
 		"CrcCheckEnabled": false,
 		"EnableServerTracingAfterDisconnect": false
 	},
+	"RoomCurrencyConfig": {
+		"AwardCurrencyCooldownSeconds": 1
+	},
 	"RoomKeyConfig": {
 		"MaxKeysPerRoom": 50
 	}
