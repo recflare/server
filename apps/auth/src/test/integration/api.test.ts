@@ -853,6 +853,20 @@ describe('auth worker routes', () => {
 		)
 	})
 
+	test('stamps artteam from an explicit role grant independently of developer', async () => {
+		await seedAccount(9824, 'StudioArtist')
+		await grantRole(env.DB, 9824, 'developer')
+		expect((await tokenFor(`account_id=9824&password=${LOGIN_PASSWORD}`)).role).not.toContain(
+			'artteam'
+		)
+		await grantRole(env.DB, 9824, 'artteam')
+		expect((await tokenFor(`account_id=9824&password=${LOGIN_PASSWORD}`)).role).toContain('artteam')
+		await revokeRole(env.DB, 9824, 'artteam')
+		expect((await tokenFor(`account_id=9824&password=${LOGIN_PASSWORD}`)).role).not.toContain(
+			'artteam'
+		)
+	})
+
 	test('POST /connect/token stamps betastudio only while the account holds the role', async () => {
 		// 9811/9812, not 9601–9605: those ids belong to the staff-login audit tests,
 		// which insert with OR IGNORE and then count `staff_login` rows.

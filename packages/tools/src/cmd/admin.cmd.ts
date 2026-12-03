@@ -249,6 +249,7 @@ function grantFlagCommand(name: string, jsonKey: string, roleLabel: string, noun
  * grant path, so this command is the ONLY way to make an admin.
  */
 const grantAdmin = grantRoleCommand('grant-admin', 'admin')
+const grantArtTeam = grantRoleCommand('grant-artteam', 'artteam')
 const grantDeveloper = grantRoleCommand('grant-developer', 'developer')
 const grantModerator = grantRoleCommand('grant-moderator', 'moderator')
 /**
@@ -693,6 +694,7 @@ export const adminCmd = new Command('admin')
 	.addCommand(grantRole)
 	.addCommand(grantAdmin)
 	.addCommand(grantDeveloper)
+	.addCommand(grantArtTeam)
 	.addCommand(grantModerator)
 	.addCommand(grantInfluencer)
 	.addCommand(grantPlus)

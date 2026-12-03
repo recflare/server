@@ -2,10 +2,14 @@ import { adminSecretsStore, env, SELF } from 'cloudflare:test'
 import { beforeAll, beforeEach, expect, it } from 'vitest'
 
 import {
+	SCHEMA_DDL as ACCOUNT_SCHEMA,
 	AVATAR_STUDIO_SCHEMA,
 	avatarSaveDto,
 	avatarStudioSave,
+	grantRole,
 	publishAvatarSave,
+	revokeRole,
+	ROLE_SCHEMA_DDL,
 	ROOM_SCHEMA_DDL,
 	STUDIO_CLOUD_BUILD_SCHEMA_DDL,
 	UNITY_ASSET_SCHEMA_DDL,
@@ -41,6 +45,8 @@ beforeAll(async () => {
 	env.CLOUD_BUILD_TARGETS = '0,2'
 	for (const sql of [
 		...SCHEMA_DDL,
+		...ROLE_SCHEMA_DDL,
+		...ACCOUNT_SCHEMA,
 		...ROOM_SCHEMA_DDL,
 		...AVATAR_STUDIO_SCHEMA,
 		...STUDIO_CLOUD_BUILD_SCHEMA_DDL,
@@ -348,3 +354,47 @@ it.each([false, true])(
 		if (retry) expect(item.Name).toBe('Concurrent metadata')
 	}
 )
+
+for (const revoke of [false, true])
+	it(`builds Coach items for artteam and rechecks revocation (${revoke})`, async () => {
+		await env.DB.prepare('INSERT OR REPLACE INTO account(data) VALUES (?)')
+			.bind(JSON.stringify({ accountId: 42, username: 'Artist' }))
+			.run()
+		await grantRole(env.DB, 42, 'artteam')
+		await env.DB.prepare(
+			"UPDATE custom_avatar_item SET data=json_set(data,'$.CreatorAccountId',1)"
+		).run()
+		await env.DB.prepare('DELETE FROM avatar_studio_access').run()
+		expect((await create()).status).toBe(403)
+		const response = await SELF.fetch(
+			origin + '/cloud-builds/custom-avatar-item/' + itemId + '/save/1',
+			{
+				method: 'POST',
+				headers: await auth(42, ['artteam']),
+				body: new URLSearchParams({ pipelineVersion: '2', autoPublish: 'true' }),
+			}
+		)
+		expect(response.status).toBe(200)
+		const stored = await env.DB.prepare('SELECT payload FROM studio_cloud_build_job').first<{
+			payload: string
+		}>()
+		expect(JSON.parse(stored!.payload)).toMatchObject({
+			accountId: 42,
+			firstParty: true,
+			avatar: { creatorAccountId: 1, canCreateRoomieEquipment: true },
+		})
+		const history = origin + '/cloud-builds/custom-avatar-item/' + itemId
+		expect((await SELF.fetch(history, { headers: await auth(42, ['artteam']) })).status).toBe(200)
+		expect((await SELF.fetch(history, { headers: await auth() })).status).toBe(403)
+		const lease = await claim()
+		if (revoke) await revokeRole(env.DB, 42, 'artteam')
+		const finished = await SELF.fetch(
+			origin + '/internal/cloud-builds/' + lease.job.buildId + '/finish',
+			{ method: 'POST', headers: worker, body: artifacts(lease) }
+		)
+		expect(finished.status).toBe(revoke ? 409 : 200)
+		const item = await env.DB.prepare('SELECT data FROM custom_avatar_item').first<{
+			data: string
+		}>()
+		expect(JSON.parse(item!.data).CurrentSaves).toHaveLength(revoke ? 0 : 1)
+	})

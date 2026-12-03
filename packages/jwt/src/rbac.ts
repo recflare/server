@@ -25,6 +25,7 @@
  */
 
 import RBAC from '@rbac/rbac'
+
 import type { Roles } from '@rbac/rbac'
 
 /**
@@ -82,6 +83,8 @@ export const PERMISSIONS = {
 	GRANT_MODERATOR: 'staff-role:grant-moderator',
 	/** Grant or revoke the Influencer role (partner program) from the web panel. */
 	GRANT_INFLUENCER: 'staff-role:grant-influencer',
+	/** Grant or revoke first-party Avatar Studio authoring access. */
+	GRANT_ARTTEAM: 'staff-role:grant-artteam',
 
 	// ---- Admin ---------------------------------------------------------------------------
 	/** Grant or revoke the Developer role from the web panel. Admin itself is CLI-only. */
@@ -125,6 +128,7 @@ export const RBAC_ROLES: Roles = {
 			P.ACCOUNT_FLAGS_MANAGE,
 			P.GRANT_MODERATOR,
 			P.GRANT_INFLUENCER,
+			P.GRANT_ARTTEAM,
 		],
 		inherits: ['moderator'],
 	},

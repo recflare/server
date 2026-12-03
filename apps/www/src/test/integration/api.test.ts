@@ -4005,6 +4005,7 @@ it('lets a developer list and set moderators, influencers and sandbox players, a
 		isModerator: true,
 		isInfluencer: false,
 		isSandbox: true,
+		isArtTeam: false,
 		changed: ['isModerator', 'isSandbox'],
 	})
 	expect(await listedIn()).toEqual(['isModerator', 'isSandbox'])
@@ -4425,4 +4426,46 @@ it('lets a player set their own room showcase', async () => {
 	expect(await stored()).toEqual(['97401'])
 	await put({ roomIds: [] })
 	expect(await stored()).toEqual([])
+})
+
+it('lets developers grant, list and revoke Art Team access with an audit trail', async () => {
+	await updateAccount(env.DB, 8195, { username: 'ArtTeamTarget' })
+	await grantRole(env.DB, 8195, 'influencer')
+	const url = 'https://example.com/api/staff/account-flags'
+	const put = async (body: unknown, roles = ['developer']) =>
+		SELF.fetch(url, {
+			method: 'PUT',
+			headers: {
+				authorization: 'Bearer ' + (await tokenFor(8196, roles)),
+				'content-type': 'application/json',
+			},
+			body: JSON.stringify(body),
+		})
+	for (const roles of [[], ['moderator'], ['artteam']]) {
+		expect((await put({ accountId: 8195, isArtTeam: true }, roles)).status).toBe(403)
+		expect((await staffGet('/api/staff/account-flags?flag=isArtTeam', 8196, roles)).status).toBe(
+			403
+		)
+	}
+	expect((await put({ accountId: 8195, isArtTeam: 'true' })).status).toBe(400)
+	const granted = await put({ username: '@ArtTeamTarget', isArtTeam: true })
+	expect(granted.status).toBe(200)
+	expect(await granted.json()).toMatchObject({ isArtTeam: true, changed: ['isArtTeam'] })
+	const listed = await staffGet('/api/staff/account-flags?flag=isArtTeam', 8196, ['developer'])
+	expect(await listed.json()).toMatchObject({ accounts: [{ accountId: 8195 }] })
+	expect(await (await put({ accountId: 8195, isArtTeam: true })).json()).toMatchObject({
+		changed: [],
+	})
+	expect(await (await put({ accountId: 8195, isArtTeam: false }, ['admin'])).json()).toMatchObject({
+		isArtTeam: false,
+		changed: ['isArtTeam'],
+	})
+	expect(await getAccountRoles(env.DB, 8195)).toEqual(['influencer'])
+	expect(
+		await (await staffGet('/api/staff/account-flags?flag=isArtTeam', 8196, ['developer'])).json()
+	).toEqual({ accounts: [] })
+	const audit = await env.DB.prepare(
+		"SELECT player_id,data FROM audit_log WHERE action='set_account_flags' AND player_id=8196 ORDER BY audit_log_id"
+	).all<{ player_id: number; data: string }>()
+	expect(audit.results.map((r) => JSON.parse(r.data).isArtTeam)).toEqual([true, true, false])
 })
