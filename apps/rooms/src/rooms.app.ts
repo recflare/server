@@ -4122,12 +4122,23 @@ const app = new Hono<App>()
 			const ageEntry = Object.entries(body).find(([key]) => key.toLowerCase() === 'agerating')
 			if (ageEntry !== undefined) {
 				const age = ageEntry[1]
-				if (typeof age !== 'string' || !/^[012]$/.test(age)) {
+				// The game sends enum names; Studio also sends numeric strings.
+				const ratings: Record<string, number> = {
+					None: 0,
+					AllAges: 1,
+					Age13Plus: 2,
+					'0': 0,
+					'1': 1,
+					'2': 2,
+				}
+				const rating =
+					typeof age === 'string' && Object.hasOwn(ratings, age) ? ratings[age] : undefined
+				if (rating === undefined) {
 					if (c.req.path.endsWith('/v2/restrictions'))
 						return c.json({ Success: false, Error: 'Invalid age rating.', Value: null })
 					return roomEnvelope(c, null, 'Invalid age rating.')
 				}
-				patch.AgeRating = Number(age)
+				patch.AgeRating = rating
 			}
 			const updated = await updateRoomFields(c.env.DB, roomId, room, patch)
 			await pushRoomUpdate(c, accountId, updated)

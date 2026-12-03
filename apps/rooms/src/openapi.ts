@@ -856,7 +856,10 @@ export const BulkRoomsRequest = z.object({
  * the fields actually posted are changed, and the names are matched case-insensitively.
  */
 export const RestrictionsRequest = z.object({
-	ageRating: z.string().optional().describe('0 unset, 1 all ages, 2 ages 13 and up'),
+	ageRating: z
+		.string()
+		.optional()
+		.describe('None/0 unset, AllAges/1 all ages, Age13Plus/2 ages 13 and up'),
 	supportsScreens: z.string().optional().describe('`True` / `False`'),
 	supportsWalkVR: z.string().optional().describe('`True` / `False`'),
 	supportsTeleportVR: z.string().optional().describe('`True` / `False`'),
