@@ -1,11 +1,12 @@
 /**
  * Image-metadata storage on the shared `recflare` D1 database. Each image is a
  * single JSON blob in the `data` column; queryable fields (Id, ImageName,
- * PlayerId, RoomId, Type, Accessibility, CreatedAt) are SQLite generated (virtual) columns extracted from that
+ * PlayerId, RoomId, Type, Accessibility, CreatedAt, CheerCount) are SQLite generated (virtual) columns extracted from that
  * JSON — the same JSON-blob pattern the rooms/accounts tables use.
  *
  * The `img` worker owns the schema/migrations (migrations/0001_image.sql,
- * 0002_image_interaction.sql, 0003_image_slideshow_index.sql and 0004_image_tag.sql, applied with its own `migrations_table` so they don't
+ * 0002_image_interaction.sql, 0003_image_slideshow_index.sql, 0004_image_tag.sql and
+ * 0005_image_room_feed_index.sql, applied with its own `migrations_table` so they don't
  * clash with the other workers' migrations on the shared database); the `api` worker
  * handles uploads, cheers and the photo feeds. Other workers (`clubs`, for a club's
  * gallery) only read: they store an image *name* but have to serve the client the
@@ -23,12 +24,15 @@ export const IMAGE_SCHEMA_DDL: string[] = [
 		room_id INTEGER GENERATED ALWAYS AS (json_extract(data, '$.RoomId')) VIRTUAL,
 		type INTEGER GENERATED ALWAYS AS (json_extract(data, '$.Type')) VIRTUAL,
 		accessibility INTEGER GENERATED ALWAYS AS (json_extract(data, '$.Accessibility')) VIRTUAL,
-		created_at TEXT GENERATED ALWAYS AS (json_extract(data, '$.CreatedAt')) VIRTUAL
+		created_at TEXT GENERATED ALWAYS AS (json_extract(data, '$.CreatedAt')) VIRTUAL,
+		cheer_count INTEGER GENERATED ALWAYS AS (json_extract(data, '$.CheerCount')) VIRTUAL
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_image_id ON image (id)`,
 	`CREATE INDEX IF NOT EXISTS idx_image_image_name ON image (image_name)`,
 	`CREATE INDEX IF NOT EXISTS idx_image_player_id ON image (player_id)`,
-	`CREATE INDEX IF NOT EXISTS idx_image_room_id ON image (room_id)`,
+	// The room photo feed (migrations/0005): everything it filters and orders by, so a page's
+	// ids come from the index alone. Also serves plain room_id lookups, as its prefix.
+	`CREATE INDEX IF NOT EXISTS idx_image_room_feed ON image (room_id, accessibility, type, cheer_count, created_at, id)`,
 	// The slideshow's window scan (migrations/0003): public photos by recency, so the feed
 	// reads only the recent window's rows rather than json_extracting the whole table.
 	`CREATE INDEX IF NOT EXISTS idx_image_slideshow ON image (type, accessibility, created_at)`,
@@ -371,8 +375,14 @@ export async function setImageDescription(
  * accessible images (Accessibility === 1) are returned. `filter` narrows by
  * `SavedImageType` (0 = all types); `sort` orders the feed — `1` puts the most
  * cheered first (ties broken by newest), anything else is newest-first. Paginated
- * via skip/take; returns a bare array of SavedImage. The per-room set is small, so
- * the room_id index does the lookup and filtering/sorting happens in memory.
+ * via skip/take; returns a bare array of SavedImage.
+ *
+ * A popular room holds thousands of photos, so the filtering, ordering and paging all
+ * happen in SQL: the subquery picks the page's ids from `idx_image_room_feed` without
+ * touching a blob, and only that page's rows are then read. `INDEXED BY` pins it there —
+ * with another index the subquery has to json_extract every photo of the room again.
+ * The type filter is spliced in rather than bound as a no-op so that the client's usual
+ * request (most cheered, one type) walks the index in order and stops at the page.
  *
  * NOTE: the exact `sort`/`filter` enum values are best guesses — the client sends
  * `sort=1&filter=1`, and this treats them as most-cheered / ShareCamera.
@@ -385,19 +395,21 @@ export async function getImagesByRoom(
 	skip: number,
 	take: number
 ): Promise<SavedImage[]> {
+	const order = `${sort === 1 ? 'cheer_count DESC, ' : ''}created_at DESC, id DESC`
 	const { results } = await db
-		.prepare('SELECT data FROM image WHERE room_id = ?1')
-		.bind(roomId)
+		.prepare(
+			`SELECT data FROM image
+			 WHERE id IN (
+			         SELECT id FROM image INDEXED BY idx_image_room_feed
+			         WHERE room_id = ?1 AND accessibility = 1${filter > 0 ? ' AND type = ?4' : ''}
+			         ORDER BY ${order}
+			         LIMIT ?2 OFFSET ?3
+			       )
+			 ORDER BY ${order}`
+		)
+		.bind(roomId, Math.max(0, take), Math.max(0, skip), ...(filter > 0 ? [filter] : []))
 		.all<ImageRow>()
-	let images = results
-		.map((r) => JSON.parse(r.data) as SavedImage)
-		.filter((img) => img.Accessibility === 1)
-
-	if (filter > 0) images = images.filter((img) => img.Type === filter)
-
-	images.sort(sort === 1 ? (a, b) => b.CheerCount - a.CheerCount || newestFirst(a, b) : newestFirst)
-
-	return images.slice(skip, skip + take)
+	return results.map((r) => JSON.parse(r.data) as SavedImage)
 }
 
 /** Newest-first order: most recent CreatedAt, ties broken by higher Id. */
