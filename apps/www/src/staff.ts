@@ -1952,11 +1952,15 @@ export async function setSandboxHandler(c: Context<App>) {
  * account blob that `match` reads per room join. Developer is deliberately absent — that
  * goes through the staff-role routes below.
  */
-const ACCOUNT_FLAGS = ['isModerator', 'isInfluencer', 'isSandbox'] as const
+const ACCOUNT_FLAGS = ['isModerator', 'isInfluencer', 'isSandbox', 'isArtTeam'] as const
 type AccountFlag = (typeof ACCOUNT_FLAGS)[number]
 type AccountFlags = Record<AccountFlag, boolean>
 /** The role behind each flag that is one; `isSandbox` is not. */
-const FLAG_ROLE = { isModerator: 'moderator', isInfluencer: 'influencer' } as const
+const FLAG_ROLE = {
+	isModerator: 'moderator',
+	isInfluencer: 'influencer',
+	isArtTeam: 'artteam',
+} as const
 
 /** `roles` is the account's granted roles as stored (`getAccountRoles`), not widened. */
 function accountFlags(account: Account, roles: readonly string[]): AccountFlags {
@@ -1964,6 +1968,7 @@ function accountFlags(account: Account, roles: readonly string[]): AccountFlags 
 		isModerator: roles.includes('moderator'),
 		isInfluencer: roles.includes('influencer'),
 		isSandbox: account.isSandbox === true,
+		isArtTeam: roles.includes('artteam'),
 	}
 }
 
@@ -2018,6 +2023,13 @@ export async function setAccountFlagsHandler(c: Context<App>) {
 		!(await can(c.get('staffRoles'), PERMISSIONS.GRANT_INFLUENCER))
 	) {
 		return c.json({ error: 'Granting Influencer needs staff-role:grant-influencer' }, 403)
+	}
+
+	if (
+		wanted.isArtTeam !== undefined &&
+		!(await can(c.get('staffRoles'), PERMISSIONS.GRANT_ARTTEAM))
+	) {
+		return c.json({ error: 'Granting Art Team needs staff-role:grant-artteam' }, 403)
 	}
 
 	const username = typeof rawUsername === 'string' ? rawUsername.trim().replace(/^@/, '') : ''

@@ -9,8 +9,8 @@ import {
 	avatarStudioSave,
 	canManageRoomById,
 	publishAvatarSave,
+	writeAuditLog,
 } from '@repo/domain'
-
 import { can, PERMISSIONS } from '@repo/jwt'
 
 import { parseMultipart } from '../../../studio/src/multipart'
@@ -45,11 +45,15 @@ function validTags(value: unknown): boolean {
 }
 async function allowed(c: Context<App>, accountId: number, slot: number) {
 	const roles = await authedRoles(c)
+	if (roles?.includes('artteam')) return true
 	return (
 		roles?.includes('betastudio') &&
 		(![104, 203].includes(slot) || (await can(roles, PERMISSIONS.AVATAR_DEV_SLOTS))) &&
 		((await avatarStudioFlags(c.env.DB, accountId)) & avatarItemAccessBit(slot)) !== 0
 	)
+}
+async function manages(c: Context<App>, actor: number, owner: number) {
+	return owner === actor || (owner === 1 && (await authedRoles(c))?.includes('artteam'))
 }
 const safeName = (value: unknown): value is string =>
 	typeof value === 'string' &&
@@ -57,13 +61,41 @@ const safeName = (value: unknown): value is string =>
 	!value.split('/').some((p) => p === '..' || p === '.' || p === '')
 
 export const avatarStudioRoutes = new Hono<App>()
+	.use('*', async (c, next) => {
+		const isWrite = ['POST', 'PUT'].includes(c.req.method)
+		const isCreate = c.req.path === '/api/customAvatarItems/firstParty'
+		const itemId = c.req.path.match(
+			/^\/api\/customAvatarItems\/(?:v1\/)?([0-9a-fA-F-]{36})(?:\/|$)/
+		)?.[1]
+		const firstParty =
+			isWrite &&
+			(isCreate || (itemId && (await avatarStudioItem(c.env.DB, itemId))?.CreatorAccountId === 1))
+		await next()
+		if (!firstParty || c.res.status >= 300 || !(await authedRoles(c))?.includes('artteam')) return
+		try {
+			const created = isCreate
+				? await c.res.clone().json<{ value?: { CustomAvatarItemId?: string } }>()
+				: null
+			await writeAuditLog(c.env.DB, {
+				playerId: (await authedId(c))!,
+				action: 'avatar_first_party_write',
+				data: {
+					method: c.req.method,
+					path: c.req.path,
+					itemId: itemId ?? created?.value?.CustomAvatarItemId,
+				},
+			})
+		} catch (error) {
+			console.error('Avatar first-party audit failed', error)
+		}
+	})
 	.get('/api/customAvatarItems/v1/me', async (c) => {
 		const id = await authedId(c)
 		if (id === null) return c.body(null, 401)
 		const rows = await c.env.DB.prepare(
 			'SELECT data FROM custom_avatar_item WHERE creator_account_id=? ORDER BY created_at DESC,custom_avatar_item_id'
 		)
-			.bind(id)
+			.bind((await authedRoles(c))?.includes('artteam') ? 1 : id)
 			.all<{ data: string }>()
 		const all = rows.results.map((r) => JSON.parse(r.data))
 		const skip = Math.max(0, Number(c.req.query('skip')) || 0),
@@ -73,103 +105,122 @@ export const avatarStudioRoutes = new Hono<App>()
 	.get(`/api/customAvatarItems/v1/:id{${uuid}}`, async (c) => {
 		const item = await getCustomAvatarItem(c.env.DB, c.req.param('id'))
 		if (!item) return c.notFound()
-		if (item.Accessibility === 0 && item.CreatorAccountId !== (await authedId(c)))
+		if (
+			item.Accessibility === 0 &&
+			!(await manages(c, (await authedId(c)) ?? -1, item.CreatorAccountId))
+		)
 			return c.body(null, 403)
 		return c.json(c.req.query('unityAssetTarget') === '2' ? toQuestCustomAvatarItem(item) : item)
 	})
-	.post('/api/customAvatarItems/v1', async (c, next) => {
-		// Preserve the existing in-game custom-shirt contract, including its errors.
-		const form = await parseMultipart(c.req.raw.clone())
-		let body: Record<string, unknown>
-		try {
-			body = JSON.parse(String(form.metadata))
-		} catch {
-			return next()
+	.on(
+		'POST',
+		['/api/customAvatarItems/v1', '/api/customAvatarItems/firstParty'],
+		async (c, next) => {
+			const firstParty = c.req.path.endsWith('/firstParty')
+			if (firstParty && !(await authedRoles(c))?.includes('artteam'))
+				return c.json(
+					fail('Art team authorization is required.'),
+					(await authedId(c)) === null ? 401 : 403
+				)
+			// Preserve the existing in-game custom-shirt contract, including its errors.
+			const form = firstParty ? {} : await parseMultipart(c.req.raw.clone())
+			let body: Record<string, unknown>
+			try {
+				body = firstParty ? await c.req.json() : JSON.parse(String(form.metadata))
+			} catch {
+				if (firstParty) return c.json(fail('Invalid avatar metadata.'), 400)
+				return next()
+			}
+			if (
+				!body ||
+				typeof body !== 'object' ||
+				(!firstParty && body.BaseAvatarItemId !== undefined) ||
+				form.design ||
+				form.thumbnailImage
+			)
+				return firstParty ? c.json(fail('Invalid avatar metadata.'), 400) : next()
+			const id = await authedId(c)
+			if (id === null) return c.body(null, 401)
+			const slot = Number(body.OutfitType)
+			if (!Number.isInteger(slot) || !slots.has(slot))
+				return c.json(fail('Unsupported avatar item type.'), 400)
+			if (!(await allowed(c, id, slot)))
+				return c.json(fail('Avatar Studio authorization is required.'), 403)
+			const badgeRoomId = Number(body.BadgeRoomId ?? 0)
+			if (
+				slot === 1000 &&
+				(!Number.isSafeInteger(badgeRoomId) ||
+					badgeRoomId < 0 ||
+					(badgeRoomId > 0 && !(await canManageRoomById(c.env.DB, badgeRoomId, id))))
+			)
+				return c.json(fail('Badge room is not managed by this account.'), 403)
+			if (
+				typeof body.Name !== 'string' ||
+				!body.Name.trim() ||
+				body.Name.length > 128 ||
+				(body.Description != null &&
+					(typeof body.Description !== 'string' || body.Description.length > 4000))
+			)
+				return c.json(fail('Invalid item name or description.'), 400)
+			if (
+				body.Price !== undefined &&
+				body.Price !== null &&
+				(!Number.isInteger(body.Price) ||
+					Number(body.Price) < 0 ||
+					Number(body.Price) > (firstParty ? 2147483647 : 1000))
+			)
+				return c.json(fail('Invalid item price.'), 400)
+			if (body.Accessibility !== undefined && ![0, 1, 2].includes(Number(body.Accessibility)))
+				return c.json(fail('Invalid accessibility.'), 400)
+			if (body.Accessibility && body.Accessibility !== 0)
+				return c.json(fail('Create the item privately and publish a built save first.'), 400)
+			if (!validTags(body.Tags)) return c.json(fail('Invalid avatar tags.'), 400)
+			const now = new Date().toISOString(),
+				itemId = crypto.randomUUID()
+			const item = {
+				CustomAvatarItemId: itemId,
+				CreatorAccountId: firstParty ? 1 : id,
+				Name: body.Name.trim(),
+				Description: body.Description ?? '',
+				Price: body.Price ?? 0,
+				Accessibility: body.Accessibility ?? 0,
+				ForceCannotPublish: false,
+				IsFeatured: false,
+				IsRecRoomApproved: false,
+				BaseAvatarItemId: null,
+				BaseAvatarItemColor: null,
+				DesignFilename: null,
+				ThumbnailImageFilename: null,
+				CreatedAt: now,
+				ModifiedAt: now,
+				PreviewOrientation: body.PreviewOrientation ?? 0,
+				RankingContext: null,
+				OutfitType: slot,
+				CurrentSaves: [],
+				Tags: body.Tags ?? [],
+				IsStudioAuthored: true,
+				CustomBadgeMetadata: slot === 1000 ? { RoomId: badgeRoomId } : null,
+				RankedEntityId: itemId,
+				PurchaseInfo: null,
+				// Sold for tokens, like every player-made item: the token store lists only these.
+				PurchaseCurrencyType: TOKENS_CURRENCY_TYPE,
+			}
+			await c.env.DB.prepare('INSERT INTO custom_avatar_item(data) VALUES (?)')
+				.bind(JSON.stringify(item))
+				.run()
+			return c.json(ok(item))
 		}
-		if (
-			!body ||
-			typeof body !== 'object' ||
-			body.BaseAvatarItemId !== undefined ||
-			form.design ||
-			form.thumbnailImage
-		)
-			return next()
-		const id = await authedId(c)
-		if (id === null) return c.body(null, 401)
-		const slot = Number(body.OutfitType)
-		if (!Number.isInteger(slot) || !slots.has(slot))
-			return c.json(fail('Unsupported avatar item type.'), 400)
-		if (!(await allowed(c, id, slot)))
-			return c.json(fail('Avatar Studio authorization is required.'), 403)
-		const badgeRoomId = Number(body.BadgeRoomId ?? 0)
-		if (
-			slot === 1000 &&
-			(!Number.isSafeInteger(badgeRoomId) ||
-				badgeRoomId < 0 ||
-				(badgeRoomId > 0 && !(await canManageRoomById(c.env.DB, badgeRoomId, id))))
-		)
-			return c.json(fail('Badge room is not managed by this account.'), 403)
-		if (
-			typeof body.Name !== 'string' ||
-			!body.Name.trim() ||
-			body.Name.length > 128 ||
-			(body.Description != null &&
-				(typeof body.Description !== 'string' || body.Description.length > 4000))
-		)
-			return c.json(fail('Invalid item name or description.'), 400)
-		if (
-			body.Price !== undefined &&
-			body.Price !== null &&
-			(!Number.isInteger(body.Price) || Number(body.Price) < 0 || Number(body.Price) > 1000)
-		)
-			return c.json(fail('Invalid item price.'), 400)
-		if (body.Accessibility !== undefined && ![0, 1, 2].includes(Number(body.Accessibility)))
-			return c.json(fail('Invalid accessibility.'), 400)
-		if (body.Accessibility && body.Accessibility !== 0)
-			return c.json(fail('Create the item privately and publish a built save first.'), 400)
-		if (!validTags(body.Tags)) return c.json(fail('Invalid avatar tags.'), 400)
-		const now = new Date().toISOString(),
-			itemId = crypto.randomUUID()
-		const item = {
-			CustomAvatarItemId: itemId,
-			CreatorAccountId: id,
-			Name: body.Name.trim(),
-			Description: body.Description ?? '',
-			Price: body.Price ?? 0,
-			Accessibility: body.Accessibility ?? 0,
-			ForceCannotPublish: false,
-			IsFeatured: false,
-			IsRecRoomApproved: false,
-			BaseAvatarItemId: null,
-			BaseAvatarItemColor: null,
-			DesignFilename: null,
-			ThumbnailImageFilename: null,
-			CreatedAt: now,
-			ModifiedAt: now,
-			PreviewOrientation: body.PreviewOrientation ?? 0,
-			RankingContext: null,
-			OutfitType: slot,
-			CurrentSaves: [],
-			Tags: body.Tags ?? [],
-			IsStudioAuthored: true,
-			CustomBadgeMetadata: slot === 1000 ? { RoomId: badgeRoomId } : null,
-			RankedEntityId: itemId,
-			PurchaseInfo: null,
-			// Sold for tokens, like every player-made item: the token store lists only these.
-			PurchaseCurrencyType: TOKENS_CURRENCY_TYPE,
-		}
-		await c.env.DB.prepare('INSERT INTO custom_avatar_item(data) VALUES (?)')
-			.bind(JSON.stringify(item))
-			.run()
-		return c.json(ok(item))
-	})
+	)
 	.put(`/api/customAvatarItems/v1/:id{${uuid}}`, async (c, next) => {
 		const itemId = c.req.param('id')
 		const existing = await avatarStudioItem(c.env.DB, itemId)
 		if (!existing?.IsStudioAuthored) return next()
 		const id = await authedId(c)
 		if (id === null) return c.body(null, 401)
-		if (existing.CreatorAccountId !== id || !(await allowed(c, id, existing.OutfitType)))
+		if (
+			!(await manages(c, id, existing.CreatorAccountId)) ||
+			!(await allowed(c, id, existing.OutfitType))
+		)
 			return c.body(null, 403)
 		const body = await c.req.json<Record<string, unknown>>().catch(() => null)
 		if (
@@ -179,7 +230,9 @@ export const avatarStudioRoutes = new Hono<App>()
 			(body.Description != null &&
 				(typeof body.Description !== 'string' || body.Description.length > 4000)) ||
 			(body.Price != null &&
-				(!Number.isInteger(body.Price) || Number(body.Price) < 0 || Number(body.Price) > 1000)) ||
+				(!Number.isInteger(body.Price) ||
+					Number(body.Price) < 0 ||
+					Number(body.Price) > (existing.CreatorAccountId === 1 ? 2147483647 : 1000))) ||
 			(body.Accessibility != null && ![0, 1, 2].includes(Number(body.Accessibility))) ||
 			!validTags(body.Tags)
 		)
@@ -208,7 +261,7 @@ export const avatarStudioRoutes = new Hono<App>()
 		const itemId = c.req.param('id'),
 			item = await avatarStudioItem(c.env.DB, itemId)
 		if (!item) return c.notFound()
-		if (item.CreatorAccountId !== id) return c.body(null, 403)
+		if (!(await manages(c, id, item.CreatorAccountId))) return c.body(null, 403)
 		const rows = await c.env.DB.prepare(
 			'SELECT * FROM avatar_studio_save WHERE item_id=? ORDER BY id DESC'
 		)
@@ -231,7 +284,7 @@ export const avatarStudioRoutes = new Hono<App>()
 		const itemId = c.req.param('id'),
 			item = await avatarStudioItem(c.env.DB, itemId)
 		if (!item) return c.notFound()
-		if (item.CreatorAccountId !== id || !(await allowed(c, id, item.OutfitType)))
+		if (!(await manages(c, id, item.CreatorAccountId)) || !(await allowed(c, id, item.OutfitType)))
 			return c.body(null, 403)
 		const body = await c.req.json<Record<string, unknown>>().catch(() => null)
 		if (
@@ -377,7 +430,7 @@ export const avatarStudioRoutes = new Hono<App>()
 		if (id === null) return c.body(null, 401)
 		const item = await avatarStudioItem(c.env.DB, c.req.param('id'))
 		if (!item) return c.notFound()
-		if (item.CreatorAccountId !== id || !(await allowed(c, id, item.OutfitType)))
+		if (!(await manages(c, id, item.CreatorAccountId)) || !(await allowed(c, id, item.OutfitType)))
 			return c.body(null, 403)
 		const save = await avatarStudioSave(
 			c.env.DB,

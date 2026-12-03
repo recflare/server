@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 
 import {
+	accountHasRole,
 	AVATAR_STUDIO_SLOTS,
 	avatarItemAccessBit,
 	avatarStudioFlags,
@@ -35,6 +36,8 @@ export const CLOUD_JOB_SCHEMA = `CREATE TABLE IF NOT EXISTS studio_cloud_build_j
 )`
 export interface Job {
 	kind?: 'avatar'
+	/** Signed artteam operator building a Coach-owned item. */
+	firstParty?: boolean
 	avatarItemId?: string
 	avatar?: {
 		itemId: string
@@ -195,7 +198,15 @@ const app = new Hono<App>()
 		const id = await validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
 		if (id === null) return c.body(null, 401)
 		const item = await avatarStudioItem(c.env.DB, c.req.param('itemId'))
-		if (!item || item.CreatorAccountId !== id) return c.body(null, 403)
+		if (
+			!item ||
+			(item.CreatorAccountId !== id &&
+				!(
+					item.CreatorAccountId === 1 &&
+					(await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get()))?.includes('artteam')
+				))
+		)
+			return c.body(null, 403)
 		const skip = Math.max(0, Number(c.req.query('skip')) || 0),
 			take = Math.min(10000, Math.max(1, Number(c.req.query('take')) || 100))
 		const { results } = await c.env.DB.prepare(
@@ -508,8 +519,14 @@ const app = new Hono<App>()
 			if (
 				!item ||
 				!save ||
-				item.CreatorAccountId !== job.accountId ||
-				!((await avatarStudioFlags(c.env.DB, job.accountId)) & avatarItemAccessBit(item.OutfitType))
+				(job.firstParty
+					? item.CreatorAccountId !== 1 ||
+						!(await accountHasRole(c.env.DB, job.accountId, 'artteam'))
+					: item.CreatorAccountId !== job.accountId ||
+						!(
+							(await avatarStudioFlags(c.env.DB, job.accountId)) &
+							avatarItemAccessBit(item.OutfitType)
+						))
 			) {
 				await c.env.DB.batch([
 					c.env.DB.prepare(
@@ -683,7 +700,13 @@ const app = new Hono<App>()
 				roomRow && canManageRoom(JSON.parse(roomRow.data), job.accountId) ? roomRow.data : null
 			const targetExists =
 				job.kind === 'avatar'
-					? `SELECT 1 FROM avatar_studio_save s JOIN custom_avatar_item i ON i.custom_avatar_item_id=s.item_id
+					? job.firstParty
+						? `SELECT 1 FROM avatar_studio_save s JOIN custom_avatar_item i ON i.custom_avatar_item_id=s.item_id
+						 JOIN account_role a ON a.account_id=?
+						 JOIN role r ON r.role_id=a.role_id
+						 WHERE s.id=? AND s.item_id=? AND s.unity_asset_id=?
+						 AND json_extract(i.data,'$.CreatorAccountId')=1 AND r.name='artteam'`
+						: `SELECT 1 FROM avatar_studio_save s JOIN custom_avatar_item i ON i.custom_avatar_item_id=s.item_id
 				 JOIN avatar_studio_access a ON a.account_id=json_extract(i.data,'$.CreatorAccountId')
 				 WHERE s.id=? AND s.item_id=? AND s.unity_asset_id=? AND a.account_id=? AND (a.flags & ?)<>0`
 					: `SELECT 1 FROM subroom_save s JOIN subroom r ON r.sub_room_id=s.sub_room_id
@@ -691,13 +714,15 @@ const app = new Hono<App>()
 				 WHERE s.sub_room_data_save_id=? AND s.sub_room_id=? AND r.room_id=? AND room.data=?`
 			const targetBindings =
 				job.kind === 'avatar'
-					? [
-							job.saveId,
-							job.avatarItemId!,
-							job.unityAssetId,
-							job.accountId,
-							avatarItemAccessBit(job.avatar!.outfitType),
-						]
+					? job.firstParty
+						? [job.accountId, job.saveId, job.avatarItemId!, job.unityAssetId]
+						: [
+								job.saveId,
+								job.avatarItemId!,
+								job.unityAssetId,
+								job.accountId,
+								avatarItemAccessBit(job.avatar!.outfitType),
+							]
 					: [job.saveId, job.subRoomId, job.roomId, authorizedRoom]
 			const results = await c.env.DB.batch([
 				c.env.DB.prepare(
@@ -756,10 +781,12 @@ async function enqueueAvatar(
 	if (item.OutfitType === 1000)
 		return c.json(fail('Badge images publish directly and do not require a Unity build.'), 400)
 	const roles = await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get())
+	const firstParty = item.CreatorAccountId === 1 && roles?.includes('artteam') === true
 	if (
-		item.CreatorAccountId !== accountId ||
-		!roles?.includes('betastudio') ||
-		!((await avatarStudioFlags(c.env.DB, accountId)) & avatarItemAccessBit(item.OutfitType))
+		!firstParty &&
+		(item.CreatorAccountId !== accountId ||
+			!roles?.includes('betastudio') ||
+			!((await avatarStudioFlags(c.env.DB, accountId)) & avatarItemAccessBit(item.OutfitType)))
 	)
 		return c.body(null, 403)
 	if (!(await cloudBuildKey(c.env))) return c.json(fail('Cloud building is not configured.'), 503)
@@ -810,14 +837,15 @@ async function enqueueAvatar(
 	if (!targets.length || targets.some((t) => t !== 0 && t !== 2))
 		return c.json(fail('Invalid build targets.'), 503)
 	const access = await avatarStudioFlags(c.env.DB, accountId)
-		const isDev = await can(roles, PERMISSIONS.AVATAR_DEV_SLOTS)
+	const isDev = roles?.includes('artteam') || (await can(roles, PERMISSIONS.AVATAR_DEV_SLOTS))
 	const permittedItemTypes = AVATAR_STUDIO_SLOTS.filter(
 		(slot) =>
-			(access & avatarItemAccessBit(slot)) !== 0 &&
+			(roles?.includes('artteam') || (access & avatarItemAccessBit(slot)) !== 0) &&
 			(![104, 203].includes(slot) || isDev)
 	)
 	const job: Job = {
 		kind: 'avatar',
+		firstParty,
 		avatarItemId: itemId,
 		avatar: {
 			itemId,
@@ -827,7 +855,7 @@ async function enqueueAvatar(
 			name: String(item.Name ?? ''),
 			createdAt: save.created_at,
 			price: Number(item.Price ?? 0),
-			creatorAccountId: accountId,
+			creatorAccountId: item.CreatorAccountId,
 			canCreateRoomieEquipment: isDev,
 			permittedItemTypes,
 		},

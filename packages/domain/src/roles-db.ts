@@ -55,6 +55,8 @@ export const ROLE_SCHEMA_DDL: string[] = [
 	`INSERT OR IGNORE INTO role (role_id, name, description) VALUES ${BUILT_IN_ROLES.map(
 		(r) => `(${r.id}, '${r.name}', '${r.description}')`
 	).join(', ')}`,
+	// Added by name so existing operator-defined role ids cannot collide.
+	`INSERT OR IGNORE INTO role (name, description) VALUES ('artteam', 'May publish first-party avatar items as Coach')`,
 ]
 
 /**

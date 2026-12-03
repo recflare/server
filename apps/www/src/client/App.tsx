@@ -4667,6 +4667,11 @@ function AdminTabs({ account, navigate }: { account: SelfAccount; navigate: Navi
 						label: 'Influencers',
 						render: () => <AccountFlagPanel flag="isInfluencer" navigate={navigate} />,
 					},
+					{
+						id: 'art-team',
+						label: 'Art Team',
+						render: () => <AccountFlagPanel flag="isArtTeam" navigate={navigate} />,
+					},
 				]
 			: []),
 		// The Studio / Avatar Studio / screen-share whitelists, a tab each. Their public
@@ -7158,6 +7163,12 @@ function MaintenanceForm() {
 
 /** The flags `/api/staff/account-flags` manages, one admin list each — a mirror of www's `ACCOUNT_FLAGS`. */
 const ACCOUNT_FLAG_LISTS = {
+	isArtTeam: {
+		title: 'Art Team',
+		noun: 'on the art team',
+		about:
+			'Art team members can create and publish avatar items as Coach in Rec Room Studio. Studio access is also required. Adding or removing someone takes effect the next time they sign in; removing access also blocks publication of their pending builds.',
+	},
 	isModerator: {
 		title: 'Moderators',
 		noun: 'a moderator',
