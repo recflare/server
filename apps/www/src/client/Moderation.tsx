@@ -1861,6 +1861,69 @@ function seenOn(iso: string): string {
 	return Number.isNaN(at.getTime()) ? '' : ` · last ${at.toLocaleDateString()}`
 }
 
+/** How many of an account's addresses show before the rest fold behind a link. */
+const SEEN_IPS_SHOWN = 3
+
+/**
+ * Every address an account has been seen on, folded to the first few: a long-lived account
+ * collects dozens, and unfolded they make one row taller than the rest of the table. The
+ * link counts the hidden addresses the open account shares, so a match is never folded
+ * away unannounced.
+ */
+function SeenIps({
+	ips,
+	sharedWith,
+}: {
+	ips: LinkedAccount['ips']
+	/** The open account's addresses, to mark the ones in common; null on its own row. */
+	sharedWith: Set<string> | null
+}) {
+	const [expanded, setExpanded] = useState(false)
+
+	if (ips.length === 0) return <span className="muted">—</span>
+
+	// One hidden address isn't worth a link that takes the same line it would.
+	const foldable = ips.length > SEEN_IPS_SHOWN + 1
+	const shown = foldable && !expanded ? ips.slice(0, SEEN_IPS_SHOWN) : ips
+	const hidden = ips.length - shown.length
+	const hiddenShared = sharedWith
+		? ips.slice(shown.length).filter((entry) => sharedWith.has(entry.ip)).length
+		: 0
+
+	return (
+		<>
+			{shown.map((entry) => (
+				<div key={entry.ip} title={`First seen ${entry.firstSeen}`}>
+					<code>{entry.ip}</code>
+					{entry.country && (
+						<span className="muted" title="Country, per Cloudflare">
+							{' '}
+							{entry.country === 'T1' ? 'Tor' : entry.country}
+						</span>
+					)}
+					{sharedWith?.has(entry.ip) && <span className="badge mod-via">Shared</span>}
+					<span className="muted">
+						{' '}
+						{entry.hits}×{seenOn(entry.lastSeen)}
+					</span>
+				</div>
+			))}
+			{foldable && (
+				<button
+					type="button"
+					className="linkish"
+					aria-expanded={expanded}
+					onClick={() => setExpanded(!expanded)}
+				>
+					{expanded
+						? 'Show fewer'
+						: `Show ${hidden} more${hiddenShared > 0 ? ` (${hiddenShared} shared)` : ''}`}
+				</button>
+			)}
+		</>
+	)
+}
+
 /**
  * Who ELSE a ban on this player would block.
  *
@@ -1969,28 +2032,7 @@ function LinkedAccountsPanel({
 									)}
 								</td>
 								<td>
-									{row.ips.length === 0 ? (
-										<span className="muted">—</span>
-									) : (
-										row.ips.map((entry) => (
-											<div key={entry.ip} title={`First seen ${entry.firstSeen}`}>
-												<code>{entry.ip}</code>
-												{entry.country && (
-													<span className="muted" title="Country, per Cloudflare">
-														{' '}
-														{entry.country === 'T1' ? 'Tor' : entry.country}
-													</span>
-												)}
-												{i > 0 && selfIps.has(entry.ip) && (
-													<span className="badge mod-via">Shared</span>
-												)}
-												<span className="muted">
-													{' '}
-													{entry.hits}×{seenOn(entry.lastSeen)}
-												</span>
-											</div>
-										))
-									)}
+									<SeenIps ips={row.ips} sharedWith={i > 0 ? selfIps : null} />
 								</td>
 							</tr>
 						))}
