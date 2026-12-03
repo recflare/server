@@ -805,8 +805,9 @@ function BackLink({ navigate, label }: { navigate: (to: string) => void; label: 
  *
  * Ranked by DISTINCT reporters ahead of raw count (see `getTopReported`), because one
  * player filing twenty reports against someone they're feuding with is a different thing
- * from twenty players each filing one. The window defaults to 30 days so the list is who
- * is a problem now rather than whoever has ever accumulated the most.
+ * from twenty players each filing one. The window defaults to 3 days so the list is who
+ * is a problem right now rather than whoever has ever accumulated the most — the panel
+ * always sends its window, so the endpoint's own 30-day default never applies here.
  */
 function ReportQueue({
 	search,
@@ -823,7 +824,7 @@ function ReportQueue({
 	// window to 90 days, opens a player and presses Back must come back to the 90 days
 	// they were reading, not to a list quietly reset to the default.
 	const params = new URLSearchParams(search)
-	const sinceDays = params.get('sinceDays') ?? '30'
+	const sinceDays = params.get('sinceDays') ?? '3'
 	const minReports = params.get('minReports') ?? '3'
 	const queueUrl = (next: { sinceDays?: string; minReports?: string }) => {
 		const updated = new URLSearchParams({ sinceDays, minReports, ...next })
@@ -852,6 +853,7 @@ function ReportQueue({
 						onChange={(e) => navigate(queueUrl({ sinceDays: e.target.value }))}
 					>
 						<option value="1">Last day</option>
+						<option value="3">Last 3 days</option>
 						<option value="7">Last 7 days</option>
 						<option value="30">Last 30 days</option>
 						<option value="90">Last 90 days</option>
@@ -933,6 +935,11 @@ function ReportQueue({
  * spelling) rather than resolved to a date, so a bookmarked "last day" search is still the
  * last day when it is opened tomorrow. It and the typed dates are exclusive: picking one
  * clears the other, so the URL never says two different things about the window.
+ *
+ * `banned` is the one filter that does not default to "any": the search opens on reports
+ * nobody has acted on, since those are the ones still asking for a decision. So its "any"
+ * is a spelled-out value (`BAN_STATE_ANY`) and its ABSENCE means `false` — the reverse of
+ * the staff endpoint, where an absent `banned` matches everything.
  */
 interface SearchFilters {
 	reportedPlayerId: string
@@ -953,21 +960,25 @@ const QUICK_WINDOWS: Array<{ label: string; days: string }> = [
 	{ label: 'Last 90 days', days: '90' },
 ]
 
-const EMPTY_FILTERS: SearchFilters = {
+/** The panel's own spelling of "either ban state"; never sent to the endpoint. */
+const BAN_STATE_ANY = 'any'
+
+/** What the search opens on, and what Clear returns to. */
+const DEFAULT_FILTERS: SearchFilters = {
 	reportedPlayerId: '',
 	reporterPlayerId: '',
 	reportCategory: '',
 	kind: '',
-	banned: '',
+	banned: 'false',
 	sinceDays: '',
 	from: '',
 	to: '',
 }
 
-/** Read the filters back out of the panel's URL. Absent keys read as empty. */
+/** Read the filters back out of the panel's URL. Absent keys read as their default. */
 function filtersFromSearch(search: string): SearchFilters {
 	const params = new URLSearchParams(search)
-	const read = (key: keyof SearchFilters) => params.get(key) ?? ''
+	const read = (key: keyof SearchFilters) => params.get(key) ?? DEFAULT_FILTERS[key]
 	return {
 		reportedPlayerId: read('reportedPlayerId'),
 		reporterPlayerId: read('reporterPlayerId'),
@@ -981,14 +992,14 @@ function filtersFromSearch(search: string): SearchFilters {
 }
 
 /**
- * The panel URL for a set of filters and a page. Empty values are left OUT rather than
- * written as blanks, so an unfiltered search is the bare `/moderation/search` and the
+ * The panel URL for a set of filters and a page. Values at their default are left OUT
+ * rather than written, so the search as it opens is the bare `/moderation/search` and the
  * address bar says only what was actually asked for.
  */
 function searchUrl(filters: SearchFilters, skip: number): string {
 	const params = new URLSearchParams()
-	for (const [key, value] of Object.entries(filters)) {
-		if (value !== '') params.set(key, value)
+	for (const [key, value] of Object.entries(filters) as Array<[keyof SearchFilters, string]>) {
+		if (value !== '' && value !== DEFAULT_FILTERS[key]) params.set(key, value)
 	}
 	if (skip > 0) params.set('skip', String(skip))
 	const query = params.toString()
@@ -1044,7 +1055,7 @@ function ReportSearch({
 	if (applied.reporterPlayerId !== '') params.set('reporterPlayerId', applied.reporterPlayerId)
 	if (applied.reportCategory !== '') params.set('reportCategory', applied.reportCategory)
 	if (applied.kind !== '') params.set('kind', applied.kind)
-	if (applied.banned !== '') params.set('banned', applied.banned)
+	if (applied.banned === 'true' || applied.banned === 'false') params.set('banned', applied.banned)
 	// The quick window is a rolling span back from now — "the last day" is the last 24
 	// hours, not since midnight, which is what a moderator checking in on a player means.
 	const sinceDays = Number.parseInt(applied.sinceDays, 10)
@@ -1106,7 +1117,8 @@ function ReportSearch({
 		<section className="card">
 			<h2>Search reports</h2>
 			<p className="muted">
-				Every report ever filed, newest first. The player boxes take an id or an @username.
+				Every report ever filed, newest first — those with no action taken unless Ban state says
+				otherwise. The player boxes take an id or an @username.
 			</p>
 			<form className="mod-filters" onSubmit={submit}>
 				<label>
@@ -1156,7 +1168,7 @@ function ReportSearch({
 						value={form.banned}
 						onChange={(e) => setForm({ ...form, banned: e.target.value })}
 					>
-						<option value="">Any</option>
+						<option value={BAN_STATE_ANY}>Any</option>
 						<option value="true">Actioned (banned)</option>
 						<option value="false">Not actioned</option>
 					</select>
@@ -1199,7 +1211,7 @@ function ReportSearch({
 					<button
 						type="button"
 						className="linkish"
-						onClick={() => navigate(searchUrl(EMPTY_FILTERS, 0))}
+						onClick={() => navigate(searchUrl(DEFAULT_FILTERS, 0))}
 					>
 						Clear
 					</button>
