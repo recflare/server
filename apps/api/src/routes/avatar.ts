@@ -15,6 +15,7 @@ import {
 	writeAuditLog,
 } from '@repo/domain'
 import { SNIFFED_IMAGE_FORMATS, sniffImage } from '@repo/hono-helpers'
+import { can, PERMISSIONS } from '@repo/jwt'
 
 import {
 	COACH_ACCOUNT_ID,
@@ -32,7 +33,7 @@ import {
 	toQuestCustomAvatarItem,
 	updateCustomAvatarItem,
 } from '../custom-avatar-items-db'
-import { authedId, authedPlus, authedStaff, unauthorized } from '../http'
+import { authedId, authedPlus, authedRoles, authedStaff, unauthorized } from '../http'
 import {
 	createInvention,
 	deleteInvention,
@@ -1089,8 +1090,8 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				'filtered array alone.\n\n' +
 				'A miss is not an error: unknown ids are simply absent from the response, and the ' +
 				'client reads the items it got back rather than the ids it asked for. Unpublished ' +
-				'items (`Accessibility` 0) miss for everyone but their creator, the same rule the ' +
-				'feeds and the creator shelf apply.\n\n' +
+				'items (`Accessibility` 0) are included only for their creator or a developer/admin ' +
+				'using Studio item management.\n\n' +
 				'Ids ride as repeated `customAvatarItemIds` form fields; a comma-separated value ' +
 				'and the same spelling on the query string are both accepted, since the client’s ' +
 				'exact encoding here has not been pinned down.\n\n' +
@@ -1120,11 +1121,11 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			if (ids.length > BULK_CUSTOM_AVATAR_ITEM_CAP) return c.json([])
 
 			const items = await getCustomAvatarItems(c.env.DB, ids)
-			// Unpublished items are held back from everyone but their creator — the same rule
-			// the featured/hot feeds and the creator shelf apply, so an item can't be surfaced
-			// through this route that the feeds hide.
+			// Developers can load private items added by ID in Studio. Other callers
+			// see only published items and their own drafts.
+			const managesItems = await can(await authedRoles(c), PERMISSIONS.AVATAR_ITEMS_MANAGE)
 			const visible = items.filter(
-				(item) => item.Accessibility !== 0 || item.CreatorAccountId === id
+				(item) => item.Accessibility !== 0 || item.CreatorAccountId === id || managesItems
 			)
 			// A Quest can't load the PC assetbundles the saves name; its builds sit beside them
 			// under `quest/`, so the names are pointed there for a caller asking for that target.

@@ -339,6 +339,47 @@ it('isolates outputs across reused-source bodies/configurations and preserves or
 	)
 })
 
+it('lets developers inspect other creators private items and download their save history', async () => {
+	const { value: item } = await (await create()).json<{ value: { CustomAvatarItemId: string } }>()
+	for (const roles of [[], ['moderator'], ['artteam'], ['developer'], ['admin']]) {
+		const auth = await headers(43, roles)
+		const permitted = roles.includes('developer') || roles.includes('admin')
+		for (const path of [
+			'/v1/' + item.CustomAvatarItemId,
+			'/' + item.CustomAvatarItemId + '/saves',
+		]) {
+			expect((await SELF.fetch(base + path, { headers: auth })).status).toBe(permitted ? 200 : 403)
+		}
+		const form = new FormData()
+		form.append('customAvatarItemIds', item.CustomAvatarItemId)
+		const bulk = await SELF.fetch(base + '/v1/bulk', { method: 'POST', headers: auth, body: form })
+		expect(await bulk.json()).toHaveLength(permitted ? 1 : 0)
+	}
+})
+
+it('allows developer metadata management with Studio grants while preserving the creator', async () => {
+	const { value: item } = await (await create()).json<{ value: { CustomAvatarItemId: string } }>()
+	await env.DB.prepare(
+		"UPDATE custom_avatar_item SET data=json_set(data,'$.CreatorAccountId',44)"
+	).run()
+	const url = base + '/v1/' + item.CustomAvatarItemId
+	for (const [id, roles, status] of [
+		[42, ['betastudio'], 403],
+		[43, ['developer', 'betastudio'], 403],
+		[42, ['developer', 'betastudio'], 200],
+	] as const) {
+		const response = await SELF.fetch(url, {
+			method: 'PUT',
+			headers: { ...(await headers(id, [...roles])), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ Name: 'Updated by developer', CreatorAccountId: 42 }),
+		})
+		expect(response.status).toBe(status)
+	}
+	expect(
+		await (await SELF.fetch(url, { headers: await headers(42, ['developer']) })).json()
+	).toMatchObject({ Name: 'Updated by developer', CreatorAccountId: 44 })
+})
+
 it('creates Coach items only for artteam and delegates their full save/publish workflow', async () => {
 	const createFirst = async (
 		roles: string[],

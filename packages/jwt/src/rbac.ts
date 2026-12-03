@@ -69,6 +69,8 @@ export const PERMISSIONS = {
 	VIDEO_UPLOAD: 'video:upload',
 	/** Upload into the developer-only Roomie equipment slots (104, 203). */
 	AVATAR_DEV_SLOTS: 'avatar-studio:dev-slots',
+	/** Manage other creators' avatar items in Studio. */
+	AVATAR_ITEMS_MANAGE: 'avatar-studio:items-manage',
 	/** Select the Employee badge. */
 	BADGE_EMPLOYEE: 'badge:employee',
 	/** Grant or revoke Studio, Avatar Studio and screen-share access. */
@@ -121,6 +123,7 @@ export const RBAC_ROLES: Roles = {
 			P.ROOMS_DELETE,
 			P.VIDEO_UPLOAD,
 			P.AVATAR_DEV_SLOTS,
+			P.AVATAR_ITEMS_MANAGE,
 			P.BADGE_EMPLOYEE,
 			P.STUDIO_ACCESS_MANAGE,
 			P.LISTS_MANAGE,
