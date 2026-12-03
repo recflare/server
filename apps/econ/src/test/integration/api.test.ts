@@ -4033,12 +4033,50 @@ describe('econ endpoints', () => {
 		await env.DB.prepare('DELETE FROM room_currency WHERE currency_id = ?1').bind(coin).run()
 	})
 
-	test('GET /api/roomcurrencies/v1/getAllBalances returns []', async () => {
-		const res = await exports.default.fetch(
-			`${ORIGIN}/api/roomcurrencies/v1/getAllBalances?roomId=1`
+	test('getAllBalances reloads persisted balances for the caller and room', async () => {
+		const coin = 'd91b3bb4-a832-4be2-b678-f34a489eab01'
+		await env.DB.prepare(
+			`INSERT INTO room_currency
+			(currency_id, room_id, name, description, limit_amount, shape, color, created_at, modified_at)
+			VALUES (?1, 2511, 'Reload coins', '', 100, 0, 0, '2026-01-01', '2026-01-01')`
 		)
-		expect(res.status).toBe(200)
-		expect(await res.json()).toEqual([])
+			.bind(coin)
+			.run()
+		await env.DB.prepare(
+			'INSERT INTO room_balance (currency_id, player_id, amount) VALUES (?1, 1, 73), (?1, 2, 9)'
+		)
+			.bind(coin)
+			.run()
+		try {
+			const read = async (roomId: string, sub = '1') =>
+				exports.default.fetch(`${ORIGIN}/api/roomcurrencies/v1/getAllBalances?roomId=${roomId}`, {
+					headers: await bearer(sub),
+				})
+			for (let entry = 0; entry < 2; entry++) {
+				const res = await read('2511')
+				expect(res.status).toBe(200)
+				expect(await res.json()).toContainEqual({
+					AccountId: 1,
+					CurrencyId: coin,
+					Balance: 73,
+					ModifiedAt: expect.any(String),
+				})
+			}
+			const other = (await (await read('2511', '2')).json()) as Array<{
+				CurrencyId: string
+				Balance: number
+			}>
+			expect(other.find((b) => b.CurrencyId === coin)?.Balance).toBe(9)
+			expect(await (await read('99999999')).json()).toEqual([])
+			for (const invalid of ['', '-1', 'abc', '1.5']) expect((await read(invalid)).status).toBe(400)
+			expect(
+				(await exports.default.fetch(`${ORIGIN}/api/roomcurrencies/v1/getAllBalances?roomId=2511`))
+					.status
+			).toBe(401)
+		} finally {
+			await env.DB.prepare('DELETE FROM room_balance WHERE currency_id = ?1').bind(coin).run()
+			await env.DB.prepare('DELETE FROM room_currency WHERE currency_id = ?1').bind(coin).run()
+		}
 	})
 
 	// The room-economy stubs. One table-driven test: they're the same empty-list answer,

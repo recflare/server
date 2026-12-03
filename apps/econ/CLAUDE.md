@@ -1,4 +1,11 @@
 <client-contract-notes>
+- Room currency reloads: 20260323.14 `RoomCurrencies` at RVA `9573960` requests
+  `GET /api/roomcurrencies/v1/getAllBalances?roomId=...` and decodes a bare
+  `List<CurrencyBalance>` (`AccountId`, `CurrencyId`, `Balance`, `ModifiedAt`).
+  Resolve the player from authentication; there is no accountId query in this call.
+  Return persisted room holdings on every load. An empty stub loses the displayed
+  balance when the client reloads its room economy, including subroom transitions.
+
 - Buying a custom avatar item goes through the ordinary bag (`econ`: `POST /api/items/bulkpurchase`)
   as a line whose `ItemPurchaseMethodId` is `{ Type: 1, Guid: <CustomAvatarItemId> }`, beside
   the `Type: 0, NumberId` catalog lines. It is a SALE between players: the price leaves the buyer
