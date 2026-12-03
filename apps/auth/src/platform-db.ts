@@ -36,6 +36,7 @@
  */
 
 import { PlatformType } from '@repo/domain/src/enums'
+import { accountHasRole } from '@repo/domain/src/roles-db'
 
 /**
  * Schema DDL (mirror of migrations/0007_platform_accounts.sql, sans the backfill, plus
@@ -432,26 +433,27 @@ export async function accountHoldsDiscordRole(
  * token as the `betastudio` role, `studio` answers on its access lookups and `www`'s
  * `/api/studio-access` reports. Two grants, either suffices:
  *
- *  - the account's own `hasStudio` flag, set by staff on the website or
- *    `runx admin grant-studio`;
+ *  - the account's own `betastudio` role (`account_role`), granted by staff on the website
+ *    or `runx admin grant-studio`;
  *  - the STUDIO ROLLOUT: a Discord link holding a role named in the `STUDIO_ROLLOUT` var
  *    (`RECFLARE_STUDIO_ROLLOUT` in the root `.env`, reaching every worker), which hands a
  *    whole Discord role the same access without touching anyone's account. Unset, or
- *    naming no role, it grants nobody — the flag alone decides, as before.
+ *    naming no role, it grants nobody — the account's own role alone decides.
  *
  * Every reader goes through this so the three surfaces cannot disagree: a role holder
  * whom `auth` stamps `betastudio` for must also be told "granted" by the website, and
  * `studio`'s lookups (which rebuild the role from the account rather than a token) must
- * see the same answer. The flag is checked first so an account that has it costs no
- * link read.
+ * see the same answer. The account's role is checked first so one that has it costs no
+ * link read. `auth`'s token mint asks the same two questions inline (`tokenRoles`), off
+ * the role read it already makes.
  */
 export async function hasStudioAccess(
 	db: D1Database,
-	account: { accountId: number; hasStudio?: boolean } | null | undefined,
+	account: { accountId: number } | null | undefined,
 	studioRolloutRoleIds: string | undefined
 ): Promise<boolean> {
 	if (!account) return false
-	if (account.hasStudio === true) return true
+	if (await accountHasRole(db, account.accountId, 'betastudio')) return true
 	return accountHoldsDiscordRole(db, account.accountId, parseRoleIdList(studioRolloutRoleIds))
 }
 

@@ -380,7 +380,7 @@ export function roleLookup(role: 'admin' | 'developer' | 'moderator' | 'screensh
 			role === 'screenshare'
 				? 'Returns a bare JSON boolean. Screenshare is disabled by default and requires an explicit staff grant, matching the access-token role policy; unknown accounts return 404. Studio uses this to validate room-owner video permissions.'
 				: `Returns a bare JSON boolean (\`true\`/\`false\`), not an object. Off by default and ` +
-					`granted only by an operator via \`runx admin grant-${role}\`. The same flag also rides ` +
+					`granted only by an operator via \`runx admin grant-${role}\`. The same role also rides ` +
 					`in the access token's \`role\` claim, so the client rarely needs this route.\n\n` +
 					`This is the ONE-player form. \`/role/${role}?id=\` is a different question with a ` +
 					`different answer shape — which of several players hold the role, as an array.`,

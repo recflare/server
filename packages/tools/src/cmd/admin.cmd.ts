@@ -38,6 +38,7 @@ import type { D1ExecResult } from '../d1'
  *   runx admin grant-admin     --account 1 [--revoke] [--remote]
  *   runx admin grant-developer --account 1 [--revoke] [--remote]
  *   runx admin grant-influencer --account 1 [--revoke] [--remote]
+ *   runx admin grant-role <role> --account 1 [--revoke] [--remote]
  *   runx admin grant-plus      --username alice [--revoke] [--remote]
  *   runx admin reload-plus     <amount> [--dry-run] [--remote]
  *   runx admin cai-load        [--file <export.json>] [--dry-run] [--remote]
@@ -147,16 +148,79 @@ const clearPassword = new Command('clear-password')
 	})
 
 /**
- * Build a `grant-<thing>` command that toggles a boolean flag on the account blob.
- * `jsonKey` is the account field (e.g. `isDeveloper`) — a fixed literal, not user input.
- *
- * `noun` is what the flag IS, and it is not always "role": the role flags feed the
- * /role/:role lookup and the token's `role` claim, while `hasPlus` is an entitlement that
- * rides on its own `rn.plus` claim and confers no role at all. Getting that word right in
- * the output is the difference between an operator believing they granted a staff power
- * and knowing they granted a subscription.
+ * Grant or revoke one role: a row in `account_role` for the `role` row called `role`
+ * (auth migration 0022 — the same tables `@repo/domain`'s roles-db reads, written here as
+ * SQL because these commands run through wrangler, not a worker). Two statements: the
+ * account is resolved first, so "no such account" and "no such role" are errors rather
+ * than a grant that silently matched nothing, and a repeat is a no-op. `granted_by` stays
+ * NULL — that is how an operator's grant reads.
  */
-function grantRoleCommand(name: string, jsonKey: string, roleLabel: string, noun = 'role') {
+async function writeAccountRole(
+	role: string,
+	opts: { account?: string; username?: string; revoke: boolean; local: boolean; remote: boolean },
+	label = role,
+	noun = 'role'
+): Promise<void> {
+	const { where, label: who } = whereClause(opts.account, opts.username)
+	const remote = resolveRemote(opts)
+	console.log(
+		`${opts.revoke ? 'Revoking' : 'Granting'} ${label} ${noun} for ${who} on ${target(remote)}`
+	)
+	const found = await execSql(
+		`SELECT account_id,
+			(SELECT role_id FROM role WHERE name = '${sqlStr(role)}') AS role_id
+			FROM account WHERE ${where}`,
+		remote
+	)
+	const row = found.results[0] as { account_id: number; role_id: number | null } | undefined
+	if (!row) throw new Error(`no account found for ${who}`)
+	if (row.role_id == null) throw new Error(`no role is called "${role}" (see the \`role\` table)`)
+	await execSql(
+		opts.revoke
+			? `DELETE FROM account_role WHERE account_id = ${row.account_id} AND role_id = ${row.role_id}`
+			: `INSERT OR IGNORE INTO account_role (account_id, role_id, granted_at)
+				VALUES (${row.account_id}, ${row.role_id}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
+		remote
+	)
+	console.log(chalk.green(`✓ ${label} ${noun} ${opts.revoke ? 'revoked' : 'granted'} for ${who}`))
+}
+
+/** Build a `grant-<role>` command for one named role — see {@link writeAccountRole}. */
+function grantRoleCommand(name: string, role: string, roleLabel = role, noun = 'role') {
+	return new Command(name)
+		.description(`Grant (or, with --revoke, remove) ${roleLabel} on an account`)
+		.option('--account <id>', 'Account id to target')
+		.option('--username <name>', 'Username to target (case-insensitive)')
+		.option('--revoke', `Remove ${roleLabel} instead of granting it`, false)
+		.option('--local', 'Target the local dev database (the default).', false)
+		.option('--remote', 'Target the deployed database instead of the local dev database.', false)
+		.action((opts) => writeAccountRole(role, opts, roleLabel, noun))
+}
+
+/**
+ * Any role by name, including one added to the `role` table after these commands were
+ * written — `runx admin grant-role influencer --account 7`.
+ */
+const grantRole = new Command('grant-role')
+	.description('Grant (or, with --revoke, remove) any role in the `role` table on an account')
+	.argument('<role>', 'The role name, as in the `role` table (e.g. moderator)')
+	.option('--account <id>', 'Account id to target')
+	.option('--username <name>', 'Username to target (case-insensitive)')
+	.option('--revoke', 'Remove the role instead of granting it', false)
+	.option('--local', 'Target the local dev database (the default).', false)
+	.option('--remote', 'Target the deployed database instead of the local dev database.', false)
+	.action((role, opts) => writeAccountRole(role, opts))
+
+/**
+ * Build a `grant-<thing>` command that toggles a boolean flag on the account blob.
+ * `jsonKey` is the account field (e.g. `hasPlus`) — a fixed literal, not user input.
+ *
+ * For what is NOT a role: roles are rows (`grantRoleCommand`), while `hasPlus` is an
+ * entitlement that rides on its own `rn.plus` claim and confers no role at all. `noun`
+ * says what the flag is — getting that word right in the output is the difference between
+ * an operator believing they granted a staff power and knowing they granted a subscription.
+ */
+function grantFlagCommand(name: string, jsonKey: string, roleLabel: string, noun: string) {
 	return new Command(name)
 		.description(`Grant (or, with --revoke, remove) ${roleLabel} on an account`)
 		.option('--account <id>', 'Account id to target')
@@ -179,19 +243,19 @@ function grantRoleCommand(name: string, jsonKey: string, roleLabel: string, noun
 }
 
 /**
- * The admin role, the account's `isAdmin` flag. The top of the staff hierarchy (admin ⊃
+ * The admin role. The top of the staff hierarchy (admin ⊃
  * developer ⊃ moderator — see `@repo/jwt`'s RBAC policy). `auth` stamps `admin`, `developer`
  * and `moderator` into the token's `role` claim on the next login. Deliberately has NO web
  * grant path, so this command is the ONLY way to make an admin.
  */
-const grantAdmin = grantRoleCommand('grant-admin', 'isAdmin', 'admin')
-const grantDeveloper = grantRoleCommand('grant-developer', 'isDeveloper', 'developer')
-const grantModerator = grantRoleCommand('grant-moderator', 'isModerator', 'moderator')
+const grantAdmin = grantRoleCommand('grant-admin', 'admin')
+const grantDeveloper = grantRoleCommand('grant-developer', 'developer')
+const grantModerator = grantRoleCommand('grant-moderator', 'moderator')
 /**
- * The influencer role, the account's `isInfluencer` flag. `auth` stamps it into the token's
- * `role` claim as `influencer` on the next login; nothing else reads the flag.
+ * The influencer role. `auth` stamps it into the token's `role` claim on the next login,
+ * and econ lists its holders as the influencer partner program.
  */
-const grantInfluencer = grantRoleCommand('grant-influencer', 'isInfluencer', 'influencer')
+const grantInfluencer = grantRoleCommand('grant-influencer', 'influencer')
 
 /**
  * Rec Room Plus, the account's `hasPlus` flag. Players normally get it themselves by
@@ -206,15 +270,14 @@ const grantInfluencer = grantRoleCommand('grant-influencer', 'isInfluencer', 'in
  * Revoking has the same lag in reverse — a player keeps Plus until their current token
  * expires. It is not a way to cut someone off immediately.
  */
-const grantPlus = grantRoleCommand('grant-plus', 'hasPlus', 'Rec Room Plus', 'subscription')
+const grantPlus = grantFlagCommand('grant-plus', 'hasPlus', 'Rec Room Plus', 'subscription')
 
 /**
- * Rec Room Studio upload access, the account's `hasStudio` flag. Staff normally set it
- * from the website (`/settings/recroomstudio`); this is the operator's way in. `auth`
- * stamps it into the token as the `betastudio` role, so like Plus it lands on the
- * player's next Studio sign-in or refresh.
+ * Rec Room Studio upload access, the `betastudio` role. Staff normally grant it from the
+ * website (`/settings/recroomstudio`); this is the operator's way in. `auth` stamps it
+ * into the token, so like Plus it lands on the player's next Studio sign-in or refresh.
  */
-const grantStudio = grantRoleCommand('grant-studio', 'hasStudio', 'Rec Room Studio', 'access')
+const grantStudio = grantRoleCommand('grant-studio', 'betastudio', 'Rec Room Studio', 'access')
 
 /**
  * The Rec Room Plus token reload: credit every subscriber's RecCenterTokens balance by
@@ -594,11 +657,10 @@ const lookup = new Command('lookup')
 			json_extract(data, '$.createdAt') AS createdAt,
 			json_extract(data, '$.lastLoginTime') AS lastLoginTime,
 			(json_extract(data, '$.passwordHash') IS NOT NULL) AS hasPassword,
-			(json_extract(data, '$.isAdmin') = 1) AS isAdmin,
-			(json_extract(data, '$.isDeveloper') = 1) AS isDeveloper,
-			(json_extract(data, '$.isModerator') = 1) AS isModerator,
-			(json_extract(data, '$.isInfluencer') = 1) AS isInfluencer,
-			(json_extract(data, '$.hasStudio') = 1) AS hasStudio
+			(json_extract(data, '$.hasPlus') = 1) AS hasPlus,
+			(SELECT group_concat(r.name, ', ') FROM account_role ar
+				JOIN role r ON r.role_id = ar.role_id
+				WHERE ar.account_id = account.account_id) AS roles
 			FROM account WHERE ${where}`
 		const res = await execSql(sql, remote)
 		const row = res.results[0]
@@ -612,14 +674,7 @@ const lookup = new Command('lookup')
 				: typeof v === 'object'
 					? JSON.stringify(v)
 					: String(v as number | string | boolean)
-		const boolKeys = new Set([
-			'hasPassword',
-			'isAdmin',
-			'isDeveloper',
-			'isModerator',
-			'isInfluencer',
-			'hasStudio',
-		])
+		const boolKeys = new Set(['hasPassword', 'hasPlus'])
 		const table = new Table()
 		for (const [key, value] of Object.entries(row)) {
 			const shown = boolKeys.has(key) ? (value === 1 ? 'yes' : 'no') : asText(value)
@@ -635,6 +690,7 @@ export const adminCmd = new Command('admin')
 	.action((_opts, command: Command) => command.outputHelp())
 	.addCommand(setPassword)
 	.addCommand(clearPassword)
+	.addCommand(grantRole)
 	.addCommand(grantAdmin)
 	.addCommand(grantDeveloper)
 	.addCommand(grantModerator)

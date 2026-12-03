@@ -82,7 +82,7 @@ export type Env = SharedHonoEnv & {
 	DISCORD_ROLLOUT_ROLE_IDS?: string
 	/**
 	 * The Discord role ids whose holders get Rec Room Studio upload access — stamped into the
-	 * token as `betastudio` exactly as the account's `hasStudio` flag is, so a whole Discord
+	 * token as `betastudio` exactly as the account's own `betastudio` role is, so a whole Discord
 	 * role can be let into Studio without touching anyone's account. Same grammar as
 	 * DISCORD_ROLLOUT_ROLE_IDS above (snowflakes, commas and/or whitespace; ANY one qualifies),
 	 * read from the same Discord link snapshot. Set for every worker from the root `.env`

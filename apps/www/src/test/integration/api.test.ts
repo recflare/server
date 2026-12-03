@@ -30,6 +30,7 @@ import {
 	setPresence,
 } from '@repo/domain/src/presence-db'
 import { getProgression, PROGRESSION_SCHEMA_DDL } from '@repo/domain/src/progression-db'
+import { getAccountRoles, grantRole } from '@repo/domain/src/roles-db'
 import { ROOM_INSTANCE_SCHEMA_DDL } from '@repo/domain/src/room-instance-db'
 // Banning a player moves them into their own dorm, which is a room (created on demand) with
 // a subroom — so those tables have to be here, as they are on the shared database.
@@ -116,6 +117,10 @@ const TEST_SECRET_KEY = '1x0000000000000000000000000000000AA'
 const TEST_JWT_SECRET = 'test-jwt-secret'
 
 /** A bearer token for `accountId`, signed the way `auth` signs one. */
+/** Whether the account was GRANTED the role — the `account_role` row itself, no hierarchy. */
+const holdsRole = async (accountId: number, role: string): Promise<boolean> =>
+	(await getAccountRoles(env.DB, accountId)).includes(role)
+
 const tokenFor = (accountId: number, roles: string[] = []): Promise<string> =>
 	generateToken(String(accountId), '', 4, TEST_JWT_SECRET, roles)
 
@@ -898,8 +903,8 @@ it('unlinks every discord on the account, and takes plus and studio with it', as
 		username: 'Leaver',
 		email: 'p4022@example.com',
 		hasPlus: true,
-		hasStudio: true,
 	})
+	await grantRole(env.DB, 4022, 'betastudio')
 	// A claimed link and (the once-only guard aside) a second identity, both Discord — and a
 	// Steam login that must survive: only the Discord goes.
 	await linkPlatformIdentity(env.DB, 4022, PlatformType.Discord, '99022', ['r1'])
@@ -929,7 +934,7 @@ it('unlinks every discord on the account, and takes plus and studio with it', as
 	const after = await getAccount(env.DB, 4022)
 	expect(after?.hasClaimedDiscord).toBe(true)
 	expect(after?.hasPlus).toBeUndefined()
-	expect(after?.hasStudio).toBeUndefined()
+	expect(await holdsRole(4022, 'betastudio')).toBe(false)
 	expect(after?.username).toBe('Leaver')
 	expect(after?.email).toBe('p4022@example.com')
 
@@ -3781,7 +3786,7 @@ it('decodes a bot member read: roles, gone, halt and error', async () => {
 // ---- Studio upload access ---------------------------------------------------
 //
 // RecFlare Studio treats the JWT role `betastudio` as permission to upload. Staff
-// set the account's `hasStudio` flag here; auth stamps it onto the next login and
+// grant the account's `betastudio` role here; auth stamps it onto the next login and
 // the next refresh. A signed-in player can ask about themselves. They cannot see or
 // edit the list.
 
@@ -3807,8 +3812,8 @@ it('tells a signed-in player whether they can upload, and nobody else', async ()
 			headers: { authorization: `Bearer ${await tokenFor(8601, ['gameClient'])}` },
 		})
 		expect(await rolled.json()).toMatchObject({ granted: true, avatar: false, screenshare: false })
-		// The flag itself never moved; the staff list is still empty of this account.
-		expect((await getAccount(env.DB, 8601))?.hasStudio).not.toBe(true)
+		// The account's own role never moved; the staff list is still empty of this account.
+		expect(await holdsRole(8601, 'betastudio')).toBe(false)
 	} finally {
 		if (original === undefined) delete env.STUDIO_ROLLOUT
 		else env.STUDIO_ROLLOUT = original
@@ -3855,7 +3860,7 @@ it('lets staff add, list, and remove studio upload access', async () => {
 	expect(body.accounts).toEqual([
 		{ accountId: 8601, username: 'StudioFan', displayName: expect.any(String), enabled: true },
 	])
-	expect((await getAccount(env.DB, 8601))?.hasStudio).toBe(true)
+	expect(await holdsRole(8601, 'betastudio')).toBe(true)
 
 	expect((await devDelete('/api/staff/studio-access/nope', 8110)).status).toBe(400)
 	expect((await devDelete('/api/staff/studio-access/8609', 8110)).status).toBe(404)
@@ -3863,7 +3868,7 @@ it('lets staff add, list, and remove studio upload access', async () => {
 	const removed = await devDelete('/api/staff/studio-access/8601', 8110)
 	expect(removed.status).toBe(200)
 	expect(await removed.json()).toEqual({ accountId: 8601, granted: false, removed: true })
-	expect((await getAccount(env.DB, 8601))?.hasStudio).toBe(false)
+	expect(await holdsRole(8601, 'betastudio')).toBe(false)
 	const repeat = await devDelete('/api/staff/studio-access/8601', 8110)
 	expect(await repeat.json()).toEqual({ accountId: 8601, granted: false, removed: false })
 
@@ -3984,7 +3989,7 @@ it('lets a developer list and set moderators, influencers and sandbox players, a
 	expect((await put({ username: 'FlagTester', isDeveloper: true })).status).toBe(400)
 	expect((await put({ username: 'FlagTester' })).status).toBe(400)
 	expect((await put({ isSandbox: true })).status).toBe(400)
-	expect((await getAccount(env.DB, 8130))?.isDeveloper).not.toBe(true)
+	expect(await holdsRole(8130, 'developer')).toBe(false)
 
 	// Unknown players are a 404, and no row is created for them.
 	expect((await put({ username: 'NobodyAtAll', isSandbox: true })).status).toBe(404)
@@ -4019,11 +4024,8 @@ it('lets a developer list and set moderators, influencers and sandbox players, a
 	res = await put({ accountId: 8130, isModerator: false, isInfluencer: false, isSandbox: false })
 	expect(await res.json()).toMatchObject({ changed: ['isModerator', 'isInfluencer', 'isSandbox'] })
 	const account = await getAccount(env.DB, 8130)
-	expect([account?.isModerator, account?.isInfluencer, account?.isSandbox]).toEqual([
-		false,
-		false,
-		false,
-	])
+	expect(account?.isSandbox).toBe(false)
+	expect(await getAccountRoles(env.DB, 8130)).toEqual([])
 	expect(await listedIn()).toEqual([])
 
 	const audit = await env.DB.prepare(
@@ -4034,7 +4036,9 @@ it('lets a developer list and set moderators, influencers and sandbox players, a
 
 it('manages one staff role per player along the hierarchy: dev sets mod, admin sets dev, admin never web-set', async () => {
 	await updateAccount(env.DB, 8140, { username: 'RoleTarget' })
-	await updateAccount(env.DB, 8142, { username: 'RoleAdmin', isAdmin: true, isDeveloper: true })
+	await updateAccount(env.DB, 8142, { username: 'RoleAdmin' })
+	await grantRole(env.DB, 8142, 'admin')
+	await grantRole(env.DB, 8142, 'developer')
 	const ADMIN = ['admin', 'developer', 'moderator']
 	const DEV = ['developer', 'moderator']
 	const MOD = ['moderator']
@@ -4047,8 +4051,8 @@ it('manages one staff role per player along the hierarchy: dev sets mod, admin s
 			})
 		)
 	const flags = async (id = 8140) => {
-		const account = await getAccount(env.DB, id)
-		return [account?.isAdmin === true, account?.isDeveloper === true, account?.isModerator === true]
+		const roles = await getAccountRoles(env.DB, id)
+		return ['admin', 'developer', 'moderator'].map((role) => roles.includes(role))
 	}
 	const roster = async (roles: string[]) => {
 		const res = await staffGet('/api/staff/staff-roles', 8141, roles)
@@ -4124,7 +4128,8 @@ it('manages one staff role per player along the hierarchy: dev sets mod, admin s
 })
 
 it('manages Avatar Studio flags and screen sharing independently, with staff authorization', async () => {
-	await updateAccount(env.DB, 8611, { username: 'AvatarFan', hasStudio: true })
+	await updateAccount(env.DB, 8611, { username: 'AvatarFan' })
+	await grantRole(env.DB, 8611, 'betastudio')
 	await updateAccount(env.DB, 8612, { username: 'ScreenFan' })
 	const url = '/api/staff/studio-access'
 	for (const kind of ['avatar', 'screenshare']) {
@@ -4157,14 +4162,14 @@ it('manages Avatar Studio flags and screen sharing independently, with staff aut
 	expect(await repeated.json()).toMatchObject({ alreadyGranted: true })
 	const avatarList = await devGet(`${url}?kind=avatar`, 8110)
 	expect(await avatarList.json()).toMatchObject({ accounts: [{ accountId: 8611, enabled: true }] })
-	expect((await getAccount(env.DB, 8611))?.hasScreenshare).toBeUndefined()
+	expect(await holdsRole(8611, 'screenshare')).toBe(false)
 	await devDelete(`${url}/8611?kind=avatar`, 8110)
 	expect(await avatarStudioFlags(env.DB, 8611)).toBe(8)
-	expect((await getAccount(env.DB, 8611))?.hasStudio).toBe(true)
+	expect(await holdsRole(8611, 'betastudio')).toBe(true)
 	expect((await devPost(url, 8110, { username: 'ScreenFan', kind: 'screenshare' })).status).toBe(
 		200
 	)
-	expect((await getAccount(env.DB, 8612))?.hasScreenshare).toBe(true)
+	expect(await holdsRole(8612, 'screenshare')).toBe(true)
 	const screenList = await devGet(`${url}?kind=screenshare`, 8110)
 	expect(await screenList.json()).toMatchObject({ accounts: [{ accountId: 8612, enabled: true }] })
 	const status = await SELF.fetch('https://example.com/api/studio-access', {
@@ -4172,7 +4177,7 @@ it('manages Avatar Studio flags and screen sharing independently, with staff aut
 	})
 	expect(await status.json()).toMatchObject({ granted: false, avatar: false, screenshare: true })
 	await devDelete(`${url}/8612?kind=screenshare`, 8110)
-	expect((await getAccount(env.DB, 8612))?.hasScreenshare).toBe(false)
+	expect(await holdsRole(8612, 'screenshare')).toBe(false)
 	expect(await (await devGet(`${url}?kind=screenshare`, 8110)).json()).toEqual({ accounts: [] })
 	expect(await auditRows('grant_avatar_access', 8611)).toHaveLength(2)
 	expect(await auditRows('revoke_screenshare_access', 8612)).toHaveLength(1)
@@ -4188,9 +4193,8 @@ it('grants and revokes each Avatar Studio feature without changing other permiss
 	const url = '/api/staff/studio-access'
 	await updateAccount(env.DB, 8621, {
 		username: 'FeatureFan',
-		hasStudio: true,
-		hasScreenshare: false,
 	})
+	await grantRole(env.DB, 8621, 'betastudio')
 	await env.DB.prepare('INSERT INTO avatar_studio_access VALUES (?, ?, ?, ?)')
 		.bind(8621, 16, 'original', 'original')
 		.run()
@@ -4247,8 +4251,7 @@ it('grants and revokes each Avatar Studio feature without changing other permiss
 		expect(await auditRows(`grant_${kind}_access`, 8621)).toHaveLength(2)
 		expect(await auditRows(`revoke_${kind}_access`, 8621)).toHaveLength(2)
 	}
-	expect((await getAccount(env.DB, 8621))?.hasStudio).toBe(true)
-	expect((await getAccount(env.DB, 8621))?.hasScreenshare).toBe(false)
+	expect(await getAccountRoles(env.DB, 8621)).toEqual(['betastudio'])
 	expect(
 		await env.DB.prepare('SELECT created_at FROM avatar_studio_access WHERE account_id=8621').first(
 			'created_at'

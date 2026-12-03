@@ -244,7 +244,7 @@ export const RRPlusSignUpBonus = z.object({
 export const InfluencerIdsResponse = z.object({
 	InfluencerIds: z
 		.array(z.int())
-		.describe('Account ids in the partner program — every account flagged `isInfluencer`'),
+		.describe('Account ids in the partner program — every account holding the `influencer` role'),
 	ContinuationToken: z
 		.null()
 		.describe('Paging cursor for the next page. Always null — the list is served whole'),
@@ -266,7 +266,7 @@ export const SupportedInfluencerResponse = z
 export const SupportInfluencerBody = z.object({
 	influencerAccountId: z
 		.int()
-		.describe('The account id of the influencer to support. Must be flagged `isInfluencer`'),
+		.describe('The account id of the influencer to support. Must hold the `influencer` role'),
 })
 
 /** `POST /api/influencerpartnerprogram/remove` — the influencer the caller stops supporting. */
@@ -978,7 +978,9 @@ export const PurchasePromotion = z
 	.object({
 		Type: z
 			.int()
-			.describe('0 = StarterPack; 1 = FreeItemsWithRRPlus; 2 = LimitedTimeDiscount; 3 = PurchaseCampaign'),
+			.describe(
+				'0 = StarterPack; 1 = FreeItemsWithRRPlus; 2 = LimitedTimeDiscount; 3 = PurchaseCampaign'
+			),
 		StarterPackPromotion: z
 			.object({ PurchaseReminderId: z.unknown(), BonusItemIds: z.array(z.unknown()) })
 			.nullable(),

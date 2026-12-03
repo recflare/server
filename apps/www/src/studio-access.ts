@@ -1,10 +1,11 @@
 import {
+	accountHasRole,
 	AVATAR_STUDIO_ACCESS,
 	avatarStudioFlags,
 	getAccount,
 	getAccountByUsername,
 	listStudioAccounts,
-	updateAccount,
+	setRole,
 	writeAuditLog,
 } from '@repo/domain'
 import { logger } from '@repo/hono-helpers'
@@ -23,14 +24,14 @@ import type { App } from './context'
  * account cannot upload. That page reads {@link studioAccessStatusHandler} for
  * the signed-in player. Staff add and remove people through the routes under
  * `/api/staff/studio-access`, behind the same `requireStaff` gate as moderation.
- * The grant is the account's `hasStudio` flag; `auth` stamps `betastudio` from it
+ * The grant is the account's `betastudio` role (`account_role`); `auth` stamps it
  * on the next Studio sign-in or refresh. Who granted what is on `audit_log`. A Discord
- * role in the `STUDIO_ROLLOUT` var grants the same access without the flag
+ * role in the `STUDIO_ROLLOUT` var grants the same access without the row
  * (`hasStudioAccess`); the status below reports it, the staff list does not — that list
  * is the accounts staff added by hand.
  */
 
-/** Whether the signed-in player can upload — flag or rollout role. 401 with no session. */
+/** Whether the signed-in player can upload — own role or rollout role. 401 with no session. */
 export async function studioAccessStatusHandler(c: Context<App>) {
 	const accountId = await validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
 	if (accountId === null) return c.json({ error: 'Unauthorized' }, 401)
@@ -42,7 +43,7 @@ export async function studioAccessStatusHandler(c: Context<App>) {
 		),
 		granted: await hasStudioAccess(c.env.DB, account, c.env.STUDIO_ROLLOUT),
 		avatar: (flags & 7) !== 0,
-		screenshare: account?.hasScreenshare === true,
+		screenshare: await accountHasRole(c.env.DB, accountId, 'screenshare'),
 	})
 }
 
@@ -54,6 +55,10 @@ function accessKind(value: unknown): AccessKind | null {
 		? (value as AccessKind)
 		: null
 }
+/** The role behind the two kinds that are roles rather than `avatar_studio_access` bits. */
+function accessRole(kind: AccessKind): 'screenshare' | 'betastudio' {
+	return kind === 'screenshare' ? 'screenshare' : 'betastudio'
+}
 function avatarMask(kind: AccessKind): number {
 	return kind === 'avatar'
 		? 7
@@ -62,7 +67,7 @@ function avatarMask(kind: AccessKind): number {
 			: 0
 }
 
-/** Every account with the flag set. */
+/** Every account with the access. */
 export async function listStudioAccessHandler(c: Context<App>) {
 	const kind = accessKind(c.req.query('kind'))
 	if (!kind) return c.json({ error: 'Unknown access type' }, 400)
@@ -72,7 +77,7 @@ export async function listStudioAccessHandler(c: Context<App>) {
 			accountId: account.accountId,
 			username: account.username,
 			displayName: account.displayName,
-			enabled: kind !== 'screenshare' || account.hasScreenshare === true,
+			enabled: true,
 		})),
 	})
 }
@@ -112,9 +117,7 @@ export async function grantStudioAccessHandler(c: Context<App>) {
 		avatarMask(kind) !== 0
 			? ((await avatarStudioFlags(c.env.DB, account.accountId)) & avatarMask(kind)) ===
 				avatarMask(kind)
-			: kind === 'screenshare'
-				? account.hasScreenshare === true
-				: account.hasStudio === true
+			: await accountHasRole(c.env.DB, account.accountId, accessRole(kind))
 	await setAccess(c, account.accountId, kind, true)
 	await recordAudit(c, `grant_${kind}_access`, {
 		playerId: account.accountId,
@@ -146,9 +149,7 @@ export async function revokeStudioAccessHandler(c: Context<App>) {
 	const removed =
 		avatarMask(kind) !== 0
 			? ((await avatarStudioFlags(c.env.DB, accountId)) & avatarMask(kind)) !== 0
-			: kind === 'screenshare'
-				? account.hasScreenshare === true
-				: account.hasStudio === true
+			: await accountHasRole(c.env.DB, account.accountId, accessRole(kind))
 	await setAccess(c, accountId, kind, false)
 	await recordAudit(c, `revoke_${kind}_access`, {
 		playerId: accountId,
@@ -170,11 +171,7 @@ async function setAccess(c: Context<App>, accountId: number, kind: AccessKind, e
 			.bind(accountId, enabled ? mask : 0, now, now, mask)
 			.run()
 	} else {
-		await updateAccount(
-			c.env.DB,
-			accountId,
-			kind === 'screenshare' ? { hasScreenshare: enabled } : { hasStudio: enabled }
-		)
+		await setRole(c.env.DB, accountId, accessRole(kind), enabled, c.get('staffId'))
 	}
 }
 
@@ -190,7 +187,7 @@ function postedAccountId(value: unknown): number | null {
 
 /**
  * Record a change on `audit_log`. Written after the change has committed and
- * never throws: the flag has already changed, and a failed insert must not tell
+ * never throws: the access has already changed, and a failed insert must not tell
  * the moderator it didn't.
  */
 async function recordAudit(

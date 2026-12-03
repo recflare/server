@@ -168,10 +168,10 @@ export type Env = SharedHonoEnv & {
 	DISCORD_BENEFITS_ROLE_IDS?: string
 	/**
 	 * Discord role ids whose holders have Rec Room Studio upload access without the
-	 * account's `hasStudio` flag (`RECFLARE_STUDIO_ROLLOUT` in the root `.env`; the var
+	 * account's `betastudio` role (`RECFLARE_STUDIO_ROLLOUT` in the root `.env`; the var
 	 * `auth` stamps `betastudio` from). `/api/studio-access` answers `granted` through the
 	 * same `hasStudioAccess`, so the Studio settings page agrees with the token. The staff
-	 * list and its add/remove still manage the flag alone.
+	 * list and its add/remove still manage the account's own role alone.
 	 */
 	STUDIO_ROLLOUT?: string
 	/**

@@ -4,6 +4,7 @@ import { beforeAll, expect, it } from 'vitest'
 import { AVATAR_STUDIO_SCHEMA, UNITY_ASSET_SCHEMA_DDL } from '@repo/domain'
 import { SCHEMA_DDL as ACCOUNT_SCHEMA_DDL, updateAccount } from '@repo/domain/src/accounts-db'
 import { AUDIT_LOG_SCHEMA_DDL } from '@repo/domain/src/audit-db'
+import { grantRole } from '@repo/domain/src/roles-db'
 import { generateToken } from '@repo/jwt'
 
 import { SCHEMA_DDL as CUSTOM_AVATAR_ITEM_SCHEMA_DDL } from '../../../../api/src/custom-avatar-items-db'
@@ -78,7 +79,8 @@ async function uploadAvatar(accountId: number, form: FormData, roles = ['gameCli
 }
 
 async function grantAvatarUpload(accountId: number) {
-	await updateAccount(env.DB, accountId, { username: `Uploader${accountId}`, hasStudio: true })
+	await updateAccount(env.DB, accountId, { username: `Uploader${accountId}` })
+	await grantRole(env.DB, accountId, 'betastudio')
 	await env.DB.prepare(
 		'INSERT OR REPLACE INTO avatar_studio_access(account_id,flags,created_at,modified_at) VALUES (?,?,?,?)'
 	)

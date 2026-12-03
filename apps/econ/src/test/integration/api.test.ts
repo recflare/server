@@ -14,15 +14,16 @@ import {
 	getPendingGifts,
 	getProgression,
 	getRoomBoostCount,
+	grantRole,
 	INVENTORY_INVENTION_SCHEMA_DDL,
 	OUTFIT_SCHEMA_DDL,
 	PRESENCE_SCHEMA_DDL,
 	PROGRESSION_SCHEMA_DDL,
 	RECEIVED_GIFT_SCHEMA_DDL,
+	revokeRole,
 	ROOM_BOOST_DESC,
 	ROOM_SCHEMA_DDL,
 	setPresence,
-	updateAccount,
 } from '@repo/domain'
 import { PlatformType } from '@repo/domain/src/enums'
 
@@ -9200,22 +9201,19 @@ describe('econ endpoints', () => {
 		expect(await res.text()).toBe('')
 	})
 
-	test('GET /api/influencerpartnerprogram/influencers lists every isInfluencer account', async () => {
-		const seed = async (accountId: number, isInfluencer: boolean | undefined) => {
+	test('GET /api/influencerpartnerprogram/influencers lists every influencer account', async () => {
+		const seed = async (accountId: number, influencer: boolean) => {
 			await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-				.bind(
-					JSON.stringify({
-						accountId,
-						username: `Influencer${accountId}`,
-						...(isInfluencer === undefined ? {} : { isInfluencer }),
-					})
-				)
+				.bind(JSON.stringify({ accountId, username: `Influencer${accountId}` }))
 				.run()
+			if (influencer) await grantRole(env.DB, accountId, 'influencer')
 		}
 		await seed(8103, true)
 		await seed(8101, true)
-		await seed(8102, false) // explicitly not one
-		await seed(8104, undefined) // flag never set
+		await seed(8102, false) // not one
+		// Holds another role, which must not put them on this list.
+		await seed(8104, false)
+		await grantRole(env.DB, 8104, 'moderator')
 
 		const res = await exports.default.fetch(
 			`${ORIGIN}/api/influencerpartnerprogram/influencers?take=1000`,
@@ -9227,16 +9225,20 @@ describe('econ endpoints', () => {
 		// one page, so the continuation token is null rather than absent.
 		expect(await res.json()).toEqual({ InfluencerIds: [8101, 8103], ContinuationToken: null })
 
-		// The list is read through the `is_influencer` generated column's partial index
-		// (auth migration 0012), so the mirrored schema has to carry it — and the planner
-		// has to pick it over a scan of the account table.
+		// The list is read through `account_role`'s by-role index (auth migration 0022), never
+		// a scan — of that table or of `account`, which the query does not touch at all.
 		const plan = await env.DB.prepare(
-			'EXPLAIN QUERY PLAN SELECT account_id FROM account WHERE is_influencer = 1 ORDER BY account_id'
-		).all<{ detail: string }>()
-		expect(plan.results.map((r) => r.detail).join('\n')).toContain('idx_account_is_influencer')
+			`EXPLAIN QUERY PLAN SELECT ar.account_id FROM account_role ar
+			 JOIN role r ON r.role_id = ar.role_id WHERE r.name = ?1 ORDER BY ar.account_id`
+		)
+			.bind('influencer')
+			.all<{ detail: string }>()
+		const details = plan.results.map((r) => r.detail).join('\n')
+		expect(details).toContain('idx_account_role_role')
+		expect(details).not.toContain('SCAN')
 
 		// Revoking drops the account from the list on the next read — no cache in between.
-		await updateAccount(env.DB, 8103, { isInfluencer: false })
+		await revokeRole(env.DB, 8103, 'influencer')
 		const after = await exports.default.fetch(
 			`${ORIGIN}/api/influencerpartnerprogram/influencers?take=1000`,
 			{ headers: await bearer('207') }
@@ -9250,10 +9252,11 @@ describe('econ endpoints', () => {
 	})
 
 	test('POST /api/influencerpartnerprogram/support picks the ONE influencer the caller supports', async () => {
-		const seed = async (accountId: number, isInfluencer: boolean) => {
+		const seed = async (accountId: number, influencer: boolean) => {
 			await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-				.bind(JSON.stringify({ accountId, username: `Support${accountId}`, isInfluencer }))
+				.bind(JSON.stringify({ accountId, username: `Support${accountId}` }))
 				.run()
+			if (influencer) await grantRole(env.DB, accountId, 'influencer')
 		}
 		await seed(8201, true)
 		await seed(8202, true)
@@ -9312,14 +9315,15 @@ describe('econ endpoints', () => {
 	})
 
 	test('POST /api/influencerpartnerprogram/remove unsets the pick it names', async () => {
-		for (const [accountId, isInfluencer] of [
+		for (const [accountId, influencer] of [
 			[8211, true],
 			[8212, true],
 			[8213, false],
 		] as const) {
 			await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-				.bind(JSON.stringify({ accountId, username: `Remove${accountId}`, isInfluencer }))
+				.bind(JSON.stringify({ accountId, username: `Remove${accountId}` }))
 				.run()
+			if (influencer) await grantRole(env.DB, accountId, 'influencer')
 		}
 		const post = async (path: 'support' | 'remove', body: string, sub = '8213') =>
 			exports.default.fetch(`${ORIGIN}/api/influencerpartnerprogram/${path}`, {

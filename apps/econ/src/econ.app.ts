@@ -4,6 +4,7 @@ import { useWorkersLogger } from 'workers-tagged-logger'
 import { z } from 'zod'
 
 import {
+	accountHasRole,
 	addXp,
 	canManageRoomById,
 	claimRoomBoost,
@@ -20,7 +21,7 @@ import {
 	grantInvention,
 	levelReward,
 	levelsReached,
-	listInfluencerIds,
+	listRoleAccountIds,
 	MAX_ROOM_OFFER_DESCRIPTION_LENGTH,
 	MAX_ROOM_OFFER_NAME_LENGTH,
 	ownsInvention,
@@ -9014,9 +9015,9 @@ const app = new Hono<App>({ strict: false })
 
 	// Everyone in the influencer partner program, by account id — the list the client keeps
 	// so it can badge an influencer wherever they turn up, rather than asking per player.
-	// Membership is the account's `isInfluencer` flag (`runx admin grant-influencer`), read
-	// through the `is_influencer` generated column's partial index so the account table is
-	// never scanned.
+	// Membership is the `influencer` role (`account_role`; `runx admin grant-influencer` or
+	// the staff panel), read through `idx_account_role_role` so the account table is never
+	// scanned.
 	//
 	// Paged in shape only: the client asks for `take=1000` and this server will not have
 	// that many, so the whole list is one page and `ContinuationToken` is always null. `take`
@@ -9029,7 +9030,7 @@ const app = new Hono<App>({ strict: false })
 			summary: 'Every influencer in the partner program',
 			description: [
 				'The account ids in the influencer partner program — every account flagged',
-				'`isInfluencer` — as `{ InfluencerIds, ContinuationToken }`: an object around the',
+				'the `influencer` role — as `{ InfluencerIds, ContinuationToken }`: an object around the',
 				'list, not a bare array. Served whole: `take` is accepted and ignored, and',
 				'`ContinuationToken` is always null.',
 			].join(' '),
@@ -9051,7 +9052,7 @@ const app = new Hono<App>({ strict: false })
 		async (c) => {
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
-			const InfluencerIds = await listInfluencerIds(c.env.DB)
+			const InfluencerIds = await listRoleAccountIds(c.env.DB, 'influencer')
 			return c.json({ InfluencerIds, ContinuationToken: null })
 		}
 	)
@@ -9128,7 +9129,7 @@ const app = new Hono<App>({ strict: false })
 
 	// Pick the influencer the caller supports: `influencerAccountId=<id>`, form-encoded. ONE
 	// per player, stored on the account as `supportedInfluencerId`; posting again replaces
-	// the pick. The id has to name an account currently flagged `isInfluencer` — anything
+	// the pick. The id has to name an account currently holding the `influencer` role — anything
 	// else, the caller's own id included, is a 400 and changes nothing. The reply is a bare
 	// `{ Success, Error, error_id }` status envelope — no `Value`: the client reads the pick
 	// back from `…/myinfluencer` rather than from this reply.
@@ -9162,8 +9163,7 @@ const app = new Hono<App>({ strict: false })
 			const raw = body.influencerAccountId
 			const influencerId = Number.parseInt(typeof raw === 'string' ? raw : '', 10)
 			if (!Number.isInteger(influencerId) || influencerId === id) return c.body(null, 400)
-			const influencer = await getAccount(c.env.DB, influencerId)
-			if (influencer?.isInfluencer !== true) return c.body(null, 400)
+			if (!(await accountHasRole(c.env.DB, influencerId, 'influencer'))) return c.body(null, 400)
 			await updateAccount(c.env.DB, id, { supportedInfluencerId: influencerId })
 			return c.json({ Success: true, Error: null, error_id: null })
 		}

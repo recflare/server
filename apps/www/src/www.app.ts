@@ -10,6 +10,7 @@ import {
 	roomieEnabled,
 } from '@repo/domain/src/player-settings-kv'
 import { countOnlinePlayers } from '@repo/domain/src/presence-db'
+import { revokeRole } from '@repo/domain/src/roles-db'
 import { getStatSeries } from '@repo/domain/src/stats-db'
 import { intVar, logger, withDefaultCors, withOnError } from '@repo/hono-helpers'
 import { generateIdentityAssertion, PERMISSIONS, validateAndGetAccountId } from '@repo/jwt'
@@ -532,12 +533,12 @@ const app = new Hono<App>()
 	 * (which shows the same flag from `/api/benefits/status` so it can say so before anyone
 	 * presses anything).
 	 *
-	 * The grants the link carried go with it. `hasPlus` and `hasStudio` are both cleared:
+	 * The grants the link carried go with it. `hasPlus` and the `betastudio` role are both cleared:
 	 * the Discord roles are what the claim granted Plus for and what the Studio rollout reads,
 	 * and a player taking the link off is giving that proof back — unlike a role that merely
 	 * lapses, which the claim deliberately never revokes for. This clears an operator's
-	 * grant too (`runx admin grant-plus`/`grant-studio` write the same flags, and nothing on
-	 * the row says which wrote them); the page warns, and staff can re-grant. Both reach the
+	 * grant too (`runx admin grant-plus`/`grant-studio` write the same flag and role, and
+	 * nothing says which wrote them); the page warns, and staff can re-grant. Both reach the
 	 * game on the NEXT token, like every account flag.
 	 *
 	 * What it does NOT do is forget that the account has claimed. A link with roles recorded
@@ -574,19 +575,20 @@ const app = new Hono<App>()
 		if (removed.length === 0) {
 			return c.json({ error: 'No Discord account is linked to this account.' }, 404)
 		}
-		// One write: remember the claim (when there was one), and take back what the link
-		// carried. `undefined` drops the key from the blob, which is how "no Plus" is spelled.
+		// Remember the claim (when there was one), and take back what the link carried.
+		// `undefined` drops the key from the blob, which is how "no Plus" is spelled; Studio
+		// access is the `betastudio` role, a row of its own.
 		await updateAccount(c.env.DB, accountId, {
 			hasClaimedDiscord: claimed || account.hasClaimedDiscord === true ? true : undefined,
 			hasPlus: undefined,
-			hasStudio: undefined,
 		})
+		const hadStudio = await revokeRole(c.env.DB, accountId, 'betastudio')
 		logger.info('unlinked a discord from an account', {
 			accountId,
 			links: removed.length,
 			claimed,
 			hadPlus: account.hasPlus === true,
-			hadStudio: account.hasStudio === true,
+			hadStudio,
 		})
 		return c.json({
 			hasPlus: false,
@@ -805,9 +807,9 @@ const app = new Hono<App>()
 		})
 	})
 
-	// Whether the signed-in account has studio upload access (`hasStudio`). The page
+	// Whether the signed-in account has studio upload access (the `betastudio` role). The page
 	// Studio opens (`/settings/recroomstudio`) asks this; it does not list anyone
-	// else. Staff manage the flag on the routes below.
+	// else. Staff manage the role on the routes below.
 	/**
 	 * Mark the caller's account for deletion. `isDeleted` and `deletedAt` go on the account
 	 * blob, and every `platform_account` link (Steam, Meta, Discord) is removed, so those
@@ -864,11 +866,11 @@ const app = new Hono<App>()
 					? {
 							hasClaimedDiscord: claimed || account.hasClaimedDiscord === true ? true : undefined,
 							hasPlus: undefined,
-							hasStudio: undefined,
 						}
 					: {}),
 			})
 		}
+		if (hadDiscord) await revokeRole(c.env.DB, accountId, 'betastudio')
 		if (!alreadyMarked || removed.length > 0) {
 			logger.info('a player marked their account for deletion', {
 				accountId,

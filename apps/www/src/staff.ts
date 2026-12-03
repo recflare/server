@@ -10,6 +10,7 @@ import {
 	CURATED_ROWS,
 	getAccount,
 	getAccountByUsername,
+	getAccountRoles,
 	getAccountsByIds,
 	getImageById,
 	getOnlinePlayerIds,
@@ -19,9 +20,11 @@ import {
 	getRoomsByIds,
 	isCuratedRowSlug,
 	listAccountIpsFor,
-	listFlaggedAccounts,
+	listRoleAccounts,
+	listSandboxAccounts,
 	movePlayerToDorm,
 	setListItems,
+	setRole,
 	updateAccount,
 	writeAuditLog,
 } from '@repo/domain'
@@ -1942,20 +1945,24 @@ export async function setSandboxHandler(c: Context<App>) {
 }
 
 /**
- * The account flags a developer manages from the admin page, a list each.
- * `isModerator` and `isInfluencer` are roles `auth` stamps into the token's `role` claim, so
- * they take effect on the player's NEXT sign-in or token refresh; `isSandbox` is read by
- * `match` per room join. `isDeveloper` is deliberately absent — that stays with an operator
- * (`runx admin grant-developer`).
+ * The account flags a developer manages from the admin page, a list each. The names are
+ * the page's wire format; behind them `isModerator` and `isInfluencer` are ROLES — rows in
+ * `account_role` that `auth` stamps into the token's `role` claim, so they take effect on
+ * the player's NEXT sign-in or token refresh — while `isSandbox` is a property of the
+ * account blob that `match` reads per room join. Developer is deliberately absent — that
+ * goes through the staff-role routes below.
  */
 const ACCOUNT_FLAGS = ['isModerator', 'isInfluencer', 'isSandbox'] as const
 type AccountFlag = (typeof ACCOUNT_FLAGS)[number]
 type AccountFlags = Record<AccountFlag, boolean>
+/** The role behind each flag that is one; `isSandbox` is not. */
+const FLAG_ROLE = { isModerator: 'moderator', isInfluencer: 'influencer' } as const
 
-function accountFlags(account: Account): AccountFlags {
+/** `roles` is the account's granted roles as stored (`getAccountRoles`), not widened. */
+function accountFlags(account: Account, roles: readonly string[]): AccountFlags {
 	return {
-		isModerator: account.isModerator === true,
-		isInfluencer: account.isInfluencer === true,
+		isModerator: roles.includes('moderator'),
+		isInfluencer: roles.includes('influencer'),
 		isSandbox: account.isSandbox === true,
 	}
 }
@@ -1969,7 +1976,10 @@ export async function listAccountFlagsHandler(c: Context<App>) {
 	if (!(ACCOUNT_FLAGS as readonly string[]).includes(flag ?? '')) {
 		return c.json({ error: `Expected ?flag= one of ${ACCOUNT_FLAGS.join(', ')}` }, 400)
 	}
-	const accounts = await listFlaggedAccounts(c.env.DB, flag as AccountFlag)
+	const accounts =
+		flag === 'isSandbox'
+			? await listSandboxAccounts(c.env.DB)
+			: await listRoleAccounts(c.env.DB, FLAG_ROLE[flag as keyof typeof FLAG_ROLE])
 	return c.json({
 		accounts: accounts.map((a) => ({
 			accountId: a.accountId,
@@ -2032,11 +2042,12 @@ export async function setAccountFlagsHandler(c: Context<App>) {
 	}
 
 	const playerId = account.accountId
-	const before = accountFlags(account)
+	const before = accountFlags(account, await getAccountRoles(c.env.DB, playerId))
 	const changed = ACCOUNT_FLAGS.filter((f) => wanted[f] !== undefined && wanted[f] !== before[f])
-	const overrides: Partial<AccountFlags> = {}
-	for (const f of changed) overrides[f] = wanted[f]
-	if (changed.length > 0) await updateAccount(c.env.DB, playerId, overrides)
+	for (const f of changed) {
+		if (f === 'isSandbox') await updateAccount(c.env.DB, playerId, { isSandbox: wanted[f] })
+		else await setRole(c.env.DB, playerId, FLAG_ROLE[f], wanted[f] === true, staffId(c))
+	}
 
 	await recordPlayerAudit(c, 'set_account_flags', { playerId, ...wanted, changed })
 	logger.info('staff set account flags', { moderatorId: staffId(c), playerId, wanted, changed })
@@ -2046,8 +2057,8 @@ export async function setAccountFlagsHandler(c: Context<App>) {
 /**
  * Staff role management — who may make other staff. An account holds ONE staff role, its
  * highest: the hierarchy is admin ⊃ developer ⊃ moderator, and `auth` stamps every inherited
- * role into the token, so the lower flags under a higher one mean nothing. The panel therefore
- * treats the role as a single value and writes the flags exclusively.
+ * role into the token, so the lower roles under a higher one mean nothing. The panel therefore
+ * treats the role as a single value and writes the `account_role` rows exclusively.
  *
  * The same hierarchy decides who may assign what: a developer may grant or revoke Moderator
  * (`staff-role:grant-moderator`), an admin may also grant or revoke Developer
@@ -2064,14 +2075,9 @@ type StaffRoleName = 'admin' | GrantableStaffRole
 /** Highest first: the order the roster lists them in. */
 const STAFF_ROLE_ORDER: readonly StaffRoleName[] = ['admin', 'developer', 'moderator']
 
-/** The account's one staff role — the highest flag it carries — or null for a player. */
-function staffRoleOf(
-	account: Pick<Account, 'isAdmin' | 'isDeveloper' | 'isModerator'>
-): StaffRoleName | null {
-	if (account.isAdmin === true) return 'admin'
-	if (account.isDeveloper === true) return 'developer'
-	if (account.isModerator === true) return 'moderator'
-	return null
+/** The one staff role of an account's granted roles — the highest — or null for a player. */
+function staffRoleOf(roles: readonly string[]): StaffRoleName | null {
+	return STAFF_ROLE_ORDER.find((role) => roles.includes(role)) ?? null
 }
 
 /**
@@ -2080,20 +2086,23 @@ function staffRoleOf(
  * Gated at the route by `staff-role:grant-moderator`, so a developer or an admin may read it.
  */
 export async function listStaffRolesHandler(c: Context<App>) {
+	// Highest role first, so an account holding two is kept under the higher one.
 	const lists = await Promise.all(
-		(['isAdmin', 'isDeveloper', 'isModerator'] as const).map((flag) =>
-			listFlaggedAccounts(c.env.DB, flag)
-		)
+		STAFF_ROLE_ORDER.map(async (role) => ({ role, held: await listRoleAccounts(c.env.DB, role) }))
 	)
-	const byId = new Map<number, Account>()
-	for (const account of lists.flat()) byId.set(account.accountId, account)
+	const byId = new Map<number, { account: Account; role: StaffRoleName }>()
+	for (const { role, held } of lists) {
+		for (const account of held) {
+			if (!byId.has(account.accountId)) byId.set(account.accountId, { account, role })
+		}
+	}
 	const accounts = [...byId.values()]
-		.map((a) => ({
+		.map(({ account: a, role }) => ({
 			accountId: a.accountId,
 			username: a.username,
 			displayName: a.displayName,
 			profileImage: a.profileImage,
-			role: staffRoleOf(a) as StaffRoleName,
+			role,
 		}))
 		.sort(
 			(x, y) =>
@@ -2110,7 +2119,7 @@ export async function listStaffRolesHandler(c: Context<App>) {
  * moderator but can neither promote one to Developer nor demote or remove a developer; an
  * admin may do all of it. An admin's role is never changed here and `admin` is never granted
  * (both operator-only). The role takes effect on the player's NEXT sign-in or token refresh,
- * like the other `role`-claim flags. Idempotent; audited as `set_staff_role`.
+ * like every role change. Idempotent; audited as `set_staff_role`.
  */
 export async function setStaffRoleHandler(c: Context<App>) {
 	const playerId = Number.parseInt(c.req.param('id') ?? '', 10)
@@ -2146,7 +2155,8 @@ export async function setStaffRoleHandler(c: Context<App>) {
 	const account = await getAccount(c.env.DB, playerId)
 	if (account === null) return c.json({ error: 'No such player' }, 404)
 
-	const before = staffRoleOf(account)
+	const held = await getAccountRoles(c.env.DB, playerId)
+	const before = staffRoleOf(held)
 	if (before === 'admin') {
 		return c.json(
 			{ error: "An admin's role can only be changed by an operator (runx admin)." },
@@ -2159,13 +2169,12 @@ export async function setStaffRoleHandler(c: Context<App>) {
 		return c.json({ error: `Only an admin can change a ${before}'s role` }, 403)
 	}
 
-	const wanted = { isDeveloper: role === 'developer', isModerator: role === 'moderator' }
-	// Compare the flags, not the role: a developer row still carrying a stale moderator flag
-	// is tidied to the one flag its role names.
-	const changed =
-		(account.isDeveloper === true) !== wanted.isDeveloper ||
-		(account.isModerator === true) !== wanted.isModerator
-	if (changed) await updateAccount(c.env.DB, playerId, wanted)
+	// Write both rows, not just the one that moved: a developer still carrying a stale
+	// moderator grant is tidied to the one role named.
+	let changed = false
+	for (const name of ['developer', 'moderator'] as const) {
+		if (await setRole(c.env.DB, playerId, name, role === name, staffId(c))) changed = true
+	}
 
 	await recordPlayerAudit(c, 'set_staff_role', { playerId, role, previous: before, changed })
 	logger.info('staff set staff role', {

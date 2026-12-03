@@ -13,6 +13,7 @@
 
 import { AVATAR_STUDIO_ACCESS } from './avatar-studio'
 import { bindPlaceholders, chunkForBinds } from './d1-binds'
+import { ROLE_SCHEMA_DDL } from './roles-db'
 
 /**
  * Schema DDL — the head schema, i.e. what the table looks like after every migration
@@ -24,9 +25,13 @@ import { bindPlaceholders, chunkForBinds } from './d1-binds'
  * `has_plus` mirrors the blob's `hasPlus` so the operator's Plus token reload can find every
  * subscriber through its partial index instead of scanning every account's JSON. It is 1 for
  * JSON true, 0 for false and NULL when the key is absent; the index holds only the 1s.
- * `is_influencer` does the same for `isInfluencer`, for econ's influencer list.
+ * `is_influencer` did the same for the old `isInfluencer` flag; it is legacy (see below).
  * `signup_ip` and `device_id` (full indexes) back the signup caps' counts.
  * `last_login_ip` (full index) lets the ban resolution find accounts by address, with `signup_ip`.
+ *
+ * Ends with the `role` / `account_role` tables (0022_roles, {@link ROLE_SCHEMA_DDL}): an
+ * account's roles live there, not on the blob, so anything that creates the account table
+ * gets them too. `is_influencer` and the blob flags it reads are legacy — nothing uses them.
  */
 export const SCHEMA_DDL: string[] = [
 	`CREATE TABLE IF NOT EXISTS account (
@@ -54,6 +59,7 @@ export const SCHEMA_DDL: string[] = [
 	// `POST /account/recoverpassword`) is handed nothing but the address and has to find the
 	// account from it. Case-insensitive, and an empty/absent email is NULL so it never collides.
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_account_email_lower ON account (email_lower) WHERE email_lower IS NOT NULL`,
+	...ROLE_SCHEMA_DDL,
 ]
 
 /** Client-facing account shape (camelCase, exactly as the client's AccountDTO). */
@@ -146,37 +152,8 @@ export interface Account {
 	 */
 	passwordHash?: string
 	/**
-	 * Whether this account holds the admin role (backs GET /role/admin/:id and the
-	 * token's `role` claim). The top of the staff hierarchy: an admin inherits
-	 * developer and moderator (see `apps/auth`'s `accountRoles` and `@repo/jwt`'s
-	 * RBAC policy). Web-granting an admin is deliberately impossible — only an operator
-	 * grants it, via `runx admin grant-admin`. Absent/false means no role.
-	 */
-	isAdmin?: boolean
-	/**
-	 * Whether this account holds the developer role (backs GET /role/developer/:id
-	 * and the token's `role` claim). A developer inherits moderator. Granted by an
-	 * operator (`runx admin grant-developer`) or by an admin from the staff panel.
-	 * Absent/false means no role.
-	 */
-	isDeveloper?: boolean
-	/**
-	 * Whether this account holds the moderator role (backs GET /role/moderator/:id
-	 * and the token's `role` claim). Operator-granted only, via
-	 * `runx admin grant-moderator`. Absent/false means no role.
-	 */
-	isModerator?: boolean
-	/**
-	 * Whether this account holds the influencer role. It rides in the token's `role` claim
-	 * (as `influencer`) and puts the account in econ's influencer partner program list
-	 * (`GET /api/influencerpartnerprogram/influencers`, via {@link listInfluencerIds}) —
-	 * there is no `/role/influencer/:id` lookup. Operator-granted only, via
-	 * `runx admin grant-influencer`. Absent/false means no role.
-	 */
-	isInfluencer?: boolean
-	/**
 	 * The ONE influencer this account supports in the partner program — the `accountId` of
-	 * an account flagged `isInfluencer`, chosen by the player via econ's
+	 * an account holding the `influencer` role, chosen by the player via econ's
 	 * `POST /api/influencerpartnerprogram/support` and read back by `…/myinfluencer` (their
 	 * own) and `…/influencer?accountId=` (anyone's). Absent means nobody, which those routes
 	 * serve as 0. Re-posting replaces the pick; nothing here records the history. Not in any
@@ -206,7 +183,7 @@ export interface Account {
 	 * the other is missing: a manually granted account has `hasPlus` and no link at all, and
 	 * that is a normal, supported state. The one thing that clears it besides an operator is
 	 * the player UNLINKING their Discord (`www` `POST /api/benefits/unlink`), which clears
-	 * this and `hasStudio` together — the player is handing back the proof — and does so
+	 * this and the `betastudio` role together — the player is handing back the proof — and does so
 	 * whoever set them, since nothing on the row says which.
 	 *
 	 * Nothing reads this per request. `auth` stamps it into every token it mints as the
@@ -231,19 +208,6 @@ export interface Account {
 	 * Absent/false means no claim remembered.
 	 */
 	hasClaimedDiscord?: boolean
-	/**
-	 * Whether this account may upload from Rec Room Studio. The editor decides Full access
-	 * by reading the token for a `role` claim of exactly `betastudio`, which `auth` stamps
-	 * from this flag alone — `developer` does not imply it. Staff set and clear it from the
-	 * website (`www` `/settings/recroomstudio`); an operator can too, via
-	 * `runx admin grant-studio`. Absent/false means Limited.
-	 *
-	 * Like the other flags it reaches the editor on the NEXT token: a Studio session already
-	 * open keeps its old access until it signs in again or refreshes.
-	 */
-	hasStudio?: boolean
-	/** Staff override for screen sharing. Absent means screen sharing is disabled. */
-	hasScreenshare?: boolean
 	/**
 	 * Whether the player has asked for this account to be deleted (`www`
 	 * `POST /api/account/delete`). A MARK, not a deletion: the account row stays, nothing
@@ -560,22 +524,9 @@ export async function getAccountsByIds(db: D1Database, ids: number[]): Promise<A
 }
 
 /**
- * The id of every account flagged `isInfluencer`, lowest id first — the whole influencer
- * partner program, which econ serves to every client on launch. Through the `is_influencer`
- * generated column and its partial index (auth migration 0012): the predicate must stay
- * exactly `is_influencer = 1` for the index to apply, and the index holds only those rows,
- * so this never scans the account table. Only the ids are read; the blob is not parsed.
- */
-export async function listInfluencerIds(db: D1Database): Promise<number[]> {
-	const { results } = await db
-		.prepare(`SELECT account_id FROM account WHERE is_influencer = 1 ORDER BY account_id`)
-		.all<{ account_id: number }>()
-	return results.map((r) => r.account_id)
-}
-
-/**
- * Every account flagged `hasStudio`, lowest id first — the website's staff list. A JSON
- * scan rather than a generated column: the list is short and only staff read it.
+ * Every account with one kind of Studio access, lowest id first — the website's staff list.
+ * `studio` and `screenshare` are the `betastudio` and `screenshare` roles (`account_role`);
+ * the avatar kinds are bits of `avatar_studio_access`.
  */
 export async function listStudioAccounts(
 	db: D1Database,
@@ -591,26 +542,24 @@ export async function listStudioAccounts(
 		.prepare(
 			mask !== 0
 				? `SELECT data FROM account WHERE account_id IN (SELECT account_id FROM avatar_studio_access WHERE (flags & ${mask}) != 0) ORDER BY account_id`
-				: kind === 'screenshare'
-					? `SELECT data FROM account WHERE json_extract(data, '$.hasScreenshare') = 1 ORDER BY account_id`
-					: `SELECT data FROM account WHERE json_extract(data, '$.hasStudio') = 1 ORDER BY account_id`
+				: `SELECT data FROM account WHERE account_id IN (
+						SELECT ar.account_id FROM account_role ar JOIN role r ON r.role_id = ar.role_id
+						WHERE r.name = '${kind === 'screenshare' ? 'screenshare' : 'betastudio'}'
+					) ORDER BY account_id`
 		)
 		.all<AccountRow>()
 	return parseAll(results)
 }
 
 /**
- * Every account with one of the flags the admin page lists — `isModerator`, `isInfluencer`
- * or `isSandbox` — lowest id first. A JSON scan like {@link listStudioAccounts}: the lists
- * are short and only staff read them. `flag` is one of the three literals, never caller text.
+ * Every account flagged `isSandbox`, lowest id first — the admin page's sandbox list. A JSON
+ * scan: the list is short and only staff read it.
  */
-export async function listFlaggedAccounts(
-	db: D1Database,
-	flag: 'isAdmin' | 'isDeveloper' | 'isModerator' | 'isInfluencer' | 'isSandbox'
-): Promise<Account[]> {
+export async function listSandboxAccounts(db: D1Database): Promise<Account[]> {
 	const { results } = await db
-		.prepare(`SELECT data FROM account WHERE json_extract(data, ?1) = 1 ORDER BY account_id`)
-		.bind(`$.${flag}`)
+		.prepare(
+			`SELECT data FROM account WHERE json_extract(data, '$.isSandbox') = 1 ORDER BY account_id`
+		)
 		.all<AccountRow>()
 	return parseAll(results)
 }

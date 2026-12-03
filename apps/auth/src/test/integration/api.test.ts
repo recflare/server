@@ -9,13 +9,15 @@ import {
 	AUDIT_LOG_SCHEMA_DDL,
 	EMAIL_CODE_SCHEMA_DDL,
 	GAME_VERSION,
-	getAccount,
+	getAccountRoles,
 	getAccountsByDeviceId,
 	getPasswordHash,
+	grantRole,
 	hashPassword,
 	listAccountIps,
 	PRESENCE_SCHEMA_DDL,
 	RATE_LIMIT_SCHEMA_DDL,
+	revokeRole,
 	ROOM_SCHEMA_DDL,
 	SCHEMA_DDL,
 	seedRoomWithSubRooms,
@@ -283,10 +285,9 @@ describe('auth worker routes', () => {
 	test.each(['GET', 'POST'])(
 		'%s /cachedlogin/forplatformid/6/:id returns the canned Android entry for any id',
 		async (method) => {
-			const res = await exports.default.fetch(
-				`${ORIGIN}/cachedlogin/forplatformid/6/g1234567890`,
-				{ method }
-			)
+			const res = await exports.default.fetch(`${ORIGIN}/cachedlogin/forplatformid/6/g1234567890`, {
+				method,
+			})
 			expect(res.status).toBe(200)
 			expect(await res.json()).toEqual([
 				{
@@ -770,14 +771,14 @@ describe('auth worker routes', () => {
 					accountId: 91,
 					username: 'StaffPlayer',
 					passwordHash: await hashPassword(LOGIN_PASSWORD),
-					isDeveloper: true,
-					isModerator: true,
 				})
 			)
 			.run()
+		await grantRole(env.DB, 91, 'developer')
+		await grantRole(env.DB, 91, 'moderator')
 		const payload = await tokenFor(`account_id=91&password=${LOGIN_PASSWORD}`)
 		expect(payload.role).toEqual(expect.arrayContaining(['gameClient', 'developer', 'moderator']))
-		// developer is a different grant. It does not set the account's hasStudio flag.
+		// developer is a different grant. It does not grant the account's betastudio role.
 		expect(payload.role).not.toContain('betastudio')
 	})
 
@@ -788,10 +789,10 @@ describe('auth worker routes', () => {
 					accountId: 9092,
 					username: 'DevOnlyPlayer',
 					passwordHash: await hashPassword(LOGIN_PASSWORD),
-					isDeveloper: true,
 				})
 			)
 			.run()
+		await grantRole(env.DB, 9092, 'developer')
 		const payload = await tokenFor(`account_id=9092&password=${LOGIN_PASSWORD}`)
 		// admin ⊃ developer ⊃ moderator: a developer carries moderator too.
 		expect(payload.role).toContain('developer')
@@ -806,10 +807,10 @@ describe('auth worker routes', () => {
 					accountId: 9093,
 					username: 'AdminTokenPlayer',
 					passwordHash: await hashPassword(LOGIN_PASSWORD),
-					isAdmin: true,
 				})
 			)
 			.run()
+		await grantRole(env.DB, 9093, 'admin')
 		const payload = await tokenFor(`account_id=9093&password=${LOGIN_PASSWORD}`)
 		expect(payload.role).toEqual(
 			expect.arrayContaining(['gameClient', 'admin', 'developer', 'moderator'])
@@ -817,7 +818,7 @@ describe('auth worker routes', () => {
 	})
 
 	// RecFlare Studio treats the role claim `betastudio` as permission to upload.
-	// It is stamped from the account's hasStudio flag on every mint path — password,
+	// It is stamped from the account's betastudio role on every mint path — password,
 	// refresh, and the Studio device grant — and a refresh after a revoke drops it. A
 	// token that kept the role for the rest of the day would leave a removed player
 	// uploading.
@@ -826,13 +827,13 @@ describe('auth worker routes', () => {
 		expect((await tokenFor(`account_id=9819&password=${LOGIN_PASSWORD}`)).role).not.toContain(
 			'screenshare'
 		)
-		await updateAccount(env.DB, 9819, { hasScreenshare: true })
+		await grantRole(env.DB, 9819, 'screenshare')
 		const granted = await tokenFor(`account_id=9819&password=${LOGIN_PASSWORD}`)
 		expect(granted.role).toContain('screenshare')
 		expect(await (await exports.default.fetch(`${ORIGIN}/role/screenshare/9819`)).json()).toBe(true)
 		const session = await postToken(`account_id=9819&password=${LOGIN_PASSWORD}`)
 		const sessionBody = session.json as { refresh_token: string }
-		await updateAccount(env.DB, 9819, { hasScreenshare: false })
+		await revokeRole(env.DB, 9819, 'screenshare')
 		const refresh = await exports.default.fetch(`${ORIGIN}/connect/token`, {
 			method: 'POST',
 			headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -852,7 +853,7 @@ describe('auth worker routes', () => {
 		)
 	})
 
-	test('POST /connect/token stamps betastudio only while the account has hasStudio', async () => {
+	test('POST /connect/token stamps betastudio only while the account holds the role', async () => {
 		// 9811/9812, not 9601–9605: those ids belong to the staff-login audit tests,
 		// which insert with OR IGNORE and then count `staff_login` rows.
 		await seedAccount(9811, 'StudioPlayer')
@@ -860,7 +861,7 @@ describe('auth worker routes', () => {
 			'betastudio'
 		)
 
-		await updateAccount(env.DB, 9811, { hasStudio: true })
+		await grantRole(env.DB, 9811, 'betastudio')
 		expect((await tokenFor(`account_id=9811&password=${LOGIN_PASSWORD}`)).role).toEqual([
 			'gameClient',
 			'betastudio',
@@ -873,12 +874,12 @@ describe('auth worker routes', () => {
 					accountId: 9812,
 					username: 'StudioStaff',
 					passwordHash: await hashPassword(LOGIN_PASSWORD),
-					isDeveloper: true,
-					isModerator: true,
-					hasStudio: true,
 				})
 			)
 			.run()
+		await grantRole(env.DB, 9812, 'developer')
+		await grantRole(env.DB, 9812, 'moderator')
+		await grantRole(env.DB, 9812, 'betastudio')
 		expect((await tokenFor(`account_id=9812&password=${LOGIN_PASSWORD}`)).role).toEqual([
 			'gameClient',
 			'developer',
@@ -918,8 +919,8 @@ describe('auth worker routes', () => {
 
 		// Revoke between issue and refresh. The refresh re-reads the account.
 		const login = await postToken(`account_id=9811&password=${LOGIN_PASSWORD}`)
-		await updateAccount(env.DB, 9811, { hasStudio: false })
-		await updateAccount(env.DB, 9812, { hasStudio: false })
+		await revokeRole(env.DB, 9811, 'betastudio')
+		await revokeRole(env.DB, 9812, 'betastudio')
 		const refreshed = await postToken(
 			`grant_type=refresh_token&refresh_token=${encodeURIComponent(login.json.refresh_token as string)}`
 		)
@@ -956,8 +957,8 @@ describe('auth worker routes', () => {
 			expect((await login(9813)).role).toEqual(['gameClient', 'betastudio'])
 			// A Discord link holding only other roles is not in the rollout.
 			expect((await login(9814)).role).not.toContain('betastudio')
-			// The account flag never moved: this is the var, not a grant written anywhere.
-			expect((await getAccount(env.DB, 9813))?.hasStudio).toBeUndefined()
+			// The account's own role never moved: this is the var, not a grant written anywhere.
+			expect(await getAccountRoles(env.DB, 9813)).toEqual([])
 
 			// The refresh grant re-resolves it, so ending the rollout drops the claim on the
 			// next refresh — the same path a revoked flag takes.
@@ -1051,23 +1052,23 @@ describe('auth worker routes', () => {
 		expect(payload.scope).not.toContain('rn.privilege')
 	})
 
-	test('POST /connect/token stamps the influencer role for an isInfluencer account', async () => {
+	test('POST /connect/token stamps the influencer role for an influencer account', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
 			.bind(
 				JSON.stringify({
 					accountId: 95,
 					username: 'InfluencerPlayer',
 					passwordHash: await hashPassword(LOGIN_PASSWORD),
-					isInfluencer: true,
 				})
 			)
 			.run()
+		await grantRole(env.DB, 95, 'influencer')
 		const payload = await tokenFor(`account_id=95&password=${LOGIN_PASSWORD}`)
 		expect(payload.role).toEqual(expect.arrayContaining(['gameClient', 'influencer']))
 		expect(payload.role).not.toContain('developer')
 
-		// Off the flag, off the token — no other flag implies it.
-		await updateAccount(env.DB, 95, { isInfluencer: false })
+		// Off the role, off the token — no other role implies it.
+		await revokeRole(env.DB, 95, 'influencer')
 		const revoked = await tokenFor(`account_id=95&password=${LOGIN_PASSWORD}`)
 		expect(revoked.role).not.toContain('influencer')
 	})
@@ -1508,9 +1509,9 @@ describe('auth worker routes', () => {
 			// A Steam link is not a Discord link — it carries no roles to hold.
 			await linkPlatformIdentity(env.DB, 9303, PlatformType.Steam, '76561198000009303')
 			// Staff, with no Discord link at all.
-			for (const [id, username, flag] of [
-				[9304, 'gate_developer', 'isDeveloper'],
-				[9305, 'gate_moderator', 'isModerator'],
+			for (const [id, username, role] of [
+				[9304, 'gate_developer', 'developer'],
+				[9305, 'gate_moderator', 'moderator'],
 			] as const) {
 				await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
 					.bind(
@@ -1518,10 +1519,10 @@ describe('auth worker routes', () => {
 							accountId: id,
 							username,
 							passwordHash: await hashPassword(LOGIN_PASSWORD),
-							[flag]: true,
 						})
 					)
 					.run()
+				await grantRole(env.DB, id, role)
 			}
 		})
 
@@ -1968,7 +1969,6 @@ describe('auth worker routes', () => {
 		})
 
 		test('the first identity linked becomes the account primary; later ones just link', async () => {
-
 			await seedPasswordAccount(7101, 'multiplatform')
 			const metaId = '27061366730205678'
 			await metaLogin(
@@ -2466,8 +2466,9 @@ describe('auth worker routes', () => {
 
 	test('GET /role/developer/:id returns a bare true when the account is flagged', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer', isDeveloper: true }))
+			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer' }))
 			.run()
+		await grantRole(env.DB, 4242, 'developer')
 		const res = await exports.default.fetch(`${ORIGIN}/role/developer/4242`)
 		expect(res.status).toBe(200)
 		expect(await res.json()).toBe(true)
@@ -2478,10 +2479,11 @@ describe('auth worker routes', () => {
 		expect(res.status).toBe(404)
 	})
 
-	test('GET /role/moderator/:id reflects the isModerator flag as a bare boolean', async () => {
+	test('GET /role/moderator/:id reflects the moderator role as a bare boolean', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4343, username: 'ModPlayer', isModerator: true }))
+			.bind(JSON.stringify({ accountId: 4343, username: 'ModPlayer' }))
 			.run()
+		await grantRole(env.DB, 4343, 'moderator')
 		const granted = await exports.default.fetch(`${ORIGIN}/role/moderator/4343`)
 		expect(await granted.json()).toBe(true)
 		// An account without the flag (42) is not a moderator.
@@ -2495,11 +2497,13 @@ describe('auth worker routes', () => {
 	// of ints — not the single lookup's boolean. Different question, different shape.
 	test('GET /role/developer?id= answers which of the players are developers', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer', isDeveloper: true }))
+			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer' }))
 			.run()
+		await grantRole(env.DB, 4242, 'developer')
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4244, username: 'DevPlayer2', isDeveloper: true }))
+			.bind(JSON.stringify({ accountId: 4244, username: 'DevPlayer2' }))
 			.run()
+		await grantRole(env.DB, 4244, 'developer')
 
 		// INTS, not strings, and not a boolean.
 		const one = await exports.default.fetch(`${ORIGIN}/role/developer?id=4242`)
@@ -2537,22 +2541,26 @@ describe('auth worker routes', () => {
 	// about one player out of the set.
 	test('GET /role/developer?id= reads every repeated id, not just the first', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer', isDeveloper: true }))
+			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer' }))
 			.run()
+		await grantRole(env.DB, 4242, 'developer')
 		const res = await exports.default.fetch(`${ORIGIN}/role/developer?id=42&id=4242`)
 		expect(await res.json()).toEqual([4242])
 	})
 
 	test('GET /role/moderator?id= includes developers and admins (the hierarchy)', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4343, username: 'ModPlayer', isModerator: true }))
+			.bind(JSON.stringify({ accountId: 4343, username: 'ModPlayer' }))
 			.run()
+		await grantRole(env.DB, 4343, 'moderator')
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer', isDeveloper: true }))
+			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer' }))
 			.run()
+		await grantRole(env.DB, 4242, 'developer')
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4240, username: 'AdminRolePlayer', isAdmin: true }))
+			.bind(JSON.stringify({ accountId: 4240, username: 'AdminRolePlayer' }))
 			.run()
+		await grantRole(env.DB, 4240, 'admin')
 		// admin ⊃ developer ⊃ moderator: a developer and an admin both read as moderators, in
 		// query order; a plain account (42) does not.
 		const res = await exports.default.fetch(
@@ -2563,22 +2571,25 @@ describe('auth worker routes', () => {
 
 	test('GET /role/* is hierarchy-aware: an admin reads as developer and moderator', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4240, username: 'AdminRolePlayer', isAdmin: true }))
+			.bind(JSON.stringify({ accountId: 4240, username: 'AdminRolePlayer' }))
 			.run()
+		await grantRole(env.DB, 4240, 'admin')
 		expect(await (await exports.default.fetch(`${ORIGIN}/role/admin/4240`)).json()).toBe(true)
 		expect(await (await exports.default.fetch(`${ORIGIN}/role/developer/4240`)).json()).toBe(true)
 		expect(await (await exports.default.fetch(`${ORIGIN}/role/moderator/4240`)).json()).toBe(true)
 		// A plain developer is not an admin.
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer', isDeveloper: true }))
+			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer' }))
 			.run()
+		await grantRole(env.DB, 4242, 'developer')
 		expect(await (await exports.default.fetch(`${ORIGIN}/role/admin/4242`)).json()).toBe(false)
 	})
 
 	test('GET /role/screenshare?id= filters on the staff screenshare grant', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4545, username: 'SharePlayer', hasScreenshare: true }))
+			.bind(JSON.stringify({ accountId: 4545, username: 'SharePlayer' }))
 			.run()
+		await grantRole(env.DB, 4545, 'screenshare')
 		const res = await exports.default.fetch(`${ORIGIN}/role/screenshare?id=42&id=4545&id=99999`)
 		expect(res.status).toBe(200)
 		expect(await res.json()).toEqual([4545])
@@ -2603,8 +2614,9 @@ describe('auth worker routes', () => {
 	// The single lookup keeps its own shape — the bulk form must not have changed it.
 	test('GET /role/developer/:id is still a bare boolean, not an array', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer', isDeveloper: true }))
+			.bind(JSON.stringify({ accountId: 4242, username: 'DevPlayer' }))
 			.run()
+		await grantRole(env.DB, 4242, 'developer')
 		expect(await (await exports.default.fetch(`${ORIGIN}/role/developer/4242`)).json()).toBe(true)
 		expect(await (await exports.default.fetch(`${ORIGIN}/role/developer/42`)).json()).toBe(false)
 		expect((await exports.default.fetch(`${ORIGIN}/role/developer/99999`)).status).toBe(404)
@@ -2675,7 +2687,7 @@ describe('auth worker routes', () => {
 		// Studio treats expires_in as seconds, same as the game client.
 		const devicePayload = decodePayload(signedIn.json.access_token as string)
 		expect(devicePayload.sub).toBe('42')
-		// Player42 has no hasStudio flag, so a Studio login is still Limited.
+		// Player42 has no betastudio role, so a Studio login is still Limited.
 		expect(devicePayload.role).not.toContain('betastudio')
 
 		const again = await postToken(
@@ -3075,8 +3087,12 @@ describe('staff login audit', () => {
 	}
 
 	/** Seed an account with the given flags and a known password. */
-	const seedAccount = async (accountId: number, data: Record<string, unknown>) =>
-		env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+	const seedAccount = async (
+		accountId: number,
+		data: Record<string, unknown>,
+		roles: string[] = []
+	) => {
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
 			.bind(
 				JSON.stringify({
 					accountId,
@@ -3086,9 +3102,11 @@ describe('staff login audit', () => {
 				})
 			)
 			.run()
+		for (const role of roles) await grantRole(env.DB, accountId, role)
+	}
 
-	test('a login by an isModerator account is recorded, with the context of the sign-in', async () => {
-		await seedAccount(9601, { username: 'AuditModPlayer', isModerator: true })
+	test('a login by a moderator account is recorded, with the context of the sign-in', async () => {
+		await seedAccount(9601, { username: 'AuditModPlayer' }, ['moderator'])
 		const res = await postToken(
 			`grant_type=password&account_id=9601&password=${LOGIN_PASSWORD}` +
 				'&device_id=dev-mod&device_class=2&ver=20230414',
@@ -3117,7 +3135,7 @@ describe('staff login audit', () => {
 	// Both flags on one account record both — the row says which powers the session carries,
 	// not merely that it carries some.
 	test('an account holding both flags records both roles', async () => {
-		await seedAccount(9602, { isDeveloper: true, isModerator: true })
+		await seedAccount(9602, {}, ['developer', 'moderator'])
 		expect((await postToken(`account_id=9602&password=${LOGIN_PASSWORD}`)).status).toBe(200)
 
 		const rows = await staffLogins(9602)
@@ -3140,7 +3158,7 @@ describe('staff login audit', () => {
 	// the actual sign-ins under hourly repeats saying nothing new about who came in or from
 	// where — so the login is recorded once, and the refreshes after it are not.
 	test('a refresh_token grant is not a login and is not recorded', async () => {
-		await seedAccount(9604, { isDeveloper: true })
+		await seedAccount(9604, {}, ['developer'])
 		const first = await postToken(`account_id=9604&password=${LOGIN_PASSWORD}`)
 		expect(first.status).toBe(200)
 		expect(await staffLogins(9604)).toHaveLength(1)
@@ -3152,18 +3170,14 @@ describe('staff login audit', () => {
 		expect(await staffLogins(9604)).toHaveLength(1)
 	})
 
-	// The flag is read at LOGIN, exactly as `rn.plus` and the token's `role` claim are, so
+	// The role is read at LOGIN, exactly as `rn.plus` and the token's `role` claim are, so
 	// granting the role starts the trail at their next sign-in rather than retroactively.
 	test('an account granted the role starts being recorded on its next login', async () => {
 		await seedAccount(9605, {})
 		expect((await postToken(`account_id=9605&password=${LOGIN_PASSWORD}`)).status).toBe(200)
 		expect(await staffLogins(9605)).toHaveLength(0)
 
-		await env.DB.prepare(
-			`UPDATE account SET data = json_set(data, '$.isModerator', json('true')) WHERE account_id = ?1`
-		)
-			.bind(9605)
-			.run()
+		await grantRole(env.DB, 9605, 'moderator')
 
 		expect((await postToken(`account_id=9605&password=${LOGIN_PASSWORD}`)).status).toBe(200)
 		expect(await staffLogins(9605)).toHaveLength(1)

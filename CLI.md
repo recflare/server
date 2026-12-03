@@ -41,7 +41,7 @@ bun runx admin clear-password --username alice
 
 ### `grant-developer` / `grant-moderator` — grant or revoke a role
 
-Both are off by default; only these commands set them. A granted role backs its
+Both are off by default. A role is a row in `account_role`; a granted role backs its
 `GET /role/<role>/:id` lookup **and** rides in the login token's `role` claim, so it
 takes effect on the account's next login or token refresh.
 
@@ -51,10 +51,18 @@ bun runx admin grant-developer --account 1 --revoke
 bun runx admin grant-moderator --username alice --remote
 ```
 
+### `grant-role` — grant or revoke any role by name
+
+For a role in the `role` table that has no command of its own.
+
+```sh
+bun runx admin grant-role influencer --account 1
+bun runx admin grant-role influencer --account 1 --revoke --remote
+```
+
 ### `grant-studio` — grant or revoke Rec Room Studio upload access
 
-Sets the account's `hasStudio` flag, which `auth` stamps into the token as the
-`betastudio` role — the claim RecFlare Studio reads as permission to upload. Staff
+Grants the account the `betastudio` role, which `auth` stamps into the token — the claim RecFlare Studio reads as permission to upload. Staff
 normally manage this from the website (`/settings/recroomstudio`); this is the
 operator's way in. Takes effect on the player's next Studio sign-in or refresh. To open
 Studio to a whole Discord role instead, name it in `RECFLARE_STUDIO_ROLLOUT` (`.env`).

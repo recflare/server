@@ -32,7 +32,7 @@ import type { App } from './context'
  * 2 Android; main at version 5, material at 6), an `avatar_studio_save` pointing at them,
  * and the published `CurrentSaves` entry on the item. The game cannot tell it from a build.
  *
- * Who may use it is the same as who may author in Studio: `hasStudio` (or the rollout
+ * Who may use it is the same as who may author in Studio: the `betastudio` role (or the rollout
  * role) AND the avatar access bit for the slot — `developer` too for the two slots api's
  * Studio route reserves to developers. Items are PUBLISHED on upload, as the operator chose;
  * nothing here reviews a bundle, so the only gate is the access list.

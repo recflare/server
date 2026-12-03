@@ -4,6 +4,7 @@ import { useWorkersLogger } from 'workers-tagged-logger'
 import { z } from 'zod'
 
 import {
+	accountHasRole,
 	beginEmailCode,
 	cancelEmailCode,
 	completeEmailCode,
@@ -12,10 +13,13 @@ import {
 	createAccount,
 	EMAIL_CODE_TTL_SECONDS,
 	emailSender,
+	expandRoles,
+	filterRoleHolders,
 	GAME_VERSION,
 	getAccount,
 	getAccountByEmail,
 	getAccountByUsername,
+	getAccountRoles,
 	getAccountsByIds,
 	getPasswordHash,
 	getRoomById,
@@ -31,6 +35,7 @@ import {
 	setLoginContext,
 	setPasswordHash,
 	setPresence,
+	sortRoles,
 	subRoomDataBlob,
 	supportedGameBuilds,
 	takeRateLimit,
@@ -92,7 +97,6 @@ import {
 	getLinksForIdentity,
 	getLinksForPlatformId,
 	getLinksForPlatformIdentity,
-	hasStudioAccess,
 	isPlatformIdentityLinked,
 	linkPlatformIdentity,
 	parseRoleIdList,
@@ -306,8 +310,8 @@ const UNSUPPORTED_BUILD_DESCRIPTION =
 const rolloutRoleIds = parseRoleIdList
 
 /**
- * Whether an account may sign in on a rollout-gated build. STAFF — a developer or moderator
- * flag on the account, the same two `staff_login` audits — always may, configured roles or
+ * Whether an account may sign in on a rollout-gated build. STAFF — an account holding a staff
+ * role, the same ones `staff_login` audits — always may, configured roles or
  * not: they are who tests a build before it reaches supporters, so a closed gate stays open
  * to them. Anyone else needs a Discord link (platform 101, written by the website's benefits
  * claim and refreshed by `www`'s daily sweep) recording at least one of the configured
@@ -322,8 +326,8 @@ async function accountMayUseRolloutBuild(
 	accountId: number,
 	roleIds: readonly string[]
 ): Promise<boolean> {
-	const account = await getAccount(db, accountId)
-	if (account && (holdsRole(account, 'developer') || holdsRole(account, 'moderator'))) return true
+	// `moderator` is the floor of the staff hierarchy, so this admits developers and admins too.
+	if (await accountHasRole(db, accountId, 'moderator')) return true
 	return accountHoldsDiscordRole(db, accountId, roleIds)
 }
 
@@ -397,27 +401,6 @@ async function authedId(c: Context<App>): Promise<number | null> {
 }
 
 /**
- * Whether one account row holds a role, HIERARCHY-AWARE so a lookup agrees with the token the
- * account would mint (see `accountRoles`): an admin reads as a developer and a moderator, a
- * developer reads as a moderator. Absent/false all mean no role.
- */
-function holdsRole(
-	account: Account,
-	role: 'admin' | 'developer' | 'moderator' | 'screenshare'
-): boolean {
-	switch (role) {
-		case 'screenshare':
-			return account.hasScreenshare === true
-		case 'admin':
-			return account.isAdmin === true
-		case 'developer':
-			return account.isAdmin === true || account.isDeveloper === true
-		case 'moderator':
-			return account.isAdmin === true || account.isDeveloper === true || account.isModerator === true
-	}
-}
-
-/**
  * The ONE-player lookup (`/role/{role}/{id}`): a BARE JSON boolean — the client reads the body
  * as a bool, not as an object — or an empty 404 for a player this server has no account for,
  * mirroring the reference API. An id that is not a number is answered as unknown (404) rather
@@ -432,7 +415,7 @@ async function roleAnswer(
 	const accountId = Number.parseInt(id, 10)
 	const account = Number.isNaN(accountId) ? null : await getAccount(c.env.DB, accountId)
 	if (!account) return c.body(null, 404)
-	return c.json(holdsRole(account, role))
+	return c.json(await accountHasRole(c.env.DB, accountId, role))
 }
 
 /**
@@ -445,8 +428,8 @@ async function roleAnswer(
  * question "which of these are developers" has the answer "none of them", not "no such thing".
  *
  * Answered in the order the query asked, de-duplicated, so a caller can read the result
- * against its own list. One round trip however many ids are named: `getAccountsByIds` splits
- * the read across statements when it exceeds D1's bound-parameter limit.
+ * against its own list. `filterRoleHolders` reads `account_role` alone — no account blobs —
+ * and splits the read across statements when it exceeds D1's bound-parameter limit.
  */
 async function roleFilterAnswer(
 	c: Context<App>,
@@ -466,45 +449,54 @@ async function roleFilterAnswer(
 	logger.info(`${role} role filter`, { asked: asked.length, ids: ids.length })
 	if (ids.length === 0) return c.json([])
 
-	const accounts = await getAccountsByIds(c.env.DB, ids)
-	const holders = new Set(accounts.filter((a) => holdsRole(a, role)).map((a) => a.accountId))
+	const holders = new Set(await filterRoleHolders(c.env.DB, role, ids))
 	return c.json(ids.filter((id) => holders.has(id)))
 }
 
 /**
  * The role names beyond `gameClient` for an account's token `role` claim. Base roles
- * (gameClient) are added by generateToken. `screenshare` requires an explicit staff
- * grant via `hasScreenshare`. The other roles come from account flags and Studio access.
+ * (gameClient) are added by generateToken.
  *
- * `betastudio` rides on `studio` — the account's Studio access as `hasStudioAccess`
- * resolves it: the `hasStudio` flag staff set from the website, OR a Discord link holding
- * a role in the `STUDIO_ROLLOUT` var — and developer does not imply it. RecFlare Studio
- * treats that exact claim as Full access, which is what lets the editor upload. The
- * caller resolves it (it costs a link read) so this stays a pure projection of the
- * account. `influencer` rides on `isInfluencer` (`runx admin grant-influencer`) and lives
- * only in the token — no `/role/*` lookup answers it. Order is stable so tokens are
- * deterministic: screenshare, admin, developer, moderator, junior, betastudio, then influencer.
+ * They are the account's rows in `account_role` (`@repo/domain`'s roles-db), widened by the
+ * staff hierarchy so a token carries the full set it is entitled to: admin ⊃ developer ⊃
+ * moderator (see `@repo/jwt`'s RBAC policy). This is why every `developer` gate works for an
+ * admin, and why a developer also carries `moderator`. A role added to the `role` table and
+ * granted to an account rides here under its name with no change to this code.
+ *
+ * Two roles are not (only) rows:
+ *  - `junior` is the account's `isJunior` property, which the account DTO also carries.
+ *  - `betastudio` is ALSO conferred by a Discord link holding a role in the `STUDIO_ROLLOUT`
+ *    var — the two grants `hasStudioAccess` describes, asked here off the one role read so
+ *    an account that holds the role costs no link read. Developer does not imply it.
+ *    RecFlare Studio treats that exact claim as Full access, which is what lets the editor
+ *    upload.
+ *
+ * Order is stable so tokens are deterministic: screenshare, admin, developer, moderator,
+ * junior, betastudio, influencer, then any other role by name.
  */
-function accountRoles(
-	account: Pick<
-		Account,
-		'isAdmin' | 'isDeveloper' | 'isModerator' | 'isJunior' | 'isInfluencer' | 'hasScreenshare'
-	> | null,
-	studio: boolean
-): string[] {
-	const roles: string[] = account?.hasScreenshare === true ? ['screenshare'] : []
-	if (!account) return roles
-	// Staff hierarchy, emitted as every inherited role so a token carries the full set it is
-	// entitled to: admin ⊃ developer ⊃ moderator (see `@repo/jwt`'s RBAC policy). This is why
-	// every existing `developer` gate keeps working for an admin, and why a developer now also
-	// carries `moderator`.
-	if (account.isAdmin) roles.push('admin')
-	if (account.isAdmin || account.isDeveloper) roles.push('developer')
-	if (account.isAdmin || account.isDeveloper || account.isModerator) roles.push('moderator')
+const TOKEN_ROLE_ORDER = [
+	'screenshare',
+	'admin',
+	'developer',
+	'moderator',
+	'junior',
+	'betastudio',
+	'influencer',
+]
+async function tokenRoles(
+	env: App['Bindings'],
+	account: Pick<Account, 'accountId' | 'isJunior'> | null
+): Promise<string[]> {
+	if (!account) return []
+	const roles = expandRoles(await getAccountRoles(env.DB, account.accountId))
 	if (account.isJunior) roles.push('junior')
-	if (studio) roles.push('betastudio')
-	if (account.isInfluencer) roles.push('influencer')
-	return roles
+	if (
+		!roles.includes('betastudio') &&
+		(await accountHoldsDiscordRole(env.DB, account.accountId, parseRoleIdList(env.STUDIO_ROLLOUT)))
+	) {
+		roles.push('betastudio')
+	}
+	return sortRoles(roles, TOKEN_ROLE_ORDER)
 }
 
 /**
@@ -755,12 +747,13 @@ async function issueSession(
 	const roleAccount = await getAccount(c.env.DB, accountId)
 	if (!roleAccount) return oauthError(c, 'invalid_grant', 'account no longer exists')
 
+	const roles = await tokenRoles(c.env, roleAccount)
 	const accessToken = await generateToken(
 		String(accountId),
 		roleAccount.platformId ?? '',
 		accountPlatform(roleAccount),
 		jwtSecret,
-		accountRoles(roleAccount, await hasStudioAccess(c.env.DB, roleAccount, c.env.STUDIO_ROLLOUT)),
+		roles,
 		accountPrivileges(roleAccount),
 		GAME_VERSION,
 		roleAccount.hasPlus === true
@@ -770,7 +763,7 @@ async function issueSession(
 	await setLoginContext(c.env.DB, accountId, { ip: clientIp })
 	await recordAccountIp(c.env.DB, accountId, clientIp, { country: requestCountry(c.req.raw) })
 
-	const staffRoles = STAFF_ROLES.filter((role) => holdsRole(roleAccount, role))
+	const staffRoles = STAFF_ROLES.filter((role) => roles.includes(role))
 	if (staffRoles.length > 0) {
 		try {
 			await writeAuditLog(c.env.DB, {
@@ -1393,7 +1386,7 @@ const app = new Hono<App>()
 				'powers refresh on every login and every refresh grant. `junior` rides along for an',
 				'account flagged `isJunior`. `screenshare` requires a staff grant on the Studio Access',
 				'page. `betastudio` is stamped',
-				'from the account’s `hasStudio` flag (staff set it on the website) or from a Discord',
+				'from the account’s `betastudio` role (staff grant it on the website) or from a Discord',
 				'link holding a role in the `STUDIO_ROLLOUT` var. RecFlare Studio',
 				'treats that claim as permission to upload; `developer` does not confer it. A junior',
 				'also carries',
@@ -2000,15 +1993,13 @@ const app = new Hono<App>()
 				platform = accountPlatform(roleAccount)
 				platformId = roleAccount.platformId ?? ''
 			}
+			const roles = await tokenRoles(c.env, roleAccount)
 			const accessToken = await generateToken(
 				accountId,
 				platformId,
 				platform,
 				jwtSecret,
-				accountRoles(
-					roleAccount,
-					await hasStudioAccess(c.env.DB, roleAccount, c.env.STUDIO_ROLLOUT)
-				),
+				roles,
 				accountPrivileges(roleAccount),
 				version,
 				// Rec Room Plus, off the same account read as the roles above — `econ` decides the
@@ -2048,9 +2039,7 @@ const app = new Hono<App>()
 			// a staffer's successful sign-in into a 500. It leaves a loud line in the worker log
 			// instead — the one thing a gap in an audit trail should never do quietly.
 			const staffRoles =
-				roleAccount && grantType !== 'refresh_token'
-					? STAFF_ROLES.filter((role) => holdsRole(roleAccount, role))
-					: []
+				grantType !== 'refresh_token' ? STAFF_ROLES.filter((role) => roles.includes(role)) : []
 			if (staffRoles.length > 0) {
 				try {
 					await writeAuditLog(c.env.DB, {
@@ -2591,8 +2580,8 @@ const app = new Hono<App>()
 	// Developer role lookup. Returns a bare JSON boolean (the client reads the body as
 	// a bool), and 404s for an unknown player — mirroring the reference API. The role
 	// is off by default and only an operator grants it (via `runx admin grant-developer`,
-	// which sets the account's isDeveloper flag); it also rides in the token's `role`
-	// claim (see accountRoles).
+	// which grants the account the `developer` role); it also rides in the token's `role`
+	// claim (see tokenRoles).
 	.get('/role/developer/:id', describeRoute(roleLookup('developer')), (c) =>
 		roleAnswer(c, 'developer', c.req.param('id'))
 	)
