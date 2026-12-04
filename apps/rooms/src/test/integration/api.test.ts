@@ -8259,6 +8259,56 @@ describe('Studio room management contracts', () => {
 		await update('ageRating=2&supportsWalkVR=True', '1')
 	})
 
+	it('accepts game enum names and Studio numeric age ratings with locomotion changes', async () => {
+		const update = async (ageRating: string, enabled: boolean) =>
+			SELF.fetch(`${ORIGIN}/rooms/2/v2/restrictions`, {
+				method: 'PUT',
+				headers: await bearer('1'),
+				body: new URLSearchParams({
+					ageRating,
+					supportsScreens: String(enabled),
+					supportsWalkVR: String(enabled),
+					supportsTeleportVR: String(enabled),
+				}),
+			})
+		for (const [name, rating] of [
+			['None', 0],
+			['AllAges', 1],
+			['Age13Plus', 2],
+		] as const) {
+			for (const age of [name, String(rating)]) {
+				for (const enabled of [false, true]) {
+					const result = await update(age, enabled)
+					expect(result.status).toBe(200)
+					expect(await result.json()).toMatchObject({
+						Success: true,
+						Error: null,
+						Value: {
+							AgeRating: rating,
+							SupportsScreens: enabled,
+							SupportsWalkVR: enabled,
+							SupportsTeleportVR: enabled,
+						},
+					})
+				}
+			}
+		}
+		for (const invalid of ['', '99', 'allages', 'Unknown', 'toString', '__proto__']) {
+			expect(await (await update(invalid, false)).json()).toEqual({
+				Success: false,
+				Error: 'Invalid age rating.',
+				Value: null,
+			})
+		}
+		const saved = await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1') })
+		expect(await saved.json()).toMatchObject({
+			AgeRating: 2,
+			SupportsScreens: true,
+			SupportsWalkVR: true,
+			SupportsTeleportVR: true,
+		})
+	})
+
 	it('does not advertise an archived baked asset as editable source', async () => {
 		const id = '11111111-2222-4333-8444-555555555555'
 		await seedRoomWithSubRooms(env.DB, {
