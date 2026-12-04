@@ -2580,6 +2580,82 @@ describe('econ endpoints', () => {
 			}
 		})
 
+		test('gameplay currency awards allow ordinary players only within their live instance', async () => {
+			const coin = (await envOf(await create(body, await plusBearer('1')))).Value!
+			const now = Math.floor(Date.now() / 1000)
+			const present = async (
+				id: number,
+				roomId: number,
+				instanceId: number,
+				expiresAt = now + 900
+			) => {
+				await env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+					.bind(
+						JSON.stringify({
+							accountId: id,
+							expiresAt,
+							roomInstance: { roomId, roomInstanceId: instanceId, subRoomId: roomId },
+						})
+					)
+					.run()
+			}
+			const award = async (recipients: number[]) => {
+				const res = await exports.default.fetch(
+					`${ORIGIN}/api/roomcurrencies/v1/awardCurrency/bulk`,
+					{
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json', ...(await bearer('991')) },
+						body: JSON.stringify(
+							recipients.map((RecipientId) => ({
+								CurrencyId: coin.CurrencyId,
+								RecipientId,
+								Amount: 5,
+							}))
+						),
+					}
+				)
+				expect(res.status).toBe(200)
+				return (await res.json()) as Array<{
+					Success: boolean
+					Error: string | null
+					Response: { Balance: number } | null
+				}>
+			}
+			try {
+				await present(991, 2511, 1002511)
+				await present(992, 2511, 1002511)
+				await present(993, 2511, 2002511)
+				await present(994, 9999, 1002511)
+				await present(995, 2511, 1002511, now - 1)
+				const mixed = await award([991, 992, 993, 994, 995, 996])
+				expect(mixed.map((r) => r.Success)).toEqual([true, true, false, false, false, false])
+				expect(
+					mixed.slice(2).every((r) => r.Error === 'Not permitted' && r.Response === null)
+				).toBe(true)
+				expect(mixed[0].Response?.Balance).toBe(5)
+				expect(mixed[1].Response?.Balance).toBe(5)
+				for (const [roomId, instanceId, expiry] of [
+					[9999, 1002511, now + 900],
+					[2511, 1002511, now - 1],
+					[2511, 0, now + 900],
+				]) {
+					await present(991, roomId, instanceId, expiry)
+					expect((await award([992]))[0].Success).toBe(false)
+				}
+				const balances = await env.DB.prepare(
+					'SELECT player_id, amount FROM room_balance WHERE currency_id = ?1 AND player_id >= 991 ORDER BY player_id'
+				)
+					.bind(coin.CurrencyId)
+					.all()
+				expect(balances.results).toEqual([
+					{ player_id: 991, amount: 5 },
+					{ player_id: 992, amount: 5 },
+				])
+			} finally {
+				await env.DB.prepare('DELETE FROM presence WHERE account_id BETWEEN 991 AND 996').run()
+			}
+		})
+
 		test('POST awardCurrency/bulk floors at zero and ignores the Limit', async () => {
 			// `Limit` is the most the room may award PER DAY — a faucet rate, not a ceiling on
 			// holdings — and nothing tracks a day's awards yet, so it must not bound a balance.
