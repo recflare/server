@@ -199,6 +199,77 @@ export async function listUnityAssetBuilds(
 	return pages.flatMap((page) => page.results).map(toUnityAssetBuild)
 }
 
+/** How long {@link listUnityAssetBuildsCached} keeps an answer, in seconds. */
+export const UNITY_ASSET_BUILDS_CACHE_TTL = 600
+
+/**
+ * The Cache API cache {@link listUnityAssetBuildsCached} uses. Mutable for tests only: they
+ * reuse fixed asset GUIDs with different rows, which production never does, and workerd
+ * implements no `caches.delete`, so a test starts from an empty cache by naming a new one.
+ */
+export const unityAssetBuildsCache = { name: 'unity-asset-builds' }
+
+/**
+ * {@link listUnityAssetBuilds} through the Cache API — the read every `GET /rooms/:id` makes
+ * for a Studio room's bundles, which for a busy room with a hundred-plus exports (IM.STARVING:
+ * 123 ids, two statements, ~400 rows) was D1's single largest consumer.
+ *
+ * Keyed on the exact id set asked about, NOT on the room. The Cache API is per datacenter, so
+ * a delete when the room saves would clear only the one that served the save; keyed on the
+ * ids, a save that publishes a new build (a new `UnityAssetId`, new exports) asks for a new
+ * key everywhere at once, and the old entry simply ages out.
+ *
+ * What the key cannot see is a build landing for ids already asked about: a cloud build
+ * writes its rows AFTER the save, one statement each (apps/studio/src/cloud-builds.ts). So an
+ * answer is cached only when EVERY id came back with at least one row — a build still
+ * publishing, or an id with no build at all, is read from D1 every time, exactly as before.
+ * A rebuild that overwrites an existing id's filename is the one case served stale, for at
+ * most {@link UNITY_ASSET_BUILDS_CACHE_TTL}.
+ *
+ * Without a Cache API (outside a Worker), or when it fails, this is the plain read.
+ */
+export async function listUnityAssetBuildsCached(
+	db: D1Database,
+	unityAssetIds: string[]
+): Promise<UnityAssetBuild[]> {
+	const ids = [
+		...new Set(unityAssetIds.filter((id) => id !== '').map((id) => id.toLowerCase())),
+	].sort()
+	if (ids.length === 0) return []
+	const cache =
+		typeof caches === 'undefined' ? null : await caches.open(unityAssetBuildsCache.name)
+	if (cache === null) return listUnityAssetBuilds(db, ids)
+
+	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ids.join(',')))
+	const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
+	const key = new Request(`https://unity-asset-builds.recflare.internal/v1/${hex}`)
+	try {
+		const hit = await cache.match(key)
+		if (hit) return (await hit.json()) as UnityAssetBuild[]
+	} catch {
+		// A cache that can't answer is a miss.
+	}
+
+	const builds = await listUnityAssetBuilds(db, ids)
+	const found = new Set(builds.map((build) => build.UnityAssetId.toLowerCase()))
+	if (ids.every((id) => found.has(id))) {
+		try {
+			await cache.put(
+				key,
+				new Response(JSON.stringify(builds), {
+					headers: {
+						'Content-Type': 'application/json',
+						'Cache-Control': `max-age=${UNITY_ASSET_BUILDS_CACHE_TTL}`,
+					},
+				})
+			)
+		} catch {
+			// Failing to cache costs the next caller a D1 read, nothing more.
+		}
+	}
+	return builds
+}
+
 /**
  * The main bundles among `builds` as a save lists them: Windows then Android, the client's
  * five-key DTO. Stripped bundles are left off — see {@link UnityAssetKind}.

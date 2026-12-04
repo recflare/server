@@ -26,7 +26,7 @@ import { countPlayersByRoom } from './presence-db'
 import { activeBoostsSql, ROOM_BOOST_SCHEMA_DDL } from './room-boosts-db'
 import { resyncInstanceCapacity } from './room-instance-db'
 import { isStudioBundleFilename } from './studio-unity-assets'
-import { bakedUnityAssets, listUnityAssetBuilds } from './unity-assets-db'
+import { bakedUnityAssets, listUnityAssetBuildsCached } from './unity-assets-db'
 
 import type { UnityAssetBuild } from './unity-assets-db'
 
@@ -2791,7 +2791,7 @@ export async function attachStudioUnityAssets(
 			: []
 	const ids = [...new Set(saves.flatMap((save) => [...assetIds(save), ...referencedIds(save)]))]
 	if (ids.length === 0) return
-	const builds = (await listUnityAssetBuilds(db, ids)).filter((build) =>
+	const builds = (await listUnityAssetBuildsCached(db, ids)).filter((build) =>
 		isStudioBundleFilename(build.Filename)
 	)
 	// Rows come back with the id lowercased; a save may spell its GUID either way.

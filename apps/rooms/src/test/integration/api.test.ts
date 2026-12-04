@@ -6,7 +6,7 @@ import {
 	SELF,
 	waitOnExecutionContext,
 } from 'cloudflare:test'
-import { beforeAll, describe, expect, it } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import {
 	answerRoomRoleInvite,
@@ -40,6 +40,7 @@ import {
 	STUDIO_CLOUD_BUILD_SCHEMA_DDL,
 	SUBROOM_SCHEMA_DDL,
 	UNITY_ASSET_SCHEMA_DDL,
+	unityAssetBuildsCache,
 } from '@repo/domain'
 
 import { SCHEMA_DDL as CUSTOM_AVATAR_ITEM_SCHEMA_DDL } from '../../../../api/src/custom-avatar-items-db'
@@ -181,6 +182,13 @@ beforeAll(async () => {
 	await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
 		.bind(JSON.stringify({ accountId: 999, username: 'Dormer' }))
 		.run()
+})
+
+// The room read caches Studio bundle lookups per id set (listUnityAssetBuildsCached). Tests
+// reuse fixed asset GUIDs with different rows, which production never does, so each test
+// starts from an empty cache (workerd has no caches.delete, so it names a fresh one).
+beforeEach(() => {
+	unityAssetBuildsCache.name = `unity-asset-builds-${crypto.randomUUID()}`
 })
 
 describe('rooms endpoints', () => {
