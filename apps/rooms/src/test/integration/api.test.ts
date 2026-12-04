@@ -1918,7 +1918,9 @@ describe('rooms endpoints', () => {
 	it('GET /rooms/:id/similar ignores system tags on both sides', async () => {
 		for (const RoomId of [97_101, 97_102, 97_103, 97_104, 97_105]) {
 			await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
-				.bind(JSON.stringify({ RoomId, Name: `Sim${RoomId}`, CreatorAccountId: 9710, Accessibility: 1 }))
+				.bind(
+					JSON.stringify({ RoomId, Name: `Sim${RoomId}`, CreatorAccountId: 9710, Accessibility: 1 })
+				)
 				.run()
 		}
 		await env.DB.prepare(
@@ -1931,7 +1933,10 @@ describe('rooms endpoints', () => {
 		).run()
 		const similar = async (id: number) => {
 			const res = await SELF.fetch(`${ORIGIN}/rooms/${id}/similar`)
-			const body = (await res.json()) as { Results: Array<{ RoomId: number }>; TotalResults: number }
+			const body = (await res.json()) as {
+				Results: Array<{ RoomId: number }>
+				TotalResults: number
+			}
 			return { ids: body.Results.map((r) => r.RoomId), total: body.TotalResults }
 		}
 
@@ -2455,9 +2460,8 @@ describe('rooms endpoints', () => {
 		expect(interactions!.n).toBe(0)
 	})
 
-	it('DELETE /rooms/:id also lets staff through — the website’s takedown — but only there', async () => {
-		// Somebody else's room. A developer token may delete it (a moderator's may not); the same token
-		// may NOT rename it, which is what a misapplied check once allowed.
+	it('developers can rename and delete another owner room', async () => {
+		// A developer may rename or delete another owner's room.
 		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
 			.bind(
 				JSON.stringify({
@@ -2475,12 +2479,52 @@ describe('rooms endpoints', () => {
 		const roomExists = async () =>
 			(await env.DB.prepare('SELECT 1 FROM room WHERE room_id = 9501').first()) !== null
 
+		await env.RECFLARE_NOTIFICATIONS_HUB.getByName('global').fetch('http://do/all', {
+			method: 'DELETE',
+		})
 		const rename = await SELF.fetch(`${ORIGIN}/rooms/9501/name`, {
 			method: 'PUT',
 			headers: { ...staff, 'content-type': 'application/x-www-form-urlencoded' },
 			body: 'name=Renamed',
 		})
-		expect(await bodyOf(rename)).toMatchObject({ Success: false, ErrorId: 'Rooms.NotOwner' })
+		expect(await bodyOf(rename)).toMatchObject({ Success: true })
+		const renameAudit = await env.DB.prepare(
+			"SELECT player_id, data FROM audit_log WHERE action = 'room_name' ORDER BY audit_log_id DESC LIMIT 1"
+		).first<{ player_id: number; data: string }>()
+		expect(renameAudit?.player_id).toBe(999)
+		expect(JSON.parse(renameAudit!.data)).toMatchObject({
+			roomId: 9501,
+			from: 'TakeMeDown',
+			to: 'Renamed',
+		})
+		const renamed = await env.DB.prepare('SELECT data FROM room WHERE room_id = 9501').first<{
+			data: string
+		}>()
+		expect(JSON.parse(renamed!.data).Name).toBe('Renamed')
+		const notice = await env.DB.prepare(
+			'SELECT notification_id, from_player_id, to_player_id, type, data, room_id FROM notification WHERE room_id = 9501 AND type = 64'
+		).first<{ notification_id: number; data: string }>()
+		expect(notice).toMatchObject({
+			from_player_id: 1,
+			to_player_id: 1,
+			type: 64,
+			room_id: 9501,
+			data: 'Staff changed your room name from ^TakeMeDown to ^Renamed.',
+		})
+		const frames = (await (
+			await env.RECFLARE_NOTIFICATIONS_HUB.getByName('global').fetch('http://do/all')
+		).json()) as unknown[]
+		expect(frames).toContainEqual(
+			expect.objectContaining({
+				playerId: 1,
+				notificationType: 2,
+				data: expect.objectContaining({
+					Id: notice!.notification_id,
+					Type: 64,
+					Data: notice!.data,
+				}),
+			})
+		)
 
 		// A plain player is refused; the developer gets through.
 		const del = async (headers: Record<string, string>, roomId = 9501) =>
@@ -2526,7 +2570,7 @@ describe('rooms endpoints', () => {
 		expect(audit[0].player_id).toBe(999)
 		expect(JSON.parse(audit[0].data)).toEqual({
 			roomId: 9501,
-			name: 'TakeMeDown',
+			name: 'Renamed',
 			creatorAccountId: 1,
 			accessibility: 1,
 		})
@@ -8694,7 +8738,11 @@ describe('room boosts', () => {
 					body,
 				})
 			).json()
-		expect(await counts('id=900&id=901&id=902&id=abc&id=900')).toEqual({ '900': 3, '901': 1, '902': 0 })
+		expect(await counts('id=900&id=901&id=902&id=abc&id=900')).toEqual({
+			'900': 3,
+			'901': 1,
+			'902': 0,
+		})
 		expect(await counts('')).toEqual({})
 		expect(await counts('id=900', 99999999)).toEqual({ '900': 0 })
 

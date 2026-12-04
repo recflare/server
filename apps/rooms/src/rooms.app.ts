@@ -2706,7 +2706,7 @@ const app = new Hono<App>()
 			tags: ['Room settings'],
 			summary: 'Rename a room',
 			description: [
-				'Owner or co-owner. The new name must be non-empty and not already taken by another room',
+				'Owner, co-owner or staff (audited). The new name must be non-empty and not already taken by another room',
 				'(names are compared case-insensitively). Rejections are HTTP 200 with',
 				'`Success: false`.',
 				'',
@@ -2734,7 +2734,8 @@ const app = new Hono<App>()
 					Error: 'This room does not exist!',
 				})
 			}
-			if (!canManageRoom(room, accountId)) {
+			const isManager = canManageRoom(room, accountId)
+			if (!isManager && !(await isStaff(c))) {
 				return roomResult(c, {
 					Success: false,
 					ErrorId: 'Rooms.NotOwner',
@@ -2769,10 +2770,37 @@ const app = new Hono<App>()
 			}
 
 			await setRoomName(c.env.DB, roomId, name)
+			if (!isManager) {
+				await auditStaffRoomEdit(c, accountId, 'room_name', room, { from: room.Name, to: name })
+				if (name !== room.Name && typeof room.CreatorAccountId === 'number') {
+					try {
+						const message = await createNotification(c.env.DB, {
+							FromPlayerId: 1,
+							ToPlayerId: room.CreatorAccountId,
+							Type: MessageType.RoomModerationCompleted,
+							Data: `Staff changed your room name from ^${room.Name} to ^${name}.`,
+							RoomId: roomId,
+						})
+						await c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayer(
+							room.CreatorAccountId,
+							NotificationType.MessageReceived,
+							{ ...message }
+						)
+					} catch (err) {
+						logger.error('failed to notify room owner of staff rename', {
+							roomId,
+							error: err instanceof Error ? err.message : String(err),
+						})
+					}
+				}
+			}
 			// The rename answers a bare `{ Success }` with no room in it, so the client has
 			// nothing to re-render from and kept showing the old name until the push arrived.
 			// Built from the room already in hand rather than re-read, like the image route's.
 			await pushRoomUpdate(c, accountId, { ...room, Name: name })
+			if (typeof room.CreatorAccountId === 'number' && room.CreatorAccountId !== accountId) {
+				await pushRoomUpdate(c, room.CreatorAccountId, { ...room, Name: name })
+			}
 			return roomResult(c, { Success: true })
 		}
 	)
