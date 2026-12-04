@@ -53,7 +53,12 @@ async function allowed(c: Context<App>, accountId: number, slot: number) {
 	)
 }
 async function manages(c: Context<App>, actor: number, owner: number) {
-	return owner === actor || (owner === 1 && (await authedRoles(c))?.includes('artteam'))
+	const roles = await authedRoles(c)
+	return (
+		owner === actor ||
+		(owner === 1 && roles?.includes('artteam')) ||
+		(await can(roles, PERMISSIONS.AVATAR_ITEMS_MANAGE))
+	)
 }
 const safeName = (value: unknown): value is string =>
 	typeof value === 'string' &&
