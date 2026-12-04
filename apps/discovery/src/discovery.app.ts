@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { describeRoute, openAPIRouteHandler } from 'hono-openapi'
 import { useWorkersLogger } from 'workers-tagged-logger'
 
-import { isCuratedRowSlug } from '@repo/domain'
+import { isCuratedRowSlug, withDatabase } from '@repo/domain'
 import { withCleanSpec, withNotFound, withOnError } from '@repo/hono-helpers'
 
 import { applyCuratedRowDisplays } from './curated-row-display'
@@ -15,7 +15,7 @@ import {
 } from './openapi'
 import { fetchPageSource, readSections, SECTIONS_CATALOGUE } from './page-sources'
 
-import type { App } from './context'
+import type { App, Env } from './context'
 
 /**
  * Discovery Worker. Serves the layout of the client's discovery pages — which carousels a
@@ -194,4 +194,4 @@ app.get(
 	)
 )
 
-export default app
+export default withDatabase<Env>(app)
