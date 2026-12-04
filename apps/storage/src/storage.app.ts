@@ -45,6 +45,13 @@ import {
 	VideoUploadResponse,
 } from './openapi'
 import {
+	maxSourceFileBytes,
+	planSourceUploads,
+	presignSourceUpload,
+	SOURCE_UPLOAD_TTL_SECONDS,
+	sourceFileName,
+} from './source-upload'
+import {
 	planVideoUpload,
 	presignVideoUpload,
 	r2UploadConfig,
@@ -316,18 +323,62 @@ const app = new Hono<App>()
 			for (const file of files) {
 				const bytes = await file.arrayBuffer()
 				const hash = await crypto.subtle.digest('SHA-256', bytes)
-				// SDK XYGEAHCXHVR: unsigned little-endian SHA-256, base36 padded to
-				// 50 digits, then the first 40 characters. Its source manifest already
-				// contains this name before upload; random names cannot round-trip.
-				const name = new Uint8Array(hash)
-					.reduceRight((n, byte) => n * 256n + BigInt(byte), 0n)
-					.toString(36)
-					.padStart(50, '0')
-					.slice(0, 40)
+				// The SDK's own content name (see sourceFileName): its source manifest
+				// already contains this name before upload; random names cannot round-trip.
+				const name = sourceFileName(new Uint8Array(hash))
 				await c.env.CDN_ASSETS.put(`unityasset/${name}`, bytes, { sha256: hash })
 				uploaded.push({ Filename: name, Hash: btoa(String.fromCharCode(...new Uint8Array(hash))) })
 			}
 			return c.json(uploaded)
+		}
+	)
+	// The direct alternative to the route above, used by the patched Studio SDK: one presigned
+	// PUT per source file, so the files go Studio → R2 and never through this worker's request
+	// and memory limits. Same names, same bucket, same login as `/upload/unityassets`.
+	.post(
+		'/upload/unityassets/presign',
+		describeRoute({
+			tags: ['Upload'],
+			summary: 'Presign Studio source file uploads straight to R2',
+			security: AUTHED,
+			description: [
+				'Takes the SDK’s `UploadFileResponseDTO` list for the files it is about to upload:',
+				'`Hash` is each file’s base64 SHA-256 and `OwnershipProof` its length in bytes.',
+				'Answers the same list in order with `Filename` (the content name the SDK’s',
+				'manifest uses) and `OwnershipProof` set to a presigned `PUT` for',
+				'`unityasset/<Filename>` in the CDN bucket. The signature binds the length and the',
+				'`x-amz-checksum-sha256` header, so R2 stores exactly the declared bytes or nothing.',
+				`URLs last ${SOURCE_UPLOAD_TTL_SECONDS} s. A file over`,
+				'`MAX_SOURCE_UPLOAD_BYTES` (default 1 GiB) is 413; 503 until the operator configures',
+				'the R2 credentials.',
+			].join(' '),
+			responses: {
+				200: { description: 'One presigned upload per file, in request order' },
+				400: json(ErrorResponse, 'A malformed file list'),
+				401: UNAUTHORIZED_RESPONSE,
+				413: json(ErrorResponse, 'A file over the size limit'),
+				503: json(ErrorResponse, 'The R2 credentials are not configured'),
+			},
+		}),
+		async (c) => {
+			const id = await validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
+			if (id === null) return c.body(null, 401)
+			const body = await c.req.json().catch(() => null)
+			const planned = planSourceUploads(body, maxSourceFileBytes(c.env.MAX_SOURCE_UPLOAD_BYTES))
+			if ('error' in planned) return c.json({ error: planned.error }, planned.status)
+			const config = await r2UploadConfig(c.env)
+			if (config === null)
+				return c.json({ error: 'Direct source uploads are not set up on this server.' }, 503)
+			const answers = []
+			for (const plan of planned.plans) {
+				answers.push({
+					Filename: plan.name,
+					Hash: plan.hash,
+					OwnershipProof: await presignSourceUpload(config, plan),
+				})
+			}
+			logger.info('studio source uploads presigned', { accountId: id, files: answers.length })
+			return c.json(answers)
 		}
 	)
 	// A presigned PUT for a developer video: the browser uploads to the CDN bucket directly (the
