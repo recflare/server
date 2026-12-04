@@ -2561,7 +2561,13 @@ function GiftMessageField({ value, onChange }: { value: string; onChange: (v: st
 	)
 }
 
-function StaffPlayerActions({ account, navigate }: { account: PublicAccount; navigate: Navigate }) {
+function StaffPlayerActions({
+	account,
+	navigate,
+}: {
+	account: Pick<PublicAccount, 'accountId' | 'username'>
+	navigate: Navigate
+}) {
 	const [tokens, setTokens] = useState('')
 	// One message for every box sent from this card; it stays put between sends.
 	const [message, setMessage] = useState('')
@@ -6528,6 +6534,16 @@ function Dashboard({
 						id: 'benefits',
 						label: 'Claim benefits',
 						render: () => <BenefitsPanel account={account} config={config} />,
+					},
+				]
+			: []),
+		// Reuse the profile's staff tools for the signed-in account as well.
+		...(isStaff()
+			? [
+					{
+						id: 'staff',
+						label: 'Staff',
+						render: () => <StaffPlayerActions account={account} navigate={navigate} />,
 					},
 				]
 			: []),
