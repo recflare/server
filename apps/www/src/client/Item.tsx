@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 
 import { COACH_ACCOUNT_ID } from '../../../api/src/custom-avatar-items-load'
-import { call, isStaff, useAction, usernamesFor, where } from './api'
+import { call, isStaff, tokenAccountId, useAction, usernamesFor, where } from './api'
 
 import type { CustomAvatarItem } from '../../../api/src/custom-avatar-items-db'
 import type { SavedInvention } from '../../../api/src/inventions-db'
@@ -281,6 +281,12 @@ export function ItemPage({
 				</dl>
 			</section>
 
+			{/* The creator's own player-made item: publish or unpublish it here. `api` checks it
+			    is theirs. A first-party item has no creator to offer it to. */}
+			{!firstParty && tokenAccountId() === item.CreatorAccountId && (
+				<PublishToggle item={item} onChange={setItem} />
+			)}
+
 			{/* Staff only, and cosmetic: `api` checks the token's role on the delete itself.
 			    Not offered on a first-party (Coach) item, which `api` refuses to delete. */}
 			{isStaff() && item.CreatorAccountId !== COACH_ACCOUNT_ID && (
@@ -293,6 +299,61 @@ export function ItemPage({
 				/>
 			)}
 		</main>
+	)
+}
+
+/**
+ * Publish or unpublish the creator's own item, through `api`'s
+ * `PUT /api/customAvatarItems/v1/:id`: the game's edit, which takes every field and leaves
+ * the null ones alone, so only `Accessibility` changes. 1 is what published shirts carry.
+ */
+function PublishToggle({
+	item,
+	onChange,
+}: {
+	item: CustomAvatarItem
+	onChange: (item: CustomAvatarItem) => void
+}) {
+	const { pending, error, done, run } = useAction()
+	const published = item.Accessibility !== 0
+	return (
+		<section className="card">
+			<h2>{published ? 'Published' : 'Not published yet'}</h2>
+			<p className="muted">
+				{published
+					? 'Anyone can find this item in the store. Unpublish it to take it out of the store. Players who already have it keep it.'
+					: 'Only you can see this item. Publish it to put it in the store.'}
+			</p>
+			<button
+				type="button"
+				className={published ? '' : 'primary'}
+				disabled={pending}
+				onClick={() =>
+					void run(async () => {
+						const res = await call<{ Value: CustomAvatarItem | null; Error: string | null }>(
+							`${where().api}/api/customAvatarItems/v1/${item.CustomAvatarItemId}`,
+							{
+								method: 'PUT',
+								authed: true,
+								json: {
+									Name: null,
+									Description: null,
+									Price: null,
+									Accessibility: published ? 0 : 1,
+								},
+							}
+						)
+						if (!res.Value) throw new Error(res.Error ?? 'That didn’t work. Try again.')
+						onChange(res.Value)
+						return res.Value.Accessibility !== 0 ? 'Published.' : 'Unpublished.'
+					})
+				}
+			>
+				{pending ? 'Saving…' : published ? 'Unpublish' : 'Publish'}
+			</button>
+			{error && <p className="error">{error}</p>}
+			{done && <p className="ok">{done}</p>}
+		</section>
 	)
 }
 
