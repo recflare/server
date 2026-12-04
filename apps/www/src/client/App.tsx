@@ -5659,13 +5659,7 @@ function platformList(room: OwnedRoom): string[] {
 	return on
 }
 
-/**
- * A room's settings and its subrooms. Its own fields are read-only — rooms are edited in
- * game — with two exceptions, both things the game gives an owner no way to do: a
- * subroom's scene data can be replaced from here (the game can only save what it just
- * built, never restore a file they kept), and so can the room's image (the game can only
- * set it to a photo taken inside the room).
- */
+/** A room's settings, name, image and subroom scene uploads. */
 function RoomDetail({
 	room,
 	imgHost,
@@ -5713,6 +5707,7 @@ function RoomDetail({
 
 			<section className="card">
 				<h2>Settings</h2>
+				<RoomNameForm key={room.RoomId} room={room} onRoomChange={onRoomChange} />
 				<dl className="facts">
 					<dt>Room id</dt>
 					<dd>{room.RoomId}</dd>
@@ -5758,6 +5753,61 @@ function RoomDetail({
 				)}
 			</section>
 		</>
+	)
+}
+
+/** Rename through the same permission and moderation checks as the game. */
+function RoomNameForm({
+	room,
+	onRoomChange,
+}: {
+	room: OwnedRoom
+	onRoomChange: (room: OwnedRoom) => void
+}) {
+	const [name, setName] = useState(room.Name)
+	const { pending, error, done, run } = useAction()
+	useEffect(() => setName(room.Name), [room.Name])
+
+	return (
+		<form
+			onSubmit={(e) => {
+				e.preventDefault()
+				if (pending) return
+				void run(async () => {
+					const nextName = name.trim().replace(/^\^/, '').trim()
+					if (!nextName) throw new Error('Enter a room name.')
+					const res = await call<{ Success?: boolean; Error?: string | null }>(
+						`${where().rooms}/rooms/${room.RoomId}/name`,
+						{ method: 'PUT', authed: true, form: { name: nextName } }
+					)
+					if (res.Success !== true) {
+						throw new Error(res.Error || 'The rooms worker refused the name.')
+					}
+					onRoomChange({ ...room, Name: nextName })
+					setName(nextName)
+					return 'Room name saved.'
+				})
+			}}
+		>
+			<label>
+				Room name
+				<input value={name} onChange={(e) => setName(e.target.value)} disabled={pending} required />
+			</label>
+			<p className="hint">The name players use to find ^{room.Name}.</p>
+			<button type="submit" disabled={pending || !name.trim() || name.trim() === room.Name}>
+				{pending ? 'Saving...' : 'Save room name'}
+			</button>
+			{error && (
+				<p className="error" role="alert">
+					{error}
+				</p>
+			)}
+			{done && (
+				<p className="ok" role="status">
+					{done}
+				</p>
+			)}
+		</form>
 	)
 }
 

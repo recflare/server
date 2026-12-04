@@ -82,6 +82,7 @@ export enum MessageType {
 	RoomCoOwnerAdded = 60,
 	RoomCoOwnerRemoved = 61,
 	RoomCoOwnerInvited = 62,
+	RoomModerationCompleted = 64,
 	CreatorPublishedNewRoom = 70,
 	PlayerAttendingEvent = 80,
 	PlayerEventInvitation = 81,
