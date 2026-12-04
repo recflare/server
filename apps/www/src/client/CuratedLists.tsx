@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 
 import { call, useAction, where } from './api'
 
+import type { CuratedRowStyle } from '@repo/domain'
+
 /**
  * The `/admin` "Curated lists" tab: the hand-curated discovery rows (`CURATED_ROWS` in
  * `@repo/domain` — "Featured This Week" is `staffpicks`, "Ink Showcase" is `inkshowcase`)
@@ -82,16 +84,22 @@ function RowEditor({ row }: { row: CuratedRow }) {
 	const url = `/api/staff/lists/${encodeURIComponent(row.slug)}`
 	const [saved, setSaved] = useState<Pick[] | null>(null)
 	const [picks, setPicks] = useState<Pick[]>([])
+	const [style, setStyle] = useState<CuratedRowStyle>('standard')
+	const [savedStyle, setSavedStyle] = useState<CuratedRowStyle>('standard')
 	const [loadError, setLoadError] = useState('')
 	const [query, setQuery] = useState('')
 	const [results, setResults] = useState<SearchRoom[]>([])
 	const save = useAction()
 
 	useEffect(() => {
-		void call<{ rooms: Pick[] }>(url, { authed: true })
-			.then(({ rooms }) => {
+		void call<{ rooms: Pick[]; style: CuratedRowStyle }>(url, {
+			authed: true,
+		})
+			.then(({ rooms, style }) => {
 				setSaved(rooms)
 				setPicks(rooms)
+				setStyle(style)
+				setSavedStyle(style)
 			})
 			.catch((e: unknown) => setLoadError(e instanceof Error ? e.message : String(e)))
 	}, [url])
@@ -132,7 +140,10 @@ function RowEditor({ row }: { row: CuratedRow }) {
 
 	const dirty =
 		saved !== null &&
-		(saved.length !== picks.length || saved.some((p, i) => p.roomId !== picks[i].roomId))
+		(style !== savedStyle ||
+			saved.length !== picks.length ||
+			saved.some((p, i) => p.roomId !== picks[i].roomId))
+	const maxPicks = style === 'banner' ? 1 : MAX_PICKS
 
 	const move = (index: number, by: number) => {
 		const to = index + by
@@ -143,6 +154,7 @@ function RowEditor({ row }: { row: CuratedRow }) {
 	}
 
 	const add = (room: SearchRoom) => {
+		if (picks.length >= maxPicks) return
 		if (picks.some((p) => p.roomId === room.RoomId)) return
 		setPicks([
 			...picks,
@@ -159,13 +171,18 @@ function RowEditor({ row }: { row: CuratedRow }) {
 
 	const submit = () => {
 		void save.run(async () => {
-			const { rooms } = await call<{ rooms: Pick[] }>(url, {
+			const { rooms, style: nextStyle } = await call<{
+				rooms: Pick[]
+				style: CuratedRowStyle
+			}>(url, {
 				method: 'PUT',
 				authed: true,
-				json: { roomIds: picks.map((p) => p.roomId) },
+				json: { roomIds: picks.map((p) => p.roomId), style },
 			})
 			setSaved(rooms)
 			setPicks(rooms)
+			setStyle(nextStyle)
+			setSavedStyle(nextStyle)
 			return `Saved ${rooms.length} room${rooms.length === 1 ? '' : 's'} to “${row.title}”.`
 		})
 	}
@@ -182,6 +199,38 @@ function RowEditor({ row }: { row: CuratedRow }) {
 				<p className="muted">Loading…</p>
 			) : (
 				<>
+					<label>
+						Presentation
+						<select
+							value={style}
+							disabled={save.pending}
+							onChange={(e) => setStyle(e.target.value as CuratedRowStyle)}
+						>
+							<option value="standard">Automatic (client default)</option>
+							<optgroup label="Card size">
+								<option value="small">Small (75%)</option>
+								<option value="scale100">Standard (100%)</option>
+								<option value="large">Large (150%)</option>
+							</optgroup>
+							<optgroup label="Cards per row">
+								<option value="fit4">4 per row</option>
+								<option value="fit5">5 per row</option>
+								<option value="fit6">6 per row</option>
+							</optgroup>
+							<optgroup label="Special layouts">
+								<option value="portrait">Portrait cards</option>
+								<option value="banner">Featured room banner</option>
+							</optgroup>
+						</select>
+					</label>
+					{style === 'banner' && (
+						<p className={picks.length > 1 ? 'error' : 'hint'}>
+							A banner features one room.{' '}
+							{picks.length > 1
+								? 'Remove the other rooms before saving.'
+								: 'Remove the room to hide the banner.'}
+						</p>
+					)}
 					<form onSubmit={(e) => e.preventDefault()}>
 						<label>
 							Add a room (name or id)
@@ -190,7 +239,7 @@ function RowEditor({ row }: { row: CuratedRow }) {
 								autoComplete="off"
 								spellCheck={false}
 								onChange={(e) => setQuery(e.target.value)}
-								disabled={picks.length >= MAX_PICKS}
+								disabled={picks.length >= maxPicks || save.pending}
 							/>
 						</label>
 					</form>
@@ -204,7 +253,11 @@ function RowEditor({ row }: { row: CuratedRow }) {
 									</span>
 									<button
 										type="button"
-										disabled={picks.some((p) => p.roomId === room.RoomId)}
+										disabled={
+											picks.length >= maxPicks ||
+											save.pending ||
+											picks.some((p) => p.roomId === room.RoomId)
+										}
 										onClick={() => add(room)}
 									>
 										{picks.some((p) => p.roomId === room.RoomId) ? 'Added' : 'Add'}
@@ -264,10 +317,21 @@ function RowEditor({ row }: { row: CuratedRow }) {
 					)}
 
 					<p style={{ display: 'flex', gap: 8, marginTop: 16 }}>
-						<button type="button" disabled={!dirty || save.pending} onClick={submit}>
+						<button
+							type="button"
+							disabled={!dirty || save.pending || picks.length > maxPicks}
+							onClick={submit}
+						>
 							{save.pending ? 'Saving…' : 'Save'}
 						</button>
-						<button type="button" disabled={!dirty || save.pending} onClick={() => setPicks(saved)}>
+						<button
+							type="button"
+							disabled={!dirty || save.pending}
+							onClick={() => {
+								setPicks(saved)
+								setStyle(savedStyle)
+							}}
+						>
 							Discard changes
 						</button>
 					</p>
