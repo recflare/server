@@ -185,11 +185,12 @@ EXTRA_VARS=$(recflare_vars)
 # LIBSQL_DB_URL var and switches `withDatabase` (@repo/domain) over; the D1 binding stays in
 # place, unused, so pointing back at D1 is unsetting the URL and redeploying. The token is NOT
 # a var — it is put as an encrypted worker secret after the deploy (secrets survive a deploy,
-# vars are replaced wholesale). Both come from .env; see .env.example.
+# vars are replaced wholesale). The URL comes from .env and the token from .env.local, which
+# is not shared the way .env is; see .env.example.
 LIBSQL_VARS=""
 if [ -n "${RECFLARE_LIBSQL_DB_URL:-}" ]; then
 	if [ -z "${RECFLARE_LIBSQL_DB_AUTH_TOKEN:-}" ]; then
-		echo "error: RECFLARE_LIBSQL_DB_URL is set but RECFLARE_LIBSQL_DB_AUTH_TOKEN is not — add the database's auth token to .env (see .env.example)" >&2
+		echo "error: RECFLARE_LIBSQL_DB_URL is set but RECFLARE_LIBSQL_DB_AUTH_TOKEN is not — add the database's auth token to .env.local (see .env.example)" >&2
 		exit 1
 	fi
 	LIBSQL_VARS="--var LIBSQL_DB_URL:$RECFLARE_LIBSQL_DB_URL"

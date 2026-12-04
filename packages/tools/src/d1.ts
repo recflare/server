@@ -18,7 +18,8 @@ import type { Client, ResultSet } from '@libsql/client/web'
  * placeholder `"local"` as their `database_id`. Splicing the real id into a gitignored
  * generated config is the same thing `run-wrangler-migrate` does at deploy time.
  *
- * With a libSQL server (Turso) configured — RECFLARE_LIBSQL_DB_URL in .env, see .env.example —
+ * With a libSQL server (Turso) configured — RECFLARE_LIBSQL_DB_URL in .env, its auth token in
+ * .env.local, see .env.example —
  * `--remote` means THAT database, reached directly through `@libsql/client` rather than through
  * wrangler, so an operator's `runx admin --remote` acts on the database the deployed workers
  * are actually using. `--local` is the local D1 either way.
@@ -47,15 +48,17 @@ export function resolveRemote(opts: { local?: boolean; remote?: boolean }): bool
 }
 
 /**
- * One `RECFLARE_*` setting, from the process environment first and the gitignored root
- * `.env` second — the same precedence `recflare_load_env` in src/sh/env.sh gives the deploy
- * and dev scripts, so a CLI reads the value a deploy would ship. Undefined when set in
- * neither place (a commented-out line in .env is "not set").
+ * One `RECFLARE_*` setting, from the process environment first, then the gitignored root
+ * `.env.local` (an operator's own file — where the libSQL auth token lives, since `.env` is
+ * shared and holds no secrets), then the root `.env` — the same precedence
+ * `recflare_load_env` in src/sh/env.sh gives the deploy and dev scripts, so a CLI reads the
+ * value a deploy would ship. Undefined when set nowhere (a commented-out line is "not set").
  */
 export async function readRootEnv(key: string): Promise<string | undefined> {
 	if (process.env[key]) return process.env[key]
-	const envPath = path.join(getRepoRoot(), '.env')
-	if (await fs.pathExists(envPath)) {
+	for (const file of ['.env.local', '.env']) {
+		const envPath = path.join(getRepoRoot(), file)
+		if (!(await fs.pathExists(envPath))) continue
 		const content = await fs.readFile(envPath, 'utf8')
 		const m = content.match(new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`, 'm'))
 		if (m) return m[1].replace(/^["']|["']$/g, '')
@@ -180,7 +183,7 @@ export interface LibsqlTarget {
 /**
  * The libSQL target from RECFLARE_LIBSQL_DB_URL / RECFLARE_LIBSQL_DB_AUTH_TOKEN, or undefined
  * when the deployment is on D1 (the URL unset). Same precedence as every other setting:
- * process environment first, then the root .env.
+ * process environment first, then the root .env.local (where the token belongs), then .env.
  */
 export async function readLibsqlTarget(): Promise<LibsqlTarget | undefined> {
 	const url = await readRootEnv('RECFLARE_LIBSQL_DB_URL')
@@ -198,6 +201,13 @@ let libsql: { url: string; client: Client } | undefined
 export function libsqlClient(target: LibsqlTarget): Client {
 	if (libsql?.url !== target.url) {
 		console.error(chalk.magenta(`→ libSQL ${new URL(target.url).host}`))
+		if (!target.authToken) {
+			console.error(
+				chalk.yellow(
+					'  no RECFLARE_LIBSQL_DB_AUTH_TOKEN — export it or add it to .env.local (see .env.example)'
+				)
+			)
+		}
 		libsql = {
 			url: target.url,
 			client: createClient({ url: target.url, authToken: target.authToken }),

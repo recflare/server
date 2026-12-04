@@ -209,13 +209,18 @@ just migrate -F rooms        # or scope to one worker
 The workers can run on a [Turso](https://turso.tech) (libSQL) database instead of D1,
 with nothing else changing: same schema, same migrations, same workers. D1 stays the
 default and stays bound, so this is a switch, not a migration of the code. The
-switch is two lines in `.env`:
+switch is two settings — the URL in `.env`, and the auth token in `.env.local`:
 
 ```bash
 turso db create recflare
-turso db show recflare --url          # -> RECFLARE_LIBSQL_DB_URL=libsql://...
-turso db tokens create recflare       # -> RECFLARE_LIBSQL_DB_AUTH_TOKEN=...
+turso db show recflare --url          # -> .env:       RECFLARE_LIBSQL_DB_URL=libsql://...
+turso db tokens create recflare       # -> .env.local: RECFLARE_LIBSQL_DB_AUTH_TOKEN=...
 ```
+
+The token is a secret and `.env` is not the place for one: `.env.local` sits beside it at
+the repo root, is gitignored, is read after `.env`, and stays on your machine when `.env`
+is passed around (in CI, export the token as a secret instead). Whoever runs
+`just deploy`, `just migrate` or a `--remote` operator command needs it.
 
 With both set, `just migrate` applies the workers' migrations to that database (with
 the same per-worker history tables wrangler keeps on D1), `just deploy` hands every
@@ -232,7 +237,7 @@ wrangler d1 export recflare --remote --output recflare.sql   # from any D1-backe
 turso db shell recflare < recflare.sql
 ```
 
-To go back to D1, unset (or comment out) the two lines and run `just deploy`. The
+To go back to D1, unset (or comment out) the URL and run `just deploy`. The
 token secret is left on the workers and ignored without a URL; remove it with
 `wrangler secret delete LIBSQL_DB_AUTH_TOKEN` per worker if you want it gone.
 
