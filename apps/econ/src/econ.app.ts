@@ -5267,10 +5267,9 @@ const app = new Hono<App>({ strict: false })
 				'is that entry’s failure rather than a 403 for everything. Only a missing or invalid',
 				'token is answered at the call level, with a 401.',
 				'',
-				'Each entry is authorised against the room that MINTED its currency: the caller must',
-				'be that room’s creator or a co-owner. The room comes off the currency, never the',
-				'request — a faucet a caller could point at any room would let anyone print another',
-				'room’s money.',
+				'Gameplay awards require the caller and recipient to have live presence in the same',
+				'instance of the room that minted the currency. No room role is required.',
+				'The room creator and co-owners may also award outside a live instance.',
 				'',
 				'`Amount` may be negative, which deducts. A balance floors at zero in the write',
 				'itself — a player cannot owe a room currency — and `AmountAwarded` reports what',
@@ -5304,21 +5303,37 @@ const app = new Hono<App>({ strict: false })
 			// a list of entry results — so there is nothing to say but "none".
 			if (!Array.isArray(parsed)) return c.json([])
 
-			// Cached across entries, so paying twenty players in one currency is one currency
-			// lookup and one permission check rather than twenty of each. `null` caches a
-			// currency that doesn't exist; `false` one the caller may not award.
-			const currencies = new Map<string, RoomCurrency | null | false>()
-			const resolve = async (currencyId: string): Promise<RoomCurrency | null | false> => {
-				const cached = currencies.get(currencyId)
-				if (cached !== undefined) return cached
-
+			type AwardInstance = { roomId: number; roomInstanceId: number }
+			const caller = await getPresence<AwardInstance>(c.env.DB, accountId)
+			// Cache currency and management lookups, but check each recipient independently.
+			const currencies = new Map<string, RoomCurrency | null>()
+			const managers = new Map<number, boolean>()
+			const resolve = async (currencyId: string): Promise<RoomCurrency | null> => {
+				if (currencies.has(currencyId)) return currencies.get(currencyId)!
 				const found = await getRoomCurrency(c.env.DB, currencyId)
-				// The room comes off the CURRENCY, never the request — the same gate minting and
-				// editing one take.
-				const canManage = found && (await canManageRoomById(c.env.DB, found.RoomId, accountId))
-				const resolved = !found || canManage === null ? null : canManage ? found : false
-				currencies.set(currencyId, resolved)
-				return resolved
+				currencies.set(currencyId, found)
+				return found
+			}
+			const canAward = async (currency: RoomCurrency, recipientId: number) => {
+				const instance = caller?.roomInstance
+				if (instance?.roomId === currency.RoomId && instance.roomInstanceId > 0) {
+					const recipient =
+						recipientId === accountId
+							? caller
+							: await getPresence<AwardInstance>(c.env.DB, recipientId)
+					if (
+						recipient?.roomInstance?.roomId === currency.RoomId &&
+						recipient.roomInstance.roomInstanceId === instance.roomInstanceId
+					)
+						return true
+				}
+				if (!managers.has(currency.RoomId)) {
+					managers.set(
+						currency.RoomId,
+						(await canManageRoomById(c.env.DB, currency.RoomId, accountId)) === true
+					)
+				}
+				return managers.get(currency.RoomId)!
 			}
 
 			const results = []
@@ -5347,7 +5362,7 @@ const app = new Hono<App>({ strict: false })
 					results.push(fail('No such currency'))
 					continue
 				}
-				if (currency === false) {
+				if (!(await canAward(currency, playerId))) {
 					results.push(fail('Not permitted'))
 					continue
 				}
