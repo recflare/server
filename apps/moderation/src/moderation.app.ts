@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import { useWorkersLogger } from 'workers-tagged-logger'
 
-import { hasRoomieKey } from '@repo/domain'
+import { hasRoomieKey, withDatabase } from '@repo/domain'
 import { withNotFound, withOnError } from '@repo/hono-helpers'
 import { validateAndGetAccountId } from '@repo/jwt'
 
@@ -9,7 +9,7 @@ import { validateAndGetAccountId } from '@repo/jwt'
 // copied so a conversation is held to the same word list as every other player-typed string.
 import { containsSwears } from '../../api/src/sanitize'
 
-import type { App } from './context'
+import type { App, Env } from './context'
 
 const app = new Hono<App>()
 	.use(
@@ -64,4 +64,4 @@ const app = new Hono<App>()
 		return c.json({})
 	})
 
-export default app
+export default withDatabase<Env>(app)

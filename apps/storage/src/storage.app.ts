@@ -9,6 +9,7 @@ import {
 	markFileDeleted,
 	markFileUploaded,
 	recordFile,
+	withDatabase,
 } from '@repo/domain'
 import {
 	intVar,
@@ -51,7 +52,7 @@ import {
 	VIDEO_UPLOAD_TTL_SECONDS,
 } from './video-upload'
 
-import type { App } from './context'
+import type { App, Env } from './context'
 
 /**
  * Storage worker. Handles client file uploads (`POST /upload`) into the shared
@@ -676,4 +677,4 @@ app.get(
 	)
 )
 
-export default app
+export default withDatabase<Env>(app)
