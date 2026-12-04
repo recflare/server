@@ -4300,7 +4300,10 @@ it('lets staff set a curated row, in order', async () => {
 	expect((await put('__SavedForLater_Rooms', { roomIds: [97_301] })).status).toBe(404)
 
 	const empty = await devGet('/api/staff/lists/staffpicks', 8400)
-	expect(await empty.json()).toEqual({ rooms: [] })
+	expect(await empty.json()).toEqual({
+		rooms: [],
+		style: 'standard',
+	})
 
 	// An unknown room is refused, and nothing is written.
 	expect((await put('staffpicks', { roomIds: [97_301, 97_399] })).status).toBe(404)
@@ -4329,10 +4332,75 @@ it('lets staff set a curated row, in order', async () => {
 		`SELECT player_id, data FROM audit_log WHERE action = 'set_curated_row' ORDER BY rowid`
 	).all<{ player_id: number; data: string }>()
 	expect(audit.results.map((r) => [r.player_id, JSON.parse(r.data)])).toEqual([
-		[8400, { row: 'staffpicks', roomIds: [97_302, 97_301], previous: [] }],
-		[8400, { row: 'staffpicks', roomIds: [97_301], previous: [97_302, 97_301] }],
-		[8400, { row: 'inkshowcase', roomIds: [97_302], previous: [] }],
+		[
+			8400,
+			{
+				row: 'staffpicks',
+				roomIds: [97_302, 97_301],
+				previous: [],
+				style: 'standard',
+				previousStyle: 'standard',
+			},
+		],
+		[
+			8400,
+			{
+				row: 'staffpicks',
+				roomIds: [97_301],
+				previous: [97_302, 97_301],
+				style: 'standard',
+				previousStyle: 'standard',
+			},
+		],
+		[
+			8400,
+			{
+				row: 'inkshowcase',
+				roomIds: [97_302],
+				previous: [],
+				style: 'standard',
+				previousStyle: 'standard',
+			},
+		],
 	])
+})
+
+it('saves curated list presentation with rooms and validates banner limits', async () => {
+	for (const id of [97_601, 97_602])
+		await env.DB.prepare('INSERT INTO room(data) VALUES(?1)')
+			.bind(JSON.stringify({ RoomId: id, Name: `Curated${id}`, Accessibility: 1 }))
+			.run()
+	const put = (body: unknown) =>
+		tokenFor(8400, ['developer']).then((token) =>
+			SELF.fetch('https://example.com/api/staff/lists/supporterpicks', {
+				method: 'PUT',
+				headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+		)
+	for (const style of [
+		'large',
+		'portrait',
+		'small',
+		'banner',
+		'standard',
+		'scale100',
+		'fit4',
+		'fit5',
+		'fit6',
+	]) {
+		const response = await put({ roomIds: [97_601], style })
+		expect(response.status).toBe(200)
+		expect(((await response.json()) as { style: string }).style).toBe(style)
+		expect(
+			((await (await devGet('/api/staff/lists/supporterpicks', 8400)).json()) as { style: string })
+				.style
+		).toBe(style)
+	}
+	expect((await put({ roomIds: [97_601, 97_602], style: 'banner' })).status).toBe(400)
+	expect((await put({ roomIds: [97_601], style: 'invalid' })).status).toBe(400)
+	await put({ roomIds: [97_601], style: 'portrait' })
+	expect(((await (await put({ roomIds: [] })).json()) as { style: string }).style).toBe('portrait')
 })
 
 // A player's profile showcase: up to five public rooms they CREATED, set from the account

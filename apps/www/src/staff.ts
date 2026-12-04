@@ -6,12 +6,14 @@ import {
 	createGift,
 	createNotification,
 	CURATED_ROW_OWNER,
+	CURATED_ROW_STYLES,
 	CURATED_ROW_TYPE,
 	CURATED_ROWS,
 	getAccount,
 	getAccountByUsername,
 	getAccountRoles,
 	getAccountsByIds,
+	getCuratedRowDisplays,
 	getImageById,
 	getOnlinePlayerIds,
 	getPlayerIdsInRoom,
@@ -2256,7 +2258,11 @@ export async function getCuratedRowHandler(c: Context<App>) {
 	if (!isCuratedRowSlug(slug)) return c.json({ error: 'No curated row by that name' }, 404)
 	const key = curatedRowKey(slug)
 	const list = await getPlayerList(c.env.DB, key.creatorAccountId, key.type, key.name)
-	return c.json(await curatedRowView(c.env.DB, list?.ItemIds ?? []))
+	const display = (await getCuratedRowDisplays(c.env.DB)).find((row) => row.slug === slug)
+	return c.json({
+		...(await curatedRowView(c.env.DB, list?.ItemIds ?? [])),
+		style: display?.style ?? 'standard',
+	})
 }
 
 /**
@@ -2267,11 +2273,29 @@ export async function getCuratedRowHandler(c: Context<App>) {
 export async function setCuratedRowHandler(c: Context<App>) {
 	const slug = c.req.param('slug') ?? ''
 	if (!isCuratedRowSlug(slug)) return c.json({ error: 'No curated row by that name' }, 404)
-	const body = (await c.req.json().catch(() => null)) as { roomIds?: unknown } | null
+	const body = (await c.req.json().catch(() => null)) as {
+		roomIds?: unknown
+		style?: unknown
+	} | null
 	if (body === null || typeof body !== 'object' || !Array.isArray(body.roomIds)) {
 		return c.json({ error: 'Expected a JSON body with a `roomIds` array' }, 400)
 	}
 	const roomIds = [...new Set(body.roomIds)]
+	if (
+		body.style !== undefined &&
+		!CURATED_ROW_STYLES.includes(body.style as (typeof CURATED_ROW_STYLES)[number])
+	)
+		return c.json({ error: 'Choose a supported curated list style.' }, 400)
+	const previousDisplay = (await getCuratedRowDisplays(c.env.DB)).find((row) => row.slug === slug)
+	const style =
+		(body.style as (typeof CURATED_ROW_STYLES)[number] | undefined) ??
+		previousDisplay?.style ??
+		'standard'
+	if (style === 'banner' && roomIds.length > 1)
+		return c.json(
+			{ error: 'A room banner can feature only one room. Remove the other rooms before saving.' },
+			400
+		)
 	if (!roomIds.every((id): id is number => Number.isSafeInteger(id) && (id as number) > 0)) {
 		return c.json({ error: 'Every room id must be a positive integer' }, 400)
 	}
@@ -2286,17 +2310,22 @@ export async function setCuratedRowHandler(c: Context<App>) {
 
 	const key = curatedRowKey(slug)
 	const before = await getPlayerList(c.env.DB, key.creatorAccountId, key.type, key.name)
-	const list = await setListItems(c.env.DB, key, roomIds.map(String))
+	const list = await setListItems(c.env.DB, key, roomIds.map(String), style)
 
 	await recordPlayerAudit(c, 'set_curated_row', {
 		row: slug,
 		roomIds,
 		previous: (before?.ItemIds ?? []).map(Number),
+		style,
+		previousStyle: previousDisplay?.style ?? 'standard',
 	})
 	logger.info('staff set a curated row', {
 		moderatorId: staffId(c),
 		row: slug,
 		count: roomIds.length,
 	})
-	return c.json(await curatedRowView(c.env.DB, list.ItemIds))
+	return c.json({
+		...(await curatedRowView(c.env.DB, list.ItemIds)),
+		style,
+	})
 }

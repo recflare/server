@@ -2,8 +2,10 @@ import { Hono } from 'hono'
 import { describeRoute, openAPIRouteHandler } from 'hono-openapi'
 import { useWorkersLogger } from 'workers-tagged-logger'
 
+import { isCuratedRowSlug } from '@repo/domain'
 import { withCleanSpec, withNotFound, withOnError } from '@repo/hono-helpers'
 
+import { applyCuratedRowDisplays } from './curated-row-display'
 import {
 	DiscoverySections,
 	json,
@@ -98,11 +100,28 @@ const app = new Hono<App>()
 			if (sections === null) return c.notFound()
 
 			const wanted = new Set(ids)
-			return c.json(sections.filter((s) => typeof s.id === 'string' && wanted.has(s.id)))
+			// Highlights contains Staff Picks, which is not in the bulk catalogue capture.
+			const highlights = (await readSections(c, 'PlayHighlight')) ?? []
+			const catalogue = [
+				...sections,
+				...highlights.filter(
+					(row) =>
+						row.source === 'CarouselEndpoint' &&
+						typeof row.sourceMetadata === 'string' &&
+						isCuratedRowSlug(row.sourceMetadata) &&
+						!sections.some((existing) => existing.id === row.id)
+				),
+			]
+			c.header('cache-control', 'no-cache')
+			return c.json(
+				(await applyCuratedRowDisplays(c.env.DB, catalogue)).filter(
+					(s) => typeof s.id === 'string' && wanted.has(s.id)
+				)
+			)
 		}
 	)
 
-	// One discovery page's section layout, served verbatim from `static/<type>.json`.
+	// One discovery page's section layout, served with saved curated-row presentation from `static/<type>.json`.
 	.get(
 		'/sections/pagesource/:type',
 		describeRoute({
@@ -110,7 +129,7 @@ const app = new Hono<App>()
 			summary: 'Section layout for a page source',
 			description: [
 				'The sections of one discovery page, in the order the client draws them. `{type}` IS',
-				'the filename — the body is `static/<type>.json` served verbatim — so the page sources',
+				'the filename — the body is `static/<type>.json` served with saved curated-row presentation — so the page sources',
 				'that exist are whichever files are published (`WatchHome`, `PlayHighlight`,',
 				'`CommunityBoard`, `PlayMenuTabs`, `PlayCategories`, `StoreCategories`,',
 				'`StoreFeatured`, `StoreClothing`, `StoreConsumables` and `bulk` at the time of',
@@ -162,7 +181,7 @@ app.get(
 						'gets the same answer, so the routes are unauthenticated.',
 						'',
 						'Sections can also be fetched by id rather than by page: `/sections/bulk` filters',
-						'`static/sections.json`, the catalogue those layouts draw their rows from.',
+						'`static/sections.json` plus curated room sections from Highlights, with saved presentation applied.',
 						'',
 						'A section names a feed rather than carrying its contents: the client resolves the',
 						'rooms, items and accounts behind each carousel against the `rooms` and `api` workers',

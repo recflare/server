@@ -59,6 +59,10 @@ export const CURATED_LIST_SCHEMA_DDL: string[] = [
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_list_item_pair ON list_item (list_id, item_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_list_item_list ON list_item (list_id)`,
+	`CREATE TABLE IF NOT EXISTS curated_row_display (
+		list_id INTEGER PRIMARY KEY,
+		style TEXT NOT NULL CHECK(style IN ('standard','large','portrait','small','banner','scale100','fit4','fit5','fit6'))
+	)`,
 ]
 
 /**
@@ -225,6 +229,32 @@ export const CURATED_ROW_OWNER = 1
 /** What a curated row's list holds: rooms. */
 export const CURATED_ROW_TYPE = 1
 
+export const CURATED_ROW_STYLES = [
+	'standard',
+	'large',
+	'portrait',
+	'small',
+	'banner',
+	'scale100',
+	'fit4',
+	'fit5',
+	'fit6',
+] as const
+export type CuratedRowStyle = (typeof CURATED_ROW_STYLES)[number]
+
+export async function getCuratedRowDisplays(db: D1Database) {
+	const { results } = await db
+		.prepare(
+			`SELECT l.list_name_lower AS slug, d.style,
+		(SELECT item_id FROM list_item WHERE list_id=l.list_id ORDER BY list_item_id LIMIT 1) AS roomId
+		FROM curated_row_display d JOIN list l ON l.list_id=d.list_id
+		WHERE l.creator_account_id=?1 AND l.list_type=?2`
+		)
+		.bind(CURATED_ROW_OWNER, CURATED_ROW_TYPE)
+		.all<{ slug: string; style: CuratedRowStyle; roomId: string | null }>()
+	return results.filter((row) => isCuratedRowSlug(row.slug))
+}
+
 /**
  * Replace a list's contents with `itemIds`, in that order, creating the list if needed —
  * the staff editor for hand-curated rows like `staffpicks`, where the order IS the row's.
@@ -235,7 +265,8 @@ export const CURATED_ROW_TYPE = 1
 export async function setListItems(
 	db: D1Database,
 	key: PlayerListKey,
-	itemIds: string[]
+	itemIds: string[],
+	style?: CuratedRowStyle
 ): Promise<CuratedList> {
 	await db
 		.prepare(
@@ -264,6 +295,16 @@ export async function setListItems(
 
 	await db.batch([
 		db.prepare('DELETE FROM list_item WHERE list_id = ?1').bind(listId),
+
+		...(style === undefined
+			? []
+			: [
+					db
+						.prepare(
+							'INSERT INTO curated_row_display(list_id,style) VALUES(?1,?2) ON CONFLICT(list_id) DO UPDATE SET style=excluded.style'
+						)
+						.bind(listId, style),
+				]),
 		...[...new Set(itemIds)].map((itemId) =>
 			db.prepare('INSERT INTO list_item (list_id, item_id) VALUES (?1, ?2)').bind(listId, itemId)
 		),

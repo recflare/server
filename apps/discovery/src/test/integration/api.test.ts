@@ -1,5 +1,11 @@
-import { SELF } from 'cloudflare:test'
-import { describe, expect, it } from 'vitest'
+import { env, SELF } from 'cloudflare:test'
+import { beforeAll, describe, expect, it } from 'vitest'
+
+import { CURATED_LIST_SCHEMA_DDL } from '@repo/domain'
+
+beforeAll(async () => {
+	for (const sql of CURATED_LIST_SCHEMA_DDL) await env.DB.prepare(sql).run()
+})
 
 /** Every layout published in `static/` today. Each is served under its own filename. */
 const PAGE_SOURCES = [
