@@ -279,6 +279,11 @@ export interface LinkedAccount {
  *
  * The IP side reads the same two sources as `resolveBan` — the `account_ip` history and the
  * blob's two fields — on both ends, so the preview lists exactly what the arm would block.
+ *
+ * The blob's two fields are matched through their indexed generated columns, one `CROSS JOIN`
+ * arm each, as `resolveBan` does. Written as `ips.ip IN (json_extract(…), json_extract(…))`
+ * it read every account's blob — ~200 ms and ~190k rows a call, enough on its own to eat
+ * into D1's per-10-second budget; `IN (signup_ip, last_login_ip)` still scans.
  */
 export async function linkedAccounts(
 	db: D1Database,
@@ -316,12 +321,15 @@ export async function linkedAccounts(
 				json_extract(a.data, '$.username') AS username,
 				'ip' AS via,
 				ips.ip AS value
-			FROM account a, ips
+			FROM ips CROSS JOIN account a ON a.signup_ip = ips.ip
 			WHERE ?3 = 1 AND a.account_id <> ?1
-				AND ips.ip IN (
-					json_extract(a.data, '$.signupIp'),
-					json_extract(a.data, '$.lastLoginIp')
-				)
+			UNION
+			SELECT a.account_id AS accountId,
+				json_extract(a.data, '$.username') AS username,
+				'ip' AS via,
+				ips.ip AS value
+			FROM ips CROSS JOIN account a ON a.last_login_ip = ips.ip
+			WHERE ?3 = 1 AND a.account_id <> ?1
 			UNION
 			SELECT x.account_id AS accountId,
 				json_extract(a.data, '$.username') AS username,

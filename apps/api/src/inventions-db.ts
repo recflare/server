@@ -51,6 +51,13 @@ export const SCHEMA_DDL: string[] = [
 		WHERE is_published = 1
 		  AND hide_from_player = 0
 		  AND COALESCE(json_extract(data, '$.Accessibility'), 0) <> 2`,
+	// Backs `getInventionsByRoom` (migrations/0039). Same partial WHERE as above, for the
+	// same reason.
+	`CREATE INDEX IF NOT EXISTS idx_invention_creation_room
+		ON invention (json_extract(data, '$.CreationRoomId'))
+		WHERE is_published = 1
+		  AND hide_from_player = 0
+		  AND COALESCE(json_extract(data, '$.Accessibility'), 0) <> 2`,
 	`CREATE TABLE IF NOT EXISTS invention_interaction (
 		player_id INTEGER NOT NULL,
 		invention_id INTEGER NOT NULL,
@@ -970,8 +977,9 @@ export const INVENTION_ACCESSIBILITY = {
  * by moderation, and not unlisted. A creator's portfolio deliberately does NOT apply the
  * last term (see `getInventionsByCreators`), nor do the by-id reads.
  *
- * `idx_invention_feed_newest` (SCHEMA_DDL, migrations/0027) is a partial index over exactly
- * these terms — edit one here and edit it there, or the feed goes back to a full scan.
+ * `idx_invention_feed_newest` (SCHEMA_DDL, migrations/0027) and `idx_invention_creation_room`
+ * (migrations/0039) are partial indexes over exactly these terms — edit one here and edit it
+ * there, or the feed and the room's inventions go back to full scans.
  */
 const VISIBLE_IN_FEEDS = [
 	'is_published = 1',
