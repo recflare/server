@@ -2584,6 +2584,61 @@ describe('rooms endpoints', () => {
 		})
 	})
 
+	it('PUT /rooms/:id/anticheat is the owner’s switch — managers and staff only', async () => {
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: 9503,
+					Name: 'Guarded',
+					CreatorAccountId: 1,
+					IsDorm: false,
+					Accessibility: 1,
+					ImageName: '',
+					SubRooms: [],
+				})
+			)
+			.run()
+		const put = async (enabled: string, headers: Record<string, string>) =>
+			SELF.fetch(`${ORIGIN}/rooms/9503/anticheat`, {
+				method: 'PUT',
+				headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
+				body: `enabled=${enabled}`,
+			})
+		const stored = async () => {
+			const row = await env.DB.prepare('SELECT data FROM room WHERE room_id = 9503').first<{
+				data: string
+			}>()
+			return (JSON.parse(row!.data) as Record<string, unknown>).hasAnticheat
+		}
+
+		expect((await put('true', {})).status).toBe(401)
+		expect((await put('true', await bearer('77', ['gameClient']))).status).toBe(403)
+		expect(await stored()).toBeUndefined()
+
+		const owner = await bearer('1', ['gameClient'])
+		const on = await put('true', owner)
+		expect(on.status).toBe(200)
+		expect(await on.json()).toMatchObject({
+			success: true,
+			error: '',
+			value: { RoomId: 9503, hasAnticheat: true },
+		})
+		// A proper JSON boolean: `match` reads it with json_extract.
+		expect(await stored()).toBe(true)
+
+		// Anything but true/false is a rejection in the envelope, and writes nothing.
+		expect(await (await put('maybe', owner)).json()).toMatchObject({ success: false })
+		expect(await stored()).toBe(true)
+
+		// Staff may switch it on a room they don't manage.
+		const staff = await bearer('999', ['gameClient', 'moderator'])
+		expect(await (await put('false', staff)).json()).toMatchObject({
+			success: true,
+			value: { hasAnticheat: false },
+		})
+		expect(await stored()).toBe(false)
+	})
+
 	it('PUT /rooms/:id/exclude is the staff listing toggle — both flags, together, staff only', async () => {
 		// A public room its owner lists. Not a game endpoint: the real service set these two
 		// flags from an admin tool, so the website's room page calls this with a staff token.
@@ -7345,6 +7400,7 @@ describe('rooms endpoints', () => {
 			'POST /unity_assets/baked/bulk',
 			'PUT /dormroom/me',
 			'PUT /rooms/{roomId}/accessibility',
+			'PUT /rooms/{roomId}/anticheat',
 			'PUT /rooms/{roomId}/cloning',
 			'PUT /rooms/{roomId}/creator',
 			'PUT /rooms/{roomId}/description',
