@@ -49,6 +49,15 @@ const RANK_STUB = `json_object(${[
 	.map((key) => `'${key}', data -> '$.${key}'`)
 	.join(', ')})`
 
+/**
+ * A save's `CreatedAt` as a SQL expression. Also the key of `idx_subroom_save_created`, which
+ * is only read in place of the blob if the query's expression matches the index's, so this is
+ * the ONE definition of both; `migrations/0041_published_at_covering_indexes.sql` spells it
+ * out and must stay identical. A query may qualify the column (`sv.data`): SQLite matches
+ * the column, not the spelling.
+ */
+const saveCreatedAt = (data = 'data'): string => `json_extract(${data}, '$.CreatedAt')`
+
 /** Schema DDL (mirror of the head migration schema, sans the seed INSERT). */
 export const ROOM_SCHEMA_DDL: string[] = [
 	`CREATE TABLE IF NOT EXISTS room (
@@ -254,6 +263,10 @@ export const SUBROOM_SCHEMA_DDL: string[] = [
 		staged_save_id INTEGER
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_subroom_room ON subroom (room_id)`,
+	// A room's subrooms WITH their published-save pointer
+	// (migrations/0041_published_at_covering_indexes.sql), so {@link lastPublishedAtByRoom}
+	// reads `current_save_id` from the index instead of opening every subroom row.
+	`CREATE INDEX IF NOT EXISTS idx_subroom_published ON subroom (room_id, current_save_id)`,
 	// Room saves (migrations/0008_subroom_saves.sql). A save is its own entity with a
 	// globally-unique, autoincrementing `SubRoomDataSaveId` — the same reason subrooms got
 	// their own table in 0007. It HAS to be global because a subroom points at saves by
@@ -274,6 +287,11 @@ export const SUBROOM_SCHEMA_DDL: string[] = [
 		data TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_subroom_save_sub ON subroom_save (sub_room_id)`,
+	// Each save's `CreatedAt` by id (same migration): the other half of that read. An index
+	// on an expression stores its value, so the timestamp comes from here and the save blob
+	// is never opened — the arrangement `idx_room_rank` uses for the ranking stub.
+	`CREATE INDEX IF NOT EXISTS idx_subroom_save_created
+	 ON subroom_save (sub_room_data_save_id, ${saveCreatedAt()})`,
 	// Per-subroom permission overrides (migrations/0009_subroom_permissions.sql). The room
 	// owner's permission table for one subroom, keyed by (permission, role) — that pair is
 	// what the client's PUT addresses, and re-sending it overwrites the stored row rather
@@ -4324,7 +4342,7 @@ export async function getHotRooms(
  * fallback.
  *
  * LISTABLE rooms only — the one caller ranks nothing else. Driven from `room` so the walk
- * starts on `idx_room_rank` and reaches only those rooms' subrooms (`idx_subroom_room`). That
+ * starts on `idx_room_rank` and reaches only those rooms' subrooms (`idx_subroom_published`). That
  * index's WHERE is exactly {@link LISTABLE_WHERE}, so the filter is answered by the index and
  * no room blob is read; `idx_room_public` left `exclude_from_lists` to be extracted per row.
  * Starting from `subroom` instead scans the whole table, and most of it is dorms: one per
@@ -4336,16 +4354,23 @@ export async function getHotRooms(
  * chose to scan `subroom` anyway and look each room up last — every dorm's subroom, save
  * and room blob read to keep a tenth of them (132,690 rows and 450-1500ms on production,
  * against 13,332 rows and ~48ms in this order).
+ *
+ * All three steps are answered from an INDEX. `idx_subroom_published` carries
+ * `current_save_id` and `idx_subroom_save_created` carries the save's `CreatedAt`, so neither
+ * the subroom rows nor the save blobs are opened; before those existed each of the ~4,400
+ * subrooms cost two table-row reads scattered over ~150 MB, which is what made a cold run
+ * take ~740ms. The save expression must stay {@link saveCreatedAt} to match its index.
  */
 async function lastPublishedAtByRoom(db: D1Database): Promise<Map<number, number>> {
 	// `json_extract` rather than parsing the row: only the save's timestamp is wanted, so
 	// the rest of the save record never has to cross the wire.
 	const { results } = await db
 		.prepare(
-			`SELECT s.room_id AS room_id, json_extract(sv.data, '$.CreatedAt') AS created_at
+			`SELECT s.room_id AS room_id, ${saveCreatedAt('sv.data')} AS created_at
 			 FROM room r INDEXED BY idx_room_rank
-			 CROSS JOIN subroom s INDEXED BY idx_subroom_room ON s.room_id = r.room_id
-			 CROSS JOIN subroom_save sv ON sv.sub_room_data_save_id = s.current_save_id
+			 CROSS JOIN subroom s INDEXED BY idx_subroom_published ON s.room_id = r.room_id
+			 CROSS JOIN subroom_save sv INDEXED BY idx_subroom_save_created
+			   ON sv.sub_room_data_save_id = s.current_save_id
 			 WHERE ${LISTABLE_WHERE}`
 		)
 		.all<{ room_id: number; created_at: string | null }>()
