@@ -494,6 +494,67 @@ it('serves a public head-count of the players actually online', async () => {
 	expect(await res.json()).toEqual({ status: 'online', players: 2 })
 })
 
+// The breakdown the Discord status bot polls. Pinned: point releases fold into their
+// build, an expired row is nobody, and the room list names only listable public rooms —
+// a dorm's occupant is counted in `players` but the dorm is not named to an anonymous
+// caller.
+it('serves the live breakdown by platform, build and public room', async () => {
+	await env.DB.prepare('DELETE FROM presence').run()
+	const now = Math.floor(Date.now() / 1000)
+	const live = now + PRESENCE_TTL_SECONDS
+	const room = (RoomId: number, Name: string, extra: object = {}) =>
+		env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(JSON.stringify({ RoomId, Name, IsDorm: false, Accessibility: 1, ...extra }))
+			.run()
+	await room(9101, 'Paintball')
+	await room(9102, 'DormRoom', { IsDorm: true })
+	await room(9103, 'Hidden', { ExcludeFromLists: true })
+	const write = (
+		accountId: number,
+		platform: number,
+		appVersion: string,
+		roomId: number | null,
+		expiresAt = live
+	) =>
+		env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					accountId,
+					platform,
+					appVersion,
+					roomInstance: roomId === null ? null : { roomInstanceId: accountId, roomId },
+					expiresAt,
+				})
+			)
+			.run()
+	await write(1, PlatformType.Oculus, '20250718.01', 9101)
+	await write(2, PlatformType.Oculus, '20250718.2', 9101)
+	await write(3, PlatformType.Steam, '20230414', 9102) // in a dorm
+	await write(4, PlatformType.Steam, '20230414', 9103) // in an unlisted room
+	await write(5, PlatformType.Steam, '20230414', null) // in a lobby
+	await write(6, PlatformType.Steam, '20230414', 9101, now - 1) // expired
+
+	const res = await SELF.fetch('https://example.com/api/stats/live', {
+		headers: { origin: 'https://s.example' },
+	})
+	expect(res.status).toBe(200)
+	expect(res.headers.get('access-control-allow-origin')).toBe('*')
+	const steam = { platform: 0, name: 'Steam', players: 3 }
+	const quest = { platform: 1, name: 'Quest', players: 2 }
+	expect(await res.json()).toEqual({
+		status: 'online',
+		players: 5,
+		platforms: [steam, quest],
+		versions: [
+			{ build: '20230414', players: 3, platforms: [steam] },
+			{ build: '20250718', players: 2, platforms: [quest] },
+		],
+		rooms: [{ roomId: 9101, name: 'Paintball', players: 2 }],
+		queriedAt: expect.any(Number),
+	})
+	await env.DB.prepare('DELETE FROM presence').run()
+})
+
 // The series behind `/stats`. What's pinned: samples fold into the range's bucket as its
 // PEAK, the average is over the raw samples (not over the buckets), samples outside the
 // window and other stat types stay out, and the range is a closed list.

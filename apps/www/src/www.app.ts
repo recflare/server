@@ -10,7 +10,7 @@ import {
 	ROOMIE_ENABLED_SETTING,
 	roomieEnabled,
 } from '@repo/domain/src/player-settings-kv'
-import { countOnlinePlayers } from '@repo/domain/src/presence-db'
+import { countOnlinePlayers, getOnlineSnapshot } from '@repo/domain/src/presence-db'
 import { revokeRole } from '@repo/domain/src/roles-db'
 import { getStatSeries } from '@repo/domain/src/stats-db'
 import { intVar, logger, withDefaultCors, withOnError } from '@repo/hono-helpers'
@@ -317,6 +317,25 @@ const app = new Hono<App>()
 			average: samples === 0 ? 0 : buckets.reduce((sum, b) => sum + b.sum, 0) / samples,
 			points: buckets.map((b) => ({ t: b.t, players: b.peak })),
 		})
+	})
+
+	// The live breakdown: the `/server-status` head-count split by platform, by client
+	// build and by room, for the Discord status bot (github.com/recflare/status) and any
+	// status page that wants more than one number. It exists so that bot can be a plain
+	// HTTP client — it used to run these queries itself, on database credentials of its own.
+	// Public and CORS-open on the same terms as `/server-status`.
+	//
+	// `rooms` names only listable public rooms (see getOnlineSnapshot), so `players` minus
+	// their sum is everyone in a lobby, a dorm or a private room. `queriedAt` is epoch
+	// seconds, there so a poller can print when the numbers were true rather than when it
+	// got around to posting them.
+	.get('/api/stats/live', withDefaultCors(), async (c) => {
+		const now = Math.floor(Date.now() / 1000)
+		const snapshot = await getOnlineSnapshot(c.env.DB, now)
+		// Presence moves on a heartbeat, not by the second, and the bot polls every few
+		// minutes; a minute of cache keeps a page full of viewers from each costing a scan.
+		c.header('cache-control', 'public, max-age=60')
+		return c.json({ status: 'online', ...snapshot, queriedAt: now })
 	})
 
 	// ---- Signup -------------------------------------------------------------

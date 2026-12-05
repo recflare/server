@@ -452,6 +452,137 @@ export async function countPlayersByRoom(
 }
 
 /**
+ * What a status page calls each client platform, keyed by the `PlatformType` integer a
+ * presence row carries. Display names, not the enum's: the client's `Oculus` is "Quest"
+ * to anyone reading a head-count.
+ */
+const PLATFORM_LABELS: Record<number, string> = {
+	0: 'Steam',
+	1: 'Quest',
+	2: 'PlayStation',
+	3: 'Xbox',
+	4: 'RecNet',
+	5: 'iOS',
+	6: 'Google Play',
+	7: 'Standalone',
+	8: 'Pico',
+}
+
+/** One platform's share of a head-count. */
+export interface PlatformCount {
+	/** The `PlatformType` integer, or null for a presence row that carries none. */
+	platform: number | null
+	/** Its display name; `platform N` for an integer with no label, `unknown` for null. */
+	name: string
+	players: number
+}
+
+/** The live breakdown behind `www`'s `/api/stats/live` — see {@link getOnlineSnapshot}. */
+export interface OnlineSnapshot {
+	/** Everyone online; equals {@link countOnlinePlayers} at the same instant. */
+	players: number
+	/** Busiest first. */
+	platforms: PlatformCount[]
+	/** Per build (`gameBuild`, or `unknown`), busiest first, each split by platform. */
+	versions: Array<{ build: string; players: number; platforms: PlatformCount[] }>
+	/** Listable public rooms with someone in them, busiest first. */
+	rooms: Array<{ roomId: number; name: string; players: number }>
+}
+
+/**
+ * Who is online right now, broken down by platform, client build and room — the numbers
+ * a status page or Discord bot shows, in one read. Unexpired presence only, lobby
+ * included, exactly the population {@link countOnlinePlayers} counts.
+ *
+ * `rooms` is the LISTABLE subset (no dorms, public, not `ExcludeFromLists` — the filter
+ * every public feed applies), so `players` minus the rooms' sum is everyone in a lobby,
+ * a dorm or a private room, and none of those rooms is named to an anonymous caller.
+ *
+ * Both statements go out as one batch, so the totals and the room list describe the same
+ * instant. Versions are folded to builds here rather than in SQL so `20250718.01` and
+ * `20250718.2` count together by the same {@link gameBuild} every gate uses.
+ */
+export async function getOnlineSnapshot(
+	db: D1Database,
+	now = nowSeconds()
+): Promise<OnlineSnapshot> {
+	const [byClient, byRoom] = await db.batch<Record<string, unknown>>([
+		db
+			.prepare(
+				`SELECT json_extract(data, '$.platform') AS platform,
+				        json_extract(data, '$.appVersion') AS appVersion,
+				        COUNT(*) AS n
+				 FROM presence
+				 WHERE expires_at > ?1
+				 GROUP BY 1, 2`
+			)
+			.bind(now),
+		db
+			.prepare(
+				`SELECT room.room_id AS roomId, room.name AS name, COUNT(*) AS n
+				 FROM presence
+				 JOIN room ON room.room_id = presence.room_id
+				 WHERE presence.expires_at > ?1
+				   AND presence.room_instance_id IS NOT NULL
+				   AND room.is_dorm IS NOT 1
+				   AND room.accessibility = 1
+				   AND room.exclude_from_lists IS NOT 1
+				 GROUP BY room.room_id
+				 ORDER BY n DESC, room.room_id`
+			)
+			.bind(now),
+	])
+
+	const busiestFirst = (a: PlatformCount, b: PlatformCount) =>
+		b.players - a.players || a.name.localeCompare(b.name)
+	const bump = (into: Map<number | null, PlatformCount>, platform: number | null, n: number) => {
+		const entry = into.get(platform) ?? {
+			platform,
+			name: platform === null ? 'unknown' : (PLATFORM_LABELS[platform] ?? `platform ${platform}`),
+			players: 0,
+		}
+		entry.players += n
+		into.set(platform, entry)
+	}
+
+	let players = 0
+	const platforms = new Map<number | null, PlatformCount>()
+	const builds = new Map<
+		string,
+		{ players: number; platforms: Map<number | null, PlatformCount> }
+	>()
+	for (const row of byClient?.results ?? []) {
+		const n = Number(row.n) || 0
+		const platform = typeof row.platform === 'number' ? row.platform : null
+		const build = gameBuild(typeof row.appVersion === 'string' ? row.appVersion : null) ?? 'unknown'
+		players += n
+		bump(platforms, platform, n)
+		const entry = builds.get(build) ?? { players: 0, platforms: new Map() }
+		entry.players += n
+		bump(entry.platforms, platform, n)
+		builds.set(build, entry)
+	}
+
+	return {
+		players,
+		platforms: [...platforms.values()].sort(busiestFirst),
+		versions: [...builds]
+			.map(([build, v]) => ({
+				build,
+				players: v.players,
+				platforms: [...v.platforms.values()].sort(busiestFirst),
+			}))
+			// Ties go to the newer build; builds order as plain strings.
+			.sort((a, b) => b.players - a.players || b.build.localeCompare(a.build)),
+		rooms: (byRoom?.results ?? []).map((row) => ({
+			roomId: Number(row.roomId),
+			name: typeof row.name === 'string' ? row.name : '',
+			players: Number(row.n) || 0,
+		})),
+	}
+}
+
+/**
  * Who is standing in each of a room's instances right now, keyed by instance id —
  * one grouped query rather than a lookup per instance, so the owner's instance list
  * stays a single read. Reads only unexpired presence; instances nobody is in are
