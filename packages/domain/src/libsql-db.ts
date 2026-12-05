@@ -223,17 +223,27 @@ class LibsqlDatabase implements D1Database {
 		return new LibsqlPreparedStatement(this.client, query)
 	}
 
-	/** One write transaction, like D1's: any statement failing rolls back the lot. */
+	/**
+	 * One transaction, like D1's: any statement failing rolls back the lot.
+	 *
+	 * A batch of nothing but SELECTs is opened READ-ONLY. A write transaction takes the
+	 * database's single write lock before its first statement, so a read batch opened as one
+	 * queues behind every writer in the fleet — the staff report search (a page and its
+	 * count) was measured waiting 8–34s for a lock it had no use for, against 15ms as a read.
+	 * The test is deliberately narrow: only a statement that STARTS with `SELECT` counts, so
+	 * a `WITH … INSERT` or anything else unrecognised stays on the write path.
+	 */
 	async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<Array<D1Result<T>>> {
-		const results = await this.client.batch(
-			statements.map((statement) => {
-				if (!(statement instanceof LibsqlPreparedStatement)) {
-					throw new TypeError('batch: every statement must come from this database')
-				}
-				return statement.toStatement()
-			}),
-			'write'
+		const batch = statements.map((statement) => {
+			if (!(statement instanceof LibsqlPreparedStatement)) {
+				throw new TypeError('batch: every statement must come from this database')
+			}
+			return statement.toStatement()
+		})
+		const readOnly = batch.every((statement) =>
+			/^\s*SELECT\b/i.test(typeof statement === 'string' ? statement : statement.sql)
 		)
+		const results = await this.client.batch(batch, readOnly ? 'read' : 'write')
 		return results.map((rs) => toResult<T>(rs))
 	}
 

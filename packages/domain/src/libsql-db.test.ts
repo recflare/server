@@ -113,6 +113,34 @@ describe('libsqlDatabase', () => {
 		expect(await db.prepare('SELECT COUNT(*) AS n FROM account').first<number>('n')).toBe(2)
 	})
 
+	it('opens a batch of SELECTs read-only, and anything with a write as a write', async () => {
+		const modes: string[] = []
+		const batch = client.batch.bind(client)
+		client.batch = ((statements: never, mode: never) => {
+			modes.push(mode)
+			return batch(statements, mode)
+		}) as Client['batch']
+
+		const [one, two] = await db.batch<{ n: number }>([
+			db.prepare('SELECT ?1 AS n').bind(1),
+			db.prepare('  select COUNT(*) AS n FROM account'),
+		])
+		expect(one!.results).toEqual([{ n: 1 }])
+		expect(two!.results).toEqual([{ n: 0 }])
+
+		await db.batch([
+			db.prepare('SELECT 1'),
+			db.prepare('INSERT INTO account (data) VALUES (?1)').bind('{"accountId":1,"username":"a"}'),
+		])
+		await db.batch([
+			db.prepare(
+				`WITH v(d) AS (VALUES ('{"accountId":2,"username":"b"}')) INSERT INTO account (data) SELECT d FROM v`
+			),
+		])
+		expect(modes).toEqual(['read', 'write', 'write'])
+		expect(await db.prepare('SELECT COUNT(*) AS n FROM account').first<number>('n')).toBe(2)
+	})
+
 	it('round-trips blobs and booleans', async () => {
 		await db.exec('CREATE TABLE blob (id INTEGER PRIMARY KEY, body BLOB, flag INTEGER)')
 		const bytes = new Uint8Array([1, 2, 3]).buffer
