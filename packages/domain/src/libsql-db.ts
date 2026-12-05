@@ -1,9 +1,10 @@
 /**
  * The shared `recflare` database on a libSQL server (Turso) instead of Cloudflare D1.
  *
- * D1 is the default and stays fully supported: every worker still binds it as `DB`, local
- * dev and vitest run on miniflare's D1, and an operator who never sets `LIBSQL_DB_URL`
- * never loads this. Set the URL (and its auth token) and the SAME workers read and write
+ * D1 is the default and stays fully supported: every worker's config binds it as `DB`,
+ * local dev and vitest run on miniflare's D1, and an operator who never sets `LIBSQL_DB_URL`
+ * never loads this. (A deploy WITH the URL leaves that binding off the worker — see
+ * run-wrangler-deploy — so `env.DB` is then only ever the adapter this module puts there.) Set the URL (and its auth token) and the SAME workers read and write
  * a libSQL database instead, through an adapter that presents the D1 API — `prepare`,
  * `bind`, `first`, `all`, `run`, `batch` — over `@libsql/client`. Nothing that queries the
  * database knows which backend it is on; the 400-odd `db: D1Database` signatures and the
@@ -34,7 +35,10 @@ import type { Client, InStatement, InValue, ResultSet } from '@libsql/client/web
 
 /** The bindings and vars the switch reads. Every D1-backed worker's Env satisfies this. */
 export interface DatabaseEnv {
-	/** The D1 binding — used as-is when no libSQL URL is configured. */
+	/**
+	 * The D1 binding — used as-is when no libSQL URL is configured. Absent at runtime on a
+	 * worker deployed with the URL, until {@link resolveDatabaseEnv} fills it in.
+	 */
 	DB: D1Database
 	/**
 	 * A libSQL server to use INSTEAD of `DB`, e.g. `libsql://<db>-<org>.turso.io`. Set from

@@ -72,10 +72,24 @@ NEEDS_D1=$(grep -q '"database_id": *"local"' "$CONFIG" 2>/dev/null && echo 1 || 
 NEEDS_KV=$(grep -q '"id": *"local"' "$CONFIG" 2>/dev/null && echo 1 || true)
 NEEDS_STORE=$(grep -q '"store_id": *"local"' "$CONFIG" 2>/dev/null && echo 1 || true)
 
+# Running on a libSQL server (Turso) instead of D1 — RECFLARE_LIBSQL_DB_URL set: the D1
+# binding is left OUT of the deployed worker. `withDatabase` (@repo/domain) puts the libSQL
+# adapter in `env.DB` before any handler runs, so nothing reads the binding, and leaving it
+# attached only invites confusion about which database is live — and would let a code path
+# that somehow missed the swap write to the stale D1 copy quietly, where without the binding
+# it fails loudly. Only the generated config loses it: the committed wrangler.jsonc keeps
+# the binding for local dev, the tests and `wrangler d1`, and unsetting the URL and
+# redeploying binds D1 again. RECFLARE_D1 is not needed for such a deploy.
+DROP_D1=""
+if [ -n "${RECFLARE_LIBSQL_DB_URL:-}" ] && grep -q '"d1_databases"' "$CONFIG" 2>/dev/null; then
+	DROP_D1=1
+	NEEDS_D1=""
+fi
+
 # Vite-built config: plain JSON, so jq does the splicing structurally (by binding
 # name for KV) rather than by line. Written beside the original so its relative
 # paths (main, assets.directory) still resolve. Gitignored; removed on exit.
-if [ "$CONFIG" = "$VITE_CONFIG" ] && { [ -n "$NEEDS_D1" ] || [ -n "$NEEDS_KV" ] || [ -n "$NEEDS_STORE" ]; }; then
+if [ "$CONFIG" = "$VITE_CONFIG" ] && { [ -n "$NEEDS_D1" ] || [ -n "$NEEDS_KV" ] || [ -n "$NEEDS_STORE" ] || [ -n "$DROP_D1" ]; }; then
 	GENERATED="dist/$DIR/wrangler.generated.json"
 	trap 'rm -f "$GENERATED"' EXIT
 
@@ -94,10 +108,13 @@ if [ "$CONFIG" = "$VITE_CONFIG" ] && { [ -n "$NEEDS_D1" ] || [ -n "$NEEDS_KV" ] 
 	jq \
 		--arg db "${RECFLARE_D1:-}" \
 		--arg store "${RECFLARE_SECRETS_STORE:-}" \
+		--arg dropd1 "$DROP_D1" \
 		--argjson kv "$KV_JSON" '
-		(.d1_databases // []) |= map(
-			if .database_id == "local" then .database_id = $db else . end
-		)
+		(if $dropd1 != "" then del(.d1_databases) else
+			(.d1_databases // []) |= map(
+				if .database_id == "local" then .database_id = $db else . end
+			)
+		end)
 		| (.kv_namespaces // []) |= map(
 			if .id == "local" then
 				.id = ($kv[.binding] //
@@ -111,12 +128,34 @@ if [ "$CONFIG" = "$VITE_CONFIG" ] && { [ -n "$NEEDS_D1" ] || [ -n "$NEEDS_KV" ] 
 	CONFIG="$GENERATED"
 fi
 
-if [ "$CONFIG" = "wrangler.jsonc" ] && { [ -n "$NEEDS_D1" ] || [ -n "$NEEDS_KV" ] || [ -n "$NEEDS_STORE" ]; }; then
+if [ "$CONFIG" = "wrangler.jsonc" ] && { [ -n "$NEEDS_D1" ] || [ -n "$NEEDS_KV" ] || [ -n "$NEEDS_STORE" ] || [ -n "$DROP_D1" ]; }; then
 	CONFIG="wrangler.generated.jsonc"
 	# Generated alongside the original so its relative paths (main, migrations_dir)
 	# still resolve. Gitignored; removed on exit so `wrangler dev` is unaffected.
 	trap 'rm -f wrangler.generated.jsonc wrangler.generated.tmp' EXIT
 	cp wrangler.jsonc wrangler.generated.jsonc
+
+	if [ -n "$DROP_D1" ]; then
+		# Cut the whole `"d1_databases": [ … ],` property, whether it is written on one line
+		# or opens here and closes on a later line holding only `]`. Anything else is a shape
+		# this doesn't know how to remove, and guessing would deploy a broken config.
+		awk '
+			skipping { if ($0 ~ /^[[:space:]]*\],?[[:space:]]*$/) skipping = 0; next }
+			/^[[:space:]]*"d1_databases"[[:space:]]*:[[:space:]]*\[/ {
+				cut++
+				if ($0 !~ /\],?[[:space:]]*$/) skipping = 1
+				next
+			}
+			{ print }
+			END {
+				if (cut != 1 || skipping) {
+					print "error: could not remove the d1_databases binding from wrangler.jsonc" >"/dev/stderr"
+					exit 3
+				}
+			}
+		' wrangler.generated.jsonc >wrangler.generated.tmp || exit 1
+		mv wrangler.generated.tmp wrangler.generated.jsonc
+	fi
 
 	if [ -n "$NEEDS_D1" ]; then
 		DB_ID=${RECFLARE_D1:-}
@@ -182,8 +221,8 @@ fi
 EXTRA_VARS=$(recflare_vars)
 
 # Using a libSQL server (Turso) instead of D1: RECFLARE_LIBSQL_DB_URL reaches the worker as the
-# LIBSQL_DB_URL var and switches `withDatabase` (@repo/domain) over; the D1 binding stays in
-# place, unused, so pointing back at D1 is unsetting the URL and redeploying. The token is NOT
+# LIBSQL_DB_URL var and switches `withDatabase` (@repo/domain) over; the D1 binding was left
+# out above (DROP_D1), and pointing back at D1 is unsetting the URL and redeploying. The token is NOT
 # a var — it is put as an encrypted worker secret after the deploy (secrets survive a deploy,
 # vars are replaced wholesale). The URL comes from .env and the token from .env.local, which
 # is not shared the way .env is; see .env.example.

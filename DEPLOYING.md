@@ -208,7 +208,9 @@ just migrate -F rooms        # or scope to one worker
 
 The workers can run on a [Turso](https://turso.tech) (libSQL) database instead of D1,
 with nothing else changing: same schema, same migrations, same workers. D1 stays the
-default and stays bound, so this is a switch, not a migration of the code. The
+default, so this is a switch, not a migration of the code. While it is on, `just deploy`
+leaves the D1 binding off the workers — only the Turso database is attached, and the D1
+database sits untouched in your account until you switch back or delete it. The
 switch is two settings — the URL in `.env`, and the auth token in `.env.local`:
 
 ```bash
@@ -237,7 +239,9 @@ wrangler d1 export recflare --remote --output recflare.sql   # from any D1-backe
 turso db shell recflare < recflare.sql
 ```
 
-To go back to D1, unset (or comment out) the URL and run `just deploy`. The
+To go back to D1, unset (or comment out) the URL and run `just deploy`, which binds D1
+again (`RECFLARE_D1` must still be set). D1 holds whatever it held when you left it:
+anything written to Turso since has to be carried back the same way it came. The
 token secret is left on the workers and ignored without a URL; remove it with
 `wrangler secret delete LIBSQL_DB_AUTH_TOKEN` per worker if you want it gone.
 
