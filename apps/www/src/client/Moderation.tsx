@@ -105,6 +105,8 @@ interface ReportRow {
 	banned_at: string | null
 	chat_message_id: number | null
 	image_id: number | null
+	/** The room a ROOM report is against — not `room_id`, where a report was filed from. */
+	reported_room_id?: number | null
 	/**
 	 * The reported photo's key on `img`, joined on by `www` (the `report` table stores only
 	 * the id). Null for a report that isn't against a photo, or one whose photo is gone.
@@ -343,7 +345,7 @@ function LiftedBan({
 }
 
 /**
- * What kind of thing a report is against. The five id columns are mutually exclusive and
+ * What kind of thing a report is against. The six id columns are mutually exclusive and
  * a row with none of them is an ordinary player report (see reports-db) — which is the
  * only way to tell the kinds apart, so it is worth a column of its own.
  */
@@ -353,6 +355,7 @@ function reportKind(report: ReportRow): string {
 	if (report.custom_avatar_item_id !== null) return KIND_LABEL.avatarItem
 	if (report.chat_message_id !== null) return KIND_LABEL.chat
 	if (report.image_id != null) return KIND_LABEL.photo
+	if (report.reported_room_id != null) return KIND_LABEL.room
 	return KIND_LABEL.player
 }
 
@@ -367,6 +370,7 @@ const KIND_LABEL: Record<ReportKind, string> = {
 	avatarItem: 'Avatar item',
 	chat: 'Chat message',
 	photo: 'Photo',
+	room: 'Room',
 }
 
 /**
@@ -379,6 +383,9 @@ function reportTarget(report: ReportRow): { href: string; title: string } | null
 	if (report.image_name && report.image_id != null) {
 		// The photo's own page rather than the bare file, so staff can delete it from there.
 		return { href: `/image/${report.image_id}`, title: `Photo #${report.image_id}` }
+	}
+	if (report.reported_room_id != null) {
+		return { href: `/rooms/${report.reported_room_id}`, title: `Room #${report.reported_room_id}` }
 	}
 	if (report.invention_id !== null) {
 		return {

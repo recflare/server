@@ -1382,6 +1382,7 @@ it('filters the report search by kind', async () => {
 	await createReport(env.DB, { ...base, details: 'photo', imageId: 913 })
 	await createReport(env.DB, { ...base, details: 'invention', inventionId: 914 })
 	await createReport(env.DB, { ...base, details: 'event', eventId: 915 })
+	await createReport(env.DB, { ...base, details: 'room', reportedRoomId: 916 })
 
 	const search = async (kind: string) =>
 		(
@@ -1393,11 +1394,12 @@ it('filters the report search by kind', async () => {
 	expect(await search('photo')).toEqual(['photo'])
 	expect(await search('invention')).toEqual(['invention'])
 	expect(await search('event')).toEqual(['event'])
+	expect(await search('room')).toEqual(['room'])
 	// A player report is one against none of the other kinds.
 	expect(await search('player')).toEqual(['player'])
 	expect(await search('chat')).toEqual([])
 	// An unknown kind is no filter, not "nothing".
-	expect((await search('bogus')).sort()).toEqual(['event', 'invention', 'photo', 'player'])
+	expect((await search('bogus')).sort()).toEqual(['event', 'invention', 'photo', 'player', 'room'])
 })
 
 // The search is the panel's way into the log, so each filter is pinned separately: a

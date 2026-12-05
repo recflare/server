@@ -3,7 +3,7 @@ import { describeRoute } from 'hono-openapi'
 
 import { getRoomById } from '@repo/domain'
 
-import { authedId } from '../http'
+import { authedId, unauthorized } from '../http'
 import {
 	AUTHED,
 	BareBoolean,
@@ -11,9 +11,13 @@ import {
 	json,
 	JsonArray,
 	QuickPlayResponse,
+	RoomReportRequest,
+	SuccessErrorEnvelope,
 	TagFilters,
+	UNAUTHORIZED_RESPONSE,
 	VerifyRoleRequest,
 } from '../openapi'
+import { createReport } from '../reports-db'
 
 import type { App } from '../context'
 
@@ -147,5 +151,74 @@ export const roomRoutes = new Hono<App>({ strict: false })
 				(r) => r.AccountId === accountId && typeof r.Role === 'number' && r.Role >= (role || 0)
 			)
 			return c.json(hasRole)
+		}
+	)
+
+	// Report a room. Stored in the `report` table the player, event, invention, item, chat
+	// and image reports use — same moderation life — with `reported_room_id` set. See
+	// migrations/0040_report_room.sql.
+	.post(
+		'/api/rooms/v3/report',
+		describeRoute({
+			tags: ['Rooms', 'Moderation'],
+			summary: 'Report a room',
+			description:
+				'Files a report against a room, as a row in the same `report` table the player, ' +
+				'event, invention, custom-avatar-item, chat and image reports go to — the same ' +
+				'submission with the same moderation life, which a moderator converts into a ban ' +
+				'the same way. What marks it as a room report is `reported_room_id`; the row’s ' +
+				'`reported_player_id` is the room’s CREATOR — who a moderator would act against ' +
+				'— read from the room rather than sent by the client. `room_id` stays null: that ' +
+				'column is where a player or event report was filed from, and this body names no ' +
+				'instance.\n\n' +
+				'The body is form-encoded (`RoomId=1979&Details=test&ReportCategory=103`), like ' +
+				'the player report. The reporter is the caller (from the bearer token), never a ' +
+				'body field. `ReportCategory` is stored verbatim. Nothing dedupes the rows, and ' +
+				'reporting your own room is allowed rather than being a special case.\n\n' +
+				'Answers the same `{ success, error }` envelope as the other reports, `error` ' +
+				'being an empty string rather than null, on the rejected branches too.',
+			security: AUTHED,
+			requestBody: form(RoomReportRequest, 'The report'),
+			responses: {
+				200: json(SuccessErrorEnvelope, '`{ success: true, error: "" }`'),
+				400: json(SuccessErrorEnvelope, 'No usable `RoomId` in the body'),
+				401: UNAUTHORIZED_RESPONSE,
+				404: json(SuccessErrorEnvelope, 'No such room'),
+			},
+		}),
+		async (c) => {
+			const reporterId = await authedId(c)
+			if (reporterId === null) return unauthorized(c)
+
+			const body = (await c.req.parseBody().catch(() => ({}))) as Record<string, unknown>
+			const field = (name: string): string | undefined => {
+				const raw = body[name]
+				return typeof raw === 'string' && raw !== '' ? raw : undefined
+			}
+			// `Number`, not `parseInt`: `12abc` is not room 12.
+			const roomId = Number(field('RoomId') ?? Number.NaN)
+			if (!Number.isInteger(roomId) || roomId <= 0) {
+				return c.json({ success: false, error: 'RoomId is required' }, 400)
+			}
+
+			// The room supplies the reported player. An unknown room is refused rather than
+			// filed against nobody: the row's reported player has to be someone, and a report
+			// naming a room that never existed isn't actionable.
+			const room = await getRoomById(c.env.DB, roomId)
+			const creatorId = room?.CreatorAccountId
+			if (typeof creatorId !== 'number') {
+				return c.json({ success: false, error: 'No such room' }, 404)
+			}
+
+			const category = Number(field('ReportCategory') ?? Number.NaN)
+			await createReport(c.env.DB, {
+				reporterPlayerId: reporterId,
+				reportedPlayerId: creatorId,
+				reportCategory: Number.isInteger(category) ? category : 0,
+				details: field('Details') ?? null,
+				reportedRoomId: roomId,
+			})
+
+			return c.json({ success: true, error: '' })
 		}
 	)

@@ -7491,6 +7491,54 @@ describe('player warnings', () => {
 })
 
 describe('rooms', () => {
+	test('POST /api/rooms/v3/report files a report row against the room', async () => {
+		const url = `${ORIGIN}/api/rooms/v3/report`
+		const post = async (fields: Record<string, string>, sub: string | null = '42') =>
+			exports.default.fetch(url, {
+				method: 'POST',
+				headers: {
+					...(sub === null ? {} : await bearer(sub)),
+					'Content-Type': 'application/x-www-form-urlencoded',
+				},
+				body: new URLSearchParams(fields).toString(),
+			})
+
+		// The body the client sends. Room 3 is owned by account 1; 42 reports it.
+		const res = await post({ RoomId: '3', Details: 'test', ReportCategory: '103' })
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({ success: true, error: '' })
+
+		// One row in the shared report table, marked as a room report by `reported_room_id`,
+		// with the reported player filled in FROM the room. `room_id` stays null: it is where
+		// a player report was filed from, and would make this row read as a player report.
+		const row = await env.DB.prepare('SELECT * FROM report WHERE reported_room_id = ?1')
+			.bind(3)
+			.first<Record<string, unknown>>()
+		expect(row).toMatchObject({
+			reporter_player_id: 42,
+			reported_player_id: 1, // the room's creator
+			report_category: 103,
+			details: 'test',
+			reported_room_id: 3,
+			room_id: null,
+			event_id: null,
+			invention_id: null,
+			image_id: null,
+			banned: 0,
+		})
+
+		const noId = await post({ Details: 'x' })
+		expect(noId.status).toBe(400)
+		expect(await noId.json()).toEqual({ success: false, error: 'RoomId is required' })
+
+		const unknown = await post({ RoomId: '999999' })
+		expect(unknown.status).toBe(404)
+		expect(await unknown.json()).toEqual({ success: false, error: 'No such room' })
+
+		// Auth-gated: the reporter comes from the token.
+		expect((await post({ RoomId: '3' }, null)).status).toBe(401)
+	})
+
 	test('POST /api/rooms/v1/verifyRole checks creator + room roles', async () => {
 		const verify = async (fields: Record<string, string>, sub?: string): Promise<boolean> => {
 			const res = await exports.default.fetch(`${ORIGIN}/api/rooms/v1/verifyRole`, {
@@ -11599,6 +11647,7 @@ describe('openapi', () => {
 			'POST /api/relationships/v2/removefriend',
 			'POST /api/relationships/v2/sendfriendrequest',
 			'POST /api/rooms/v1/verifyRole',
+			'POST /api/rooms/v3/report',
 			'POST /api/sanitize/v1',
 			'POST /api/sanitize/v1/isPure',
 			'POST /api/sanitize/v2/isAllowed/bulk',

@@ -1684,6 +1684,21 @@ export const VerifyRoleRequest = z.object({
 	context: z.string().optional().describe('e.g. MakerPen — accepted and ignored'),
 })
 
+/**
+ * `POST /api/rooms/v3/report` form body — a report against a room. Form-encoded, like the
+ * player report and unlike the JSON event and invention reports. The reporter is NOT in the
+ * body: it's the bearer token's player, and neither is the room's creator, who is read from
+ * the room.
+ */
+export const RoomReportRequest = z.object({
+	RoomId: z.string().describe('The room being reported'),
+	ReportCategory: z
+		.string()
+		.optional()
+		.describe('The reason picked in the report UI, e.g. `103`. Stored verbatim; unmapped'),
+	Details: z.string().optional().describe('The free-text description the reporter typed'),
+})
+
 // ---- Images ----------------------------------------------------------------
 
 /**

@@ -9,7 +9,7 @@
  * The `api` worker owns this schema/migration (migrations/0004_report.sql,
  * 0009_report_ban.sql, 0011_report_event.sql, 0016_report_invention.sql,
  * 0017_report_custom_avatar_item.sql, 0020_report_ban_audit.sql,
- * 0025_report_chat_message.sql and 0034_report_image.sql, applied under its own `migrations_table` so it doesn't clash
+ * 0025_report_chat_message.sql, 0034_report_image.sql and 0040_report_room.sql, applied under its own `migrations_table` so it doesn't clash
  * with the other workers' migrations that share the database).
  *
  * The moderation-side READS here — `searchReports`, `getTopReported`, `getBansInForce` —
@@ -26,6 +26,9 @@
  * `chat_message_id`, with the message's SENDER as the reported player — see
  * `POST /api/chatreport/createChatReport`. A reported IMAGE is the fifth: `image_id`, with
  * the player who took it as the reported player — see `POST /api/images/v1/{id}/report`.
+ * A reported ROOM is the sixth: `reported_room_id`, with the room's creator as the reported
+ * player — see `POST /api/rooms/v3/report`. (`room_id` is a different fact: where a player
+ * or event report was filed from.)
  * The five id columns are mutually exclusive; a row
  * with none of them is an ordinary player report. They are separate columns rather than one
  * polymorphic id because the keys differ in TYPE (numbers and a guid) and in what they key.
@@ -45,9 +48,10 @@
  * Schema DDL (mirror of migrations/0004_report.sql + 0009_report_ban.sql +
  * 0011_report_event.sql + 0016_report_invention.sql + 0017_report_custom_avatar_item.sql +
  * 0020_report_ban_audit.sql + 0025_report_chat_message.sql + 0029_report_ban_lifted.sql +
- * 0034_report_image.sql).
+ * 0034_report_image.sql + 0040_report_room.sql).
  *
- * None of `event_id`, `invention_id`, `custom_avatar_item_id`, `chat_message_id` or `image_id` is
+ * None of `event_id`, `invention_id`, `custom_avatar_item_id`, `chat_message_id`, `image_id` or
+ * `reported_room_id` is
  * indexed: each is written on every report of its kind and read by nothing — no query here filters on any of them,
  * and the reads that do exist go by player or by the ban flag. 0011's partial index over
  * `event_id` was dropped in 0016 rather than mirrored. Add one back alongside the query that
@@ -75,7 +79,8 @@ export const SCHEMA_DDL: string[] = [
 		chat_message_id INTEGER,
 		unbanned_by_player_id INTEGER,
 		unbanned_at TEXT,
-		image_id INTEGER
+		image_id INTEGER,
+		reported_room_id INTEGER
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_report_reported ON report (reported_player_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_report_reporter ON report (reporter_player_id)`,
@@ -161,6 +166,13 @@ export interface ReportRow {
 	 * read from the image, and there is no category or description to store.
 	 */
 	image_id: number | null
+	/**
+	 * The room this report is AGAINST, or NULL for any other kind — mutually exclusive with
+	 * the five id columns above. Not `room_id`, which is where a player or event report was
+	 * filed from and stays NULL here. See `POST /api/rooms/v3/report`: `reported_player_id`
+	 * is the room's creator, read from the room.
+	 */
+	reported_room_id: number | null
 }
 
 /**
@@ -188,6 +200,8 @@ export interface NewReport {
 	chatMessageId?: number | null
 	/** Set only when reporting an IMAGE; never set alongside the four above. */
 	imageId?: number | null
+	/** Set only when reporting a ROOM; never set alongside the five above. Not `roomId`. */
+	reportedRoomId?: number | null
 }
 
 /** Record a submitted report, returning the stored row (with its assigned id). */
@@ -197,8 +211,9 @@ export async function createReport(db: D1Database, input: NewReport): Promise<Re
 			`INSERT INTO report (
 				reporter_player_id, reported_player_id, report_category, details,
 				height_reporter, height_reported, room_id, room_instance_type, created_at,
-				event_id, invention_id, custom_avatar_item_id, chat_message_id, image_id
-			 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+				event_id, invention_id, custom_avatar_item_id, chat_message_id, image_id,
+				reported_room_id
+			 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
 			 RETURNING *`
 		)
 		.bind(
@@ -215,7 +230,8 @@ export async function createReport(db: D1Database, input: NewReport): Promise<Re
 			input.inventionId ?? null,
 			input.customAvatarItemId ?? null,
 			input.chatMessageId ?? null,
-			input.imageId ?? null
+			input.imageId ?? null,
+			input.reportedRoomId ?? null
 		)
 		.first<ReportRow>()
 	// RETURNING always yields the inserted row; the non-null assert keeps the caller
@@ -371,7 +387,15 @@ export async function banFromReport(
  * mutually exclusive, and a row with none of them is a plain player report — so each kind
  * is "its column is set", and `player` is "none of them are".
  */
-export const REPORT_KINDS = ['player', 'event', 'invention', 'avatarItem', 'chat', 'photo'] as const
+export const REPORT_KINDS = [
+	'player',
+	'event',
+	'invention',
+	'avatarItem',
+	'chat',
+	'photo',
+	'room',
+] as const
 export type ReportKind = (typeof REPORT_KINDS)[number]
 
 const REPORT_KIND_COLUMN: Record<Exclude<ReportKind, 'player'>, string> = {
@@ -380,6 +404,7 @@ const REPORT_KIND_COLUMN: Record<Exclude<ReportKind, 'player'>, string> = {
 	avatarItem: 'custom_avatar_item_id',
 	chat: 'chat_message_id',
 	photo: 'image_id',
+	room: 'reported_room_id',
 }
 
 /** A `kind` from a query string, or null for none or one this doesn't know. */
