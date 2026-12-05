@@ -257,6 +257,46 @@ async function readUploadForm(
 	}
 }
 
+/**
+ * The presign list as JSON, plain or gzip (Studio's request builder can compress it). The
+ * decoded body is capped, so a small compressed request cannot expand without bound.
+ */
+async function readJsonBody(
+	request: Request,
+	limit: number
+): Promise<{ body: unknown } | { error: string; status: 400 | 413 | 415 }> {
+	const encoding = request.headers.get('content-encoding')?.trim().toLowerCase()
+	if (encoding && encoding !== 'identity' && encoding !== 'gzip')
+		return { error: 'Unsupported request encoding.', status: 415 }
+	let tooLarge = false
+	try {
+		let stream = request.body
+		if (!stream) return { error: 'Invalid upload list.', status: 400 }
+		if (encoding === 'gzip') stream = stream.pipeThrough(new DecompressionStream('gzip'))
+		let decodedBytes = 0
+		stream = stream.pipeThrough(
+			new TransformStream<Uint8Array, Uint8Array>({
+				transform(chunk, controller) {
+					decodedBytes += chunk.byteLength
+					if (decodedBytes > limit) {
+						tooLarge = true
+						throw new Error('Decoded request exceeds limit')
+					}
+					controller.enqueue(chunk)
+				},
+			})
+		)
+		return { body: JSON.parse(await new Response(stream).text()) }
+	} catch {
+		return tooLarge
+			? { error: 'The upload list is too large.', status: 413 }
+			: { error: 'Invalid upload list.', status: 400 }
+	}
+}
+
+/** Plenty for thousands of `{ Hash, OwnershipProof }` entries. */
+const MAX_PRESIGN_LIST_BYTES = 1024 * 1024
+
 const app = new Hono<App>()
 	.use(
 		'*',
@@ -342,7 +382,8 @@ const app = new Hono<App>()
 			summary: 'Presign Studio source file uploads straight to R2',
 			security: AUTHED,
 			description: [
-				'Takes the SDK’s `UploadFileResponseDTO` list for the files it is about to upload:',
+				'Takes the SDK’s `UploadFileResponseDTO` list (JSON, plain or `Content-Encoding: gzip`)',
+				'for the files it is about to upload:',
 				'`Hash` is each file’s base64 SHA-256 and `OwnershipProof` its length in bytes.',
 				'Answers the same list in order with `Filename` (the content name the SDK’s',
 				'manifest uses) and `OwnershipProof` set to a presigned `PUT` for',
@@ -356,15 +397,20 @@ const app = new Hono<App>()
 				200: { description: 'One presigned upload per file, in request order' },
 				400: json(ErrorResponse, 'A malformed file list'),
 				401: UNAUTHORIZED_RESPONSE,
-				413: json(ErrorResponse, 'A file over the size limit'),
+				413: json(ErrorResponse, 'A file over the size limit, or a list over 1 MiB'),
+				415: json(ErrorResponse, 'A content encoding other than gzip'),
 				503: json(ErrorResponse, 'The R2 credentials are not configured'),
 			},
 		}),
 		async (c) => {
 			const id = await validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
 			if (id === null) return c.body(null, 401)
-			const body = await c.req.json().catch(() => null)
-			const planned = planSourceUploads(body, maxSourceFileBytes(c.env.MAX_SOURCE_UPLOAD_BYTES))
+			const read = await readJsonBody(c.req.raw, MAX_PRESIGN_LIST_BYTES)
+			if ('error' in read) return c.json({ error: read.error }, read.status)
+			const planned = planSourceUploads(
+				read.body,
+				maxSourceFileBytes(c.env.MAX_SOURCE_UPLOAD_BYTES)
+			)
 			if ('error' in planned) return c.json({ error: planned.error }, planned.status)
 			const config = await r2UploadConfig(c.env)
 			if (config === null)

@@ -761,7 +761,8 @@ it('POST /upload/unityassets/presign signs one PUT per file, bound to its length
 		'42'
 	)
 	expect(res.status).toBe(200)
-	const answers = await res.json<Array<{ Filename: string; Hash: string; OwnershipProof: string }>>()
+	const answers =
+		await res.json<Array<{ Filename: string; Hash: string; OwnershipProof: string }>>()
 	expect(answers).toHaveLength(2)
 
 	// The same content names the multipart route gives the same bytes, in request order.
@@ -812,4 +813,45 @@ it('POST /upload/unityassets/presign refuses no token, a bad list and an oversiz
 		if (original === undefined) delete env.MAX_SOURCE_UPLOAD_BYTES
 		else env.MAX_SOURCE_UPLOAD_BYTES = original
 	}
+})
+
+// Studio's request builder gzips the list and sets Content-Encoding: gzip, as the SDK sends it.
+const gzip = async (text: string) =>
+	new Uint8Array(
+		await new Response(
+			new Blob([new TextEncoder().encode(text)]).stream().pipeThrough(new CompressionStream('gzip'))
+		).arrayBuffer()
+	)
+const gzipPresign = async (body: Uint8Array, encoding = 'gzip') =>
+	SELF.fetch(`${ORIGIN}/upload/unityassets/presign`, {
+		method: 'POST',
+		headers: {
+			...(await bearer('42', [])),
+			'content-type': 'application/json; charset=utf-8',
+			'content-encoding': encoding,
+		},
+		body,
+	})
+
+it('POST /upload/unityassets/presign takes the list gzip-compressed, as the SDK sends it', async () => {
+	const bytes = new TextEncoder().encode('gzip source')
+	const hash = b64(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+	const list = [{ Hash: hash, OwnershipProof: String(bytes.length) }]
+	const compressed = await gzip(JSON.stringify(list))
+	expect([compressed[0], compressed[1]]).toEqual([0x1f, 0x8b])
+	const res = await gzipPresign(compressed)
+	expect(res.status).toBe(200)
+	const plain = await (await sourcePresign(list, '42')).json<Array<{ Filename: string }>>()
+	expect(
+		(await res.json<Array<{ Filename: string; Hash: string }>>()).map((a) => [a.Filename, a.Hash])
+	).toEqual([[plain[0]!.Filename, hash]])
+})
+
+it('POST /upload/unityassets/presign bounds a compressed list and refuses other encodings', async () => {
+	// 2 MiB of JSON that compresses to a few KiB: refused once decoding passes 1 MiB.
+	const bomb = await gzip(`[{"Hash":"${'A'.repeat(2 * 1024 * 1024)}","OwnershipProof":"1"}]`)
+	expect(bomb.length).toBeLessThan(64 * 1024)
+	expect((await gzipPresign(bomb)).status).toBe(413)
+	expect((await gzipPresign(new TextEncoder().encode('not gzip'))).status).toBe(400)
+	expect((await gzipPresign(await gzip('[]'), 'br')).status).toBe(415)
 })
