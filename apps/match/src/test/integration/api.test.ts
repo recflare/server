@@ -434,6 +434,9 @@ describe('public endpoints', () => {
 				voiceConnectionInfo: null,
 				voiceServerId: null,
 				experiments: null,
+				// The batch lookup's own two: in no room, so both off.
+				hasAntiCheat: false,
+				hasMakerPen: false,
 			},
 		])
 	})
@@ -1346,7 +1349,9 @@ describe('public endpoints', () => {
 		expect(live.errorCode).toBe(0)
 		expect(live.roomInstance).toMatchObject({ eventId: 12, roomInstanceType: 6 })
 		const instance = live.roomInstance.roomInstanceId
-		const stored = await env.DB.prepare('SELECT room_instance_type FROM room_instance WHERE id = ?1')
+		const stored = await env.DB.prepare(
+			'SELECT room_instance_type FROM room_instance WHERE id = ?1'
+		)
 			.bind(instance)
 			.first<{ room_instance_type: number }>()
 		expect(stored!.room_instance_type).toBe(6)
@@ -1365,9 +1370,9 @@ describe('public endpoints', () => {
 		})
 		expect(await tachyonEvent(`instance=${instance}`)).toEqual({ eventId: 12, canBroadcast: false })
 		// Event 9 is single-instance and long over: its instance still names it.
-		expect(
-			await tachyonEvent(`instance=${ended.roomInstance.roomInstanceId}&account=300`)
-		).toEqual({ eventId: 9, canBroadcast: false })
+		expect(await tachyonEvent(`instance=${ended.roomInstance.roomInstanceId}&account=300`)).toEqual(
+			{ eventId: 9, canBroadcast: false }
+		)
 		expect(await tachyonEvent('instance=99999999&account=300')).toEqual({
 			eventId: 0,
 			canBroadcast: false,
@@ -2021,7 +2026,8 @@ describe('auth-gated endpoints', () => {
 		// instances one process hosts, so an event's instances must not be spread over the pool.
 		const original = env.TACHYON_HOST_PORT
 		try {
-			env.TACHYON_HOST_PORT = '198.51.100.10:7777,198.51.100.10:7778,198.51.100.11:7777,198.51.100.12:7777'
+			env.TACHYON_HOST_PORT =
+				'198.51.100.10:7777,198.51.100.10:7778,198.51.100.11:7777,198.51.100.12:7777'
 			const voiceFor = async (player: string, roomInstanceId: number) => {
 				const res = await exports.default.fetch(
 					`${ORIGIN}/player/connection-info?roomInstanceId=${roomInstanceId}`,
@@ -2616,6 +2622,74 @@ describe('auth-gated endpoints', () => {
 			{ playerId: 9713, isOnline: true, appVersion: '20250424.01' },
 			{ playerId: 9714, isOnline: false, appVersion: '20250718.01' },
 		])
+	})
+
+	// The batch lookup also says what each player's room means for them: whether the room's
+	// owner switched anticheat on, and whether the player holds the maker pen there — the
+	// creator by default, anyone else only through an override stored at their role on the
+	// subroom they are standing in.
+	test('GET /player reports the room’s anticheat and the player’s maker pen', async () => {
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: 98_100,
+					Name: 'AnticheatRoom',
+					CreatorAccountId: 9801,
+					hasAnticheat: true,
+				})
+			)
+			.run()
+		await env.DB.batch([
+			env.DB.prepare(
+				'INSERT INTO room_role (account_id, room_id, role) VALUES (9802, 98100, 10), (9805, 98100, 10)'
+			),
+			// Hosts get the pen in subroom 98101 only.
+			env.DB.prepare(
+				`INSERT INTO subroom_permission (sub_room_id, permission, role, type, value)
+				 VALUES (98101, 'CAN_USE_MAKER_PEN', 10, 0, 'True')`
+			),
+		])
+		const standIn = (
+			accountId: number,
+			roomInstance: { roomId: number; subRoomId: number } | null
+		) =>
+			setPresence(env.DB, {
+				accountId,
+				roomInstance,
+				statusVisibility: 0,
+				deviceClass: 0,
+				vrMovementMode: 1,
+				platform: 0,
+				appVersion: '20230414',
+			})
+		await standIn(9801, { roomId: 98_100, subRoomId: 98_101 }) // the creator
+		await standIn(9802, { roomId: 98_100, subRoomId: 98_101 }) // a host, where hosts hold it
+		await standIn(9805, { roomId: 98_100, subRoomId: 98_102 }) // a host, in another subroom
+		await standIn(9803, { roomId: 98_100, subRoomId: 98_101 }) // a visitor
+		await standIn(9806, null) // online, in no room
+
+		const players = (await (
+			await exports.default.fetch(
+				`${ORIGIN}/player?id=9801&id=9802&id=9805&id=9803&id=9806&id=9804`
+			)
+		).json()) as Array<Record<string, unknown>>
+		expect(players).toMatchObject([
+			{ playerId: 9801, hasAntiCheat: true, hasMakerPen: true },
+			{ playerId: 9802, hasAntiCheat: true, hasMakerPen: true },
+			{ playerId: 9805, hasAntiCheat: true, hasMakerPen: false },
+			{ playerId: 9803, hasAntiCheat: true, hasMakerPen: false },
+			{ playerId: 9806, isOnline: true, hasAntiCheat: false, hasMakerPen: false },
+			{ playerId: 9804, isOnline: false, hasAntiCheat: false, hasMakerPen: false },
+		])
+
+		// Switched off by the owner, it reads false for everyone in the room.
+		await env.DB.prepare(
+			"UPDATE room SET data = json_set(data, '$.hasAnticheat', json('false')) WHERE room_id = 98100"
+		).run()
+		const [creator] = (await (
+			await exports.default.fetch(`${ORIGIN}/player?id=9801`)
+		).json()) as Array<Record<string, unknown>>
+		expect(creator).toMatchObject({ hasAntiCheat: false, hasMakerPen: true })
 	})
 
 	// A player who quit and relaunched on a new build heartbeats with a NEW token against

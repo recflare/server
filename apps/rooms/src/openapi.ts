@@ -882,6 +882,14 @@ export const AccessibilityRequest = z.object({
 })
 
 /**
+ * `PUT /rooms/{roomId}/anticheat` — the room's anticheat switch. recflare's own, called
+ * from the website's room page; stored as `hasAnticheat` on the room.
+ */
+export const AnticheatRequest = z.object({
+	enabled: z.string().describe('`true` switches the room’s anticheat on; `false` switches it off'),
+})
+
+/**
  * `PUT /rooms/{roomId}/exclude` — the staff listing toggle. Not a game endpoint: the real
  * service set `ExcludeFromLists` / `ExcludeFromSearch` from an admin tool the client never
  * had a screen for, so this is recflare's own, called from the website's room page.
