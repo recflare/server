@@ -63,6 +63,7 @@ import {
 	banReportHandler,
 	bansInForceHandler,
 	clearDormHandler,
+	clearIpsHandler,
 	clearPasswordHandler,
 	deleteReportHandler,
 	getCuratedRowHandler,
@@ -1029,6 +1030,12 @@ const app = new Hono<App>()
 		'/api/staff/players/:id/clear-dorm',
 		requirePermission(PERMISSIONS.PLAYERS_FIX),
 		clearDormHandler
+	)
+	// Deletes the player's `account_ip` history, which the ban-evasion IP arm matches on.
+	.post(
+		'/api/staff/players/:id/clear-ips',
+		requirePermission(PERMISSIONS.PLAYERS_FIX),
+		clearIpsHandler
 	)
 	// The signed-in developer's OWN sandbox flag: read it, and opt in or out. Developer-only:
 	// moderators get moderation tools and nothing else; `match` honours it on the next join.

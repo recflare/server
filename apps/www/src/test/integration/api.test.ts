@@ -8,7 +8,11 @@ import {
 } from 'cloudflare:test'
 import { beforeAll, expect, it } from 'vitest'
 
-import { ACCOUNT_IP_SCHEMA_DDL, recordAccountIp } from '@repo/domain/src/account-ip-db'
+import {
+	ACCOUNT_IP_SCHEMA_DDL,
+	listAccountIps,
+	recordAccountIp,
+} from '@repo/domain/src/account-ip-db'
 import {
 	SCHEMA_DDL as ACCOUNT_SCHEMA_DDL,
 	getAccount,
@@ -1285,6 +1289,7 @@ it('refuses every staff endpoint without a token, and without a staff role', asy
 		'/api/staff/players/1/username-changes',
 		'/api/staff/players/1/clear-password',
 		'/api/staff/players/1/clear-dorm',
+		'/api/staff/players/1/clear-ips',
 		'/api/staff/studio-access',
 		'/api/staff/players/1/grant-plus',
 	]
@@ -2906,6 +2911,31 @@ it('clears a player’s password so they can set a new one in game', async () =>
 		{ actor: 8110, data: { playerId: 8320, hadPassword: false } },
 	])
 	expect((await staffPost('/api/staff/players/8397/clear-password', 8110, {})).status).toBe(404)
+})
+
+it('clears a player’s IP history and nobody else’s', async () => {
+	await updateAccount(env.DB, 8330, { username: 'Roamer', lastLoginIp: '203.0.113.30' })
+	await recordAccountIp(env.DB, 8330, '203.0.113.30')
+	await recordAccountIp(env.DB, 8330, '198.51.100.30')
+	await recordAccountIp(env.DB, 8331, '203.0.113.30')
+
+	let res = await staffPost('/api/staff/players/8330/clear-ips', 8110, {})
+	expect(res.status).toBe(200)
+	expect(await res.json()).toEqual({ playerId: 8330, cleared: 2 })
+	expect(await listAccountIps(env.DB, 8330)).toEqual([])
+	// Another account on the same address keeps its row, and the blob's address stays.
+	expect((await listAccountIps(env.DB, 8331)).map((r) => r.ip)).toEqual(['203.0.113.30'])
+	expect((await getAccount(env.DB, 8330))?.lastLoginIp).toBe('203.0.113.30')
+
+	// Clearing it again is harmless, and says there was nothing to clear.
+	res = await staffPost('/api/staff/players/8330/clear-ips', 8110, {})
+	expect(await res.json()).toEqual({ playerId: 8330, cleared: 0 })
+
+	expect(await auditRows('clear_ips', 8330)).toEqual([
+		{ actor: 8110, data: { playerId: 8330, cleared: 2 } },
+		{ actor: 8110, data: { playerId: 8330, cleared: 0 } },
+	])
+	expect((await staffPost('/api/staff/players/8395/clear-ips', 8110, {})).status).toBe(404)
 })
 
 it('clears a player’s dorm by publishing an empty save over the newest one', async () => {

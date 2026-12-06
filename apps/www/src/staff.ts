@@ -1,6 +1,7 @@
 import {
 	addUsernameChange,
 	addXp,
+	clearAccountIps,
 	clearDormSaveBlob,
 	clearPasswordHash,
 	createGift,
@@ -1862,6 +1863,27 @@ export async function clearDormHandler(c: Context<App>) {
 	await recordPlayerAudit(c, 'clear_dorm', { playerId, ...cleared })
 	logger.info('staff cleared a dorm', { moderatorId: staffId(c), playerId, ...cleared })
 	return c.json({ playerId, ...cleared })
+}
+
+/**
+ * Delete a player's `account_ip` history — every address they have been seen from — for an
+ * account the ban-evasion IP arm keeps tying to somebody else's ban (a shared network, a
+ * VPN exit). `cleared` is how many addresses went; clearing an empty history succeeds, and
+ * is still logged. The account's `signupIp` and `lastLoginIp` stay, so those two still
+ * match, and the next token grant records the player's current address again.
+ */
+export async function clearIpsHandler(c: Context<App>) {
+	const playerId = playerIdParam(c)
+	if (playerId === null) return c.json({ error: 'A numeric player id is required' }, 400)
+
+	if ((await getAccount(c.env.DB, playerId)) === null) {
+		return c.json({ error: 'No such player' }, 404)
+	}
+	const cleared = await clearAccountIps(c.env.DB, playerId)
+
+	await recordPlayerAudit(c, 'clear_ips', { playerId, cleared })
+	logger.info('staff cleared an ip history', { moderatorId: staffId(c), playerId, cleared })
+	return c.json({ playerId, cleared })
 }
 
 /**

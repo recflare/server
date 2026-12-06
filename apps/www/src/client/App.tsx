@@ -2573,6 +2573,7 @@ function StaffPlayerActions({
 	const [message, setMessage] = useState('')
 	const [confirmingClear, setConfirmingClear] = useState(false)
 	const [confirmingDorm, setConfirmingDorm] = useState(false)
+	const [confirmingIps, setConfirmingIps] = useState(false)
 	const [itemId, setItemId] = useState('')
 	const [xp, setXp] = useState('')
 	const gift = useAction()
@@ -2581,6 +2582,7 @@ function StaffPlayerActions({
 	const usernameChange = useAction()
 	const clearPassword = useAction()
 	const clearDorm = useAction()
+	const clearIps = useAction()
 	const grantPlus = useAction()
 	const base = `/api/staff/players/${account.accountId}`
 
@@ -2843,6 +2845,40 @@ function StaffPlayerActions({
 						Clear dorm
 					</button>
 				)}
+				{confirmingIps ? (
+					<>
+						<button
+							type="submit"
+							disabled={clearIps.pending}
+							onClick={() =>
+								void clearIps.run(async () => {
+									const res = await call<{ cleared: number }>(`${base}/clear-ips`, {
+										authed: true,
+										method: 'POST',
+									})
+									setConfirmingIps(false)
+									return res.cleared === 0
+										? `@${account.username} had no IPs on record.`
+										: `Cleared ${res.cleared} IP${res.cleared === 1 ? '' : 's'} from @${account.username}'s history.`
+								})
+							}
+						>
+							{clearIps.pending ? 'Clearing…' : 'Confirm clear IPs'}
+						</button>
+						<button
+							type="button"
+							className="linkish"
+							disabled={clearIps.pending}
+							onClick={() => setConfirmingIps(false)}
+						>
+							Cancel
+						</button>
+					</>
+				) : (
+					<button type="submit" onClick={() => setConfirmingIps(true)}>
+						Clear IPs
+					</button>
+				)}
 				<button
 					type="submit"
 					onClick={() =>
@@ -2861,12 +2897,19 @@ function StaffPlayerActions({
 				again — a dorm saved in a newer client won&apos;t. It publishes a new, empty save; the old
 				one stays in the dorm&apos;s save history and can be restored.
 			</p>
+			<p className="hint">
+				<strong>Clear IPs:</strong> Deletes every address this account has been seen from, which
+				ban-evasion matching uses. It can&apos;t be undone. Their signup and last-login IPs stay,
+				and their current address is recorded again the next time they sign in.
+			</p>
 			{usernameChange.error && <p className="error">{usernameChange.error}</p>}
 			{usernameChange.done && <p className="ok">{usernameChange.done}</p>}
 			{clearPassword.error && <p className="error">{clearPassword.error}</p>}
 			{clearPassword.done && <p className="ok">{clearPassword.done}</p>}
 			{clearDorm.error && <p className="error">{clearDorm.error}</p>}
 			{clearDorm.done && <p className="ok">{clearDorm.done}</p>}
+			{clearIps.error && <p className="error">{clearIps.error}</p>}
+			{clearIps.done && <p className="ok">{clearIps.done}</p>}
 			{grantPlus.error && <p className="error">{grantPlus.error}</p>}
 			{grantPlus.done && <p className="ok">{grantPlus.done}</p>}
 		</section>
