@@ -11658,6 +11658,7 @@ describe('openapi', () => {
 			'PUT /api/inventions/v2/metadata',
 			'PUT /api/playerevents/v2/{eventId}/accessibility',
 			'PUT /api/playerevents/v2/{eventId}/description',
+			'PUT /api/playerevents/v2/{eventId}/multiinstance',
 			'PUT /api/playerevents/v2/{eventId}/name',
 			'PUT /api/playerevents/v2/{eventId}/tags',
 			'PUT /api/playerevents/v2/{eventId}/time',
