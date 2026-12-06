@@ -58,7 +58,6 @@ const TAB_IDS = new Set<string>(TABS.map((t) => t.id))
 type View =
 	| { kind: 'tab'; tab: Tab }
 	| { kind: 'player'; playerId: number }
-	| { kind: 'ban'; reportId: number }
 	| { kind: 'report'; reportId: number }
 
 function viewForPath(path: string): View {
@@ -68,10 +67,9 @@ function viewForPath(path: string): View {
 	const player = /^players\/(\d+)$/.exec(rest)
 	if (player) return { kind: 'player', playerId: Number.parseInt(player[1]!, 10) }
 
-	const ban = /^reports\/(\d+)\/ban$/.exec(rest)
-	if (ban) return { kind: 'ban', reportId: Number.parseInt(ban[1]!, 10) }
-
-	const report = /^reports\/(\d+)$/.exec(rest)
+	// `/ban` was once a page of its own; the form now sits on the report's page, and an old
+	// link to it (a bookmark, one pasted in chat) should still land on that report.
+	const report = /^reports\/(\d+)(?:\/ban)?$/.exec(rest)
 	if (report) return { kind: 'report', reportId: Number.parseInt(report[1]!, 10) }
 
 	// An unknown segment falls back to the queue rather than rendering nothing: these paths
@@ -537,7 +535,7 @@ function ReportLink({ report, navigate }: { report: ReportRow; navigate: (to: st
 		<button
 			type="button"
 			className="linkish"
-			onClick={() => navigate(`/moderation/reports/${report.id}/ban`)}
+			onClick={() => navigate(`/moderation/reports/${report.id}`)}
 		>
 			report #{report.id}
 		</button>
@@ -663,10 +661,6 @@ export function ModerationPage({
 		(playerId: number) => navigate(`/moderation/players/${playerId}`),
 		[navigate]
 	)
-	const openBan = useCallback(
-		(report: ReportRow) => navigate(`/moderation/reports/${report.id}/ban`),
-		[navigate]
-	)
 	const openReport = useCallback(
 		(report: ReportRow) => navigate(`/moderation/reports/${report.id}`),
 		[navigate]
@@ -726,12 +720,9 @@ export function ModerationPage({
 					playerId={view.playerId}
 					revision={revision}
 					navigate={navigate}
-					onBan={openBan}
 				/>
-			) : view.kind === 'ban' ? (
-				<BanDialog reportId={view.reportId} navigate={navigate} />
 			) : view.kind === 'report' ? (
-				<ReportDetail reportId={view.reportId} navigate={navigate} onBan={openBan} />
+				<ReportDetail reportId={view.reportId} navigate={navigate} />
 			) : (
 				<div className="workspace mod-workspace">
 					<nav className="vtabs">
@@ -759,23 +750,20 @@ export function ModerationPage({
 								revision={revision}
 								navigate={navigate}
 								onOpenPlayer={openPlayer}
-								onBan={openBan}
 								onView={openReport}
 								onChanged={changed}
 							/>
 						) : view.tab === 'bans' ? (
 							<StandingBans revision={revision} onOpenPlayer={openPlayer} onChanged={changed} />
 						) : (
-							// Filing a report navigates straight to the ban dialog for it — filing one
-							// is almost always the first half of banning somebody, and the new report's
-							// id is then in the URL, so the ban is a real page rather than a modal that
-							// a reload would lose.
+							// Filing a report navigates straight to its page, where the ban form is —
+							// filing one is almost always the first half of banning somebody.
 							// `?player=` pre-fills who it's against — the Report link on a player's
 							// profile page lands here with it.
 							<FileReport
 								selfId={account.accountId}
 								initialPlayer={new URLSearchParams(search).get('player') ?? ''}
-								onFiled={openBan}
+								onFiled={openReport}
 							/>
 						)}
 					</div>
@@ -1032,7 +1020,6 @@ function ReportSearch({
 	revision,
 	navigate,
 	onOpenPlayer,
-	onBan,
 	onView,
 	onChanged,
 }: {
@@ -1040,7 +1027,6 @@ function ReportSearch({
 	revision: number
 	navigate: (to: string) => void
 	onOpenPlayer: (id: number) => void
-	onBan: (report: ReportRow) => void
 	onView: (report: ReportRow) => void
 	onChanged: () => void
 }) {
@@ -1238,7 +1224,6 @@ function ReportSearch({
 						reports={reports}
 						names={names}
 						onOpenPlayer={onOpenPlayer}
-						onBan={onBan}
 						onView={onView}
 						onChanged={onChanged}
 					/>
@@ -1279,7 +1264,6 @@ function ReportTable({
 	reports,
 	names,
 	onOpenPlayer,
-	onBan,
 	onView,
 	onChanged,
 	navigate,
@@ -1287,8 +1271,10 @@ function ReportTable({
 	reports: ReportRow[]
 	names: Map<number, PublicAccount>
 	onOpenPlayer?: (id: number) => void
-	onBan: (report: ReportRow) => void
-	/** Opens the report's own page, where the details are rendered whole. */
+	/**
+	 * Opens the report's own page, where the details are rendered whole — and where the
+	 * ban form is, so the row's Ban goes there too.
+	 */
 	onView: (report: ReportRow) => void
 	onChanged: () => void
 	/** Links each name to its profile — where the table isn't already opening players. */
@@ -1356,7 +1342,7 @@ function ReportTable({
 									<LiftBanButton report={report} onDone={onChanged} />
 								) : (
 									<>
-										<button className="linkish accent" onClick={() => onBan(report)}>
+										<button className="linkish accent" onClick={() => onView(report)}>
 											{banLifted(report) ? 'Ban again' : 'Ban'}
 										</button>
 										{/* Not offered while a ban sits on the row: the ban lives on the
@@ -1430,17 +1416,15 @@ function ReportDetails({ details }: { details: string }) {
 
 /**
  * One report on its own page (`/moderation/reports/:id`): everything on the row, with the
- * details rendered as markdown, and the same actions the tables offer. Read from the
- * server rather than handed down, so the URL can be pasted to a colleague.
+ * details rendered as markdown, and the place a ban on it is handed down or lifted. Read
+ * from the server rather than handed down, so the URL can be pasted to a colleague.
  */
 function ReportDetail({
 	reportId,
 	navigate,
-	onBan,
 }: {
 	reportId: number
 	navigate: (to: string) => void
-	onBan: (report: ReportRow) => void
 }) {
 	const [revision, setRevision] = useState(0)
 	const { data: report, error } = useStaffData<ReportRow>(`/api/staff/reports/${reportId}`, [
@@ -1556,20 +1540,17 @@ function ReportDetail({
 				<p className="muted">None given.</p>
 			)}
 
+			{report.banned !== 1 && <BanForm report={report} names={names} navigate={navigate} />}
+
 			<div className="mod-filter-actions">
 				{report.banned === 1 ? (
 					<LiftBanButton report={report} onDone={() => setRevision((n) => n + 1)} />
 				) : (
-					<>
-						<button type="button" className="primary" onClick={() => onBan(report)}>
-							{banLifted(report) ? 'Ban again' : 'Ban'}
-						</button>
-						{/* Deleted, the page has nothing left to show, so it goes to the player. */}
-						<DeleteReportButton
-							report={report}
-							onDone={() => navigate(`/moderation/players/${report.reported_player_id}`)}
-						/>
-					</>
+					// Deleted, the page has nothing left to show, so it goes to the player.
+					<DeleteReportButton
+						report={report}
+						onDone={() => navigate(`/moderation/players/${report.reported_player_id}`)}
+					/>
 				)}
 			</div>
 		</section>
@@ -1730,12 +1711,10 @@ function PlayerHistory({
 	playerId,
 	revision,
 	navigate,
-	onBan,
 }: {
 	playerId: number
 	revision: number
 	navigate: (to: string) => void
-	onBan: (report: ReportRow) => void
 }) {
 	// Bumped by a write that leaves you on this page — lifting a ban from the table below.
 	const [ownRevision, setOwnRevision] = useState(0)
@@ -1806,7 +1785,6 @@ function PlayerHistory({
 					<ReportTable
 						reports={reports}
 						names={names}
-						onBan={onBan}
 						onView={(report) => navigate(`/moderation/reports/${report.id}`)}
 						onChanged={() => setOwnRevision((n) => n + 1)}
 						navigate={navigate}
@@ -2066,7 +2044,7 @@ function LinkedAccountsPanel({
  *
  * Filed through the game's own report endpoint (`api` `POST /api/PlayerReporting/v3/create`),
  * so a hand-written report is the same row by the same path as a player's. That endpoint
- * answers the stored row as `value`, and the new report goes straight to the ban dialog,
+ * answers the stored row as `value`, and the new report's page opens with its ban form,
  * since filing one is almost always the first half of banning somebody.
  */
 function FileReport({
@@ -2087,8 +2065,8 @@ function FileReport({
 		<section className="card">
 			<h2>File a report</h2>
 			<p className="muted">
-				For something no player reported. It is filed under your account, and opens the ban dialog
-				once saved — you don&apos;t have to ban, and the row stands on its own either way.
+				For something no player reported. It is filed under your account, and opens the report
+				with its ban form once saved — you don&apos;t have to ban, and the row stands on its own either way.
 			</p>
 			<form
 				onSubmit={(e) => {
@@ -2159,7 +2137,7 @@ function FileReport({
 }
 
 /**
- * The ban lengths offered, in the order the dialog lists them. `duration` is the piece of
+ * The ban lengths offered, in the order the form lists them. `duration` is the piece of
  * the request body that names the length (the server takes `days` and/or `hours`); `null`
  * is permanent. The label doubles as the option's value, so it must be unique.
  */
@@ -2176,7 +2154,8 @@ const BAN_LENGTHS: Array<{ label: string; duration: { days: number } | { hours: 
 	]
 
 /**
- * Hand down a ban on one report.
+ * Hand down a ban on one report — the form on the report's page, shown while no ban
+ * stands on it.
  *
  * Takes a LENGTH rather than a date: a moderator decides "7 days", and the server turns
  * that into the expiry it stores, so nobody is doing calendar arithmetic over a ban. The
@@ -2185,71 +2164,23 @@ const BAN_LENGTHS: Array<{ label: string; duration: { days: number } | { hours: 
  * Says out loud what applying it does beyond the row: the player is thrown out of the
  * instance they are standing in, which is the part that is not obvious from "ban".
  */
-function BanDialog({ reportId, navigate }: { reportId: number; navigate: (to: string) => void }) {
+function BanForm({
+	report,
+	names,
+	navigate,
+}: {
+	report: ReportRow
+	names: Map<number, PublicAccount>
+	navigate: (to: string) => void
+}) {
 	const [choice, setChoice] = useState('7 days')
 	const { pending, error, run } = useAction()
-	// The report is READ here rather than handed down as a prop, which is what makes the
-	// URL self-sufficient: a reload, or a pasted `/moderation/reports/12/ban`, opens the
-	// same form instead of a blank page. It is also the report as it stands NOW — if
-	// somebody else banned it while this was being opened, that shows.
-	const { data: report, error: loadError } = useStaffData<ReportRow>(
-		`/api/staff/reports/${reportId}`
-	)
-	const names = useNames(
-		report ? [report.reported_player_id, report.unbanned_by_player_id ?? 0] : []
-	)
-
-	if (loadError !== '') {
-		return (
-			<section className="card">
-				<BackLink navigate={navigate} label="Back to the tables" />
-				<p className="error">{loadError}</p>
-			</section>
-		)
-	}
-	if (report === null) {
-		return (
-			<section className="card">
-				<p className="muted">Loading report #{reportId}…</p>
-			</section>
-		)
-	}
-
-	// Already actioned — reached by a stale link or the back button after banning. Shown
-	// as the standing ban it is rather than as a form that would silently re-ban and
-	// restart the clock.
-	if (report.banned === 1) {
-		return (
-			<section className="card">
-				<BackLink navigate={navigate} label="Back to the tables" />
-				<h2>
-					<PlayerName id={report.reported_player_id} names={names} /> is already banned
-				</h2>
-				<p className="muted">
-					Report #{report.id} — {categoryLabel(report.report_category)}
-					{report.details ? `: “${report.details}”` : ''}
-				</p>
-				<p className="muted">
-					Banned {report.ban_expires === null ? 'permanently' : `until ${when(report.ban_expires)}`}
-					. Lift it from the tables if this was a mistake.
-				</p>
-				<button onClick={() => navigate(`/moderation/players/${report.reported_player_id}`)}>
-					See their history
-				</button>
-			</section>
-		)
-	}
 
 	return (
 		<section className="card mod-dialog">
-			<BackLink navigate={navigate} label="Back to the tables" />
-			<h2>
+			<h3>
 				Ban <PlayerName id={report.reported_player_id} names={names} />
-			</h2>
-			<p className="muted">
-				On report #{report.id} — {categoryLabel(report.report_category)}
-				{report.details ? `: “${report.details}”` : ''}
-			</p>
+			</h3>
 			{/* The one thing this form must not do quietly: a ban on this very report was
 			    lifted on purpose, and applying another undoes a colleague's decision. The
 			    form still works — sometimes a re-ban IS the decision — but not by accident. */}
@@ -2277,9 +2208,8 @@ function BanDialog({ reportId, navigate }: { reportId: number; navigate: (to: st
 									? { banned: true, permanent: true }
 									: { banned: true, ...length.duration },
 						})
-						// Onto the player's record rather than back where they came from: it is
-						// the confirmation that the ban landed and the place to lift it from if it
-						// was wrong, and it means Back doesn't return to a spent form.
+						// Onto the player's record rather than staying here: it is the
+						// confirmation that the ban landed, with everything else on them beside it.
 						navigate(`/moderation/players/${report.reported_player_id}`)
 						return ''
 					})
@@ -2304,16 +2234,6 @@ function BanDialog({ reportId, navigate }: { reportId: number; navigate: (to: st
 				<div className="mod-filter-actions">
 					<button type="submit" disabled={pending}>
 						{pending ? 'Banning…' : banLifted(report) ? 'Ban again' : 'Apply ban'}
-					</button>
-					<button
-						type="button"
-						className="linkish"
-						onClick={() => {
-							if (window.history.length > 1) window.history.back()
-							else navigate('/moderation')
-						}}
-					>
-						Cancel
 					</button>
 				</div>
 			</form>

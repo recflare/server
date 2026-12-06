@@ -2258,7 +2258,7 @@ it('leaves the panel’s own routes to the SPA rather than the staff endpoints',
 		'/moderation/search',
 		'/moderation/bans',
 		'/moderation/players/5',
-		'/moderation/reports/5/ban',
+		'/moderation/reports/5',
 	]) {
 		const res = await SELF.fetch(`https://example.com${path}`)
 		expect(res.status).not.toBe(401)
