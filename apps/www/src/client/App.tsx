@@ -160,6 +160,7 @@ interface SubRoom {
 interface OwnedRoom {
 	RoomId: number
 	Name: string
+	NameLockedUntil?: string | null
 	Description: string
 	/** Who made it — the account the public page links to, and whom the owner view is for. */
 	CreatorAccountId: number
@@ -5808,8 +5809,21 @@ function RoomNameForm({
 	onRoomChange: (room: OwnedRoom) => void
 }) {
 	const [name, setName] = useState(room.Name)
+	const [reason, setReason] = useState('')
+	const [tokens, setTokens] = useState('0')
+	const [lockHours, setLockHours] = useState('')
+	const [now, setNow] = useState(Date.now)
+	const staff = isStaff()
+	const locked = !!room.NameLockedUntil && Date.parse(room.NameLockedUntil) > Date.now()
 	const { pending, error, done, run } = useAction()
 	useEffect(() => setName(room.Name), [room.Name])
+	useEffect(() => {
+		if (!room.NameLockedUntil) return
+		const remaining = Date.parse(room.NameLockedUntil) - Date.now()
+		if (remaining <= 0) return
+		const timer = setTimeout(() => setNow(Date.now()), Math.min(remaining + 1, 2_147_483_647))
+		return () => clearTimeout(timer)
+	}, [room.NameLockedUntil, now])
 
 	return (
 		<form
@@ -5819,15 +5833,31 @@ function RoomNameForm({
 				void run(async () => {
 					const nextName = name.trim().replace(/^\^/, '').trim()
 					if (!nextName) throw new Error('Enter a room name.')
-					const res = await call<{ Success?: boolean; Error?: string | null }>(
+					const res = await call<{ Success?: boolean; Error?: string | null; Value?: OwnedRoom }>(
 						`${where().rooms}/rooms/${room.RoomId}/name`,
-						{ method: 'PUT', authed: true, form: { name: nextName } }
+						{
+							method: 'PUT',
+							authed: true,
+							form: {
+								name: nextName,
+								...(staff
+									? {
+											reason,
+											...(isDeveloper() ? { tokens } : {}),
+											...(lockHours !== '' ? { lockHours } : {}),
+										}
+									: {}),
+							},
+						}
 					)
 					if (res.Success !== true) {
 						throw new Error(res.Error || 'The rooms worker refused the name.')
 					}
-					onRoomChange({ ...room, Name: nextName })
+					onRoomChange(res.Value ?? { ...room, Name: nextName })
 					setName(nextName)
+					setReason('')
+					setTokens('0')
+					setLockHours('')
 					return 'Room name saved.'
 				})
 			}}
@@ -5837,7 +5867,82 @@ function RoomNameForm({
 				<input value={name} onChange={(e) => setName(e.target.value)} disabled={pending} required />
 			</label>
 			<p className="hint">The name players use to find ^{room.Name}.</p>
-			<button type="submit" disabled={pending || !name.trim() || name.trim() === room.Name}>
+			{locked && !error && (
+				<p className="warn">
+					Staff locked this room name until{' '}
+					{new Date(room.NameLockedUntil!).toLocaleString(undefined, {
+						dateStyle: 'long',
+						timeStyle: 'short',
+					})}
+					.
+				</p>
+			)}
+			{staff && (
+				<div
+					className="room-name-moderation"
+					role="group"
+					aria-labelledby="room-name-moderation-title"
+				>
+					<h3 id="room-name-moderation-title" className="room-name-moderation-title">
+						Room name moderation
+					</h3>
+					<label>
+						Reason <span className="optional">optional</span>
+						<textarea
+							value={reason}
+							onChange={(e) => setReason(e.target.value)}
+							maxLength={1000}
+							disabled={pending}
+						/>
+						<span className="hint">
+							Included in the message to the room creator and the moderation log.
+						</span>
+					</label>
+					{isDeveloper() && (
+						<label>
+							Token compensation <span className="optional">optional</span>
+							<input
+								type="number"
+								min="0"
+								max="100000"
+								step="1"
+								value={tokens}
+								disabled={pending}
+								onChange={(e) => setTokens(e.target.value)}
+							/>
+							<span className="hint">Granted to the room creator in a compensation gift box.</span>
+						</label>
+					)}
+					<label>
+						Name lock duration
+						<select
+							value={lockHours}
+							onChange={(e) => setLockHours(e.target.value)}
+							disabled={pending}
+						>
+							<option value="">Keep current lock</option>
+							<option value="0">No lock / remove lock</option>
+							<option value="1">1 hour</option>
+							<option value="24">1 day</option>
+							<option value="168">7 days</option>
+							<option value="720">30 days</option>
+						</select>
+						<span className="hint">
+							Owners and co-owners cannot rename the room during the lock. Staff can still rename it
+							or remove the lock.
+						</span>
+					</label>
+				</div>
+			)}
+			<button
+				type="submit"
+				disabled={
+					pending ||
+					!name.trim() ||
+					(!staff && locked) ||
+					(name.trim() === room.Name && !reason.trim() && Number(tokens) === 0 && lockHours === '')
+				}
+			>
 				{pending ? 'Saving...' : 'Save room name'}
 			</button>
 			{error && (

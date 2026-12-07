@@ -42,10 +42,12 @@ import {
 	UNITY_ASSET_SCHEMA_DDL,
 	unityAssetBuildsCache,
 } from '@repo/domain'
+import { RECEIVED_GIFT_SCHEMA_DDL } from '@repo/domain/src/gifts-db'
 
 import { SCHEMA_DDL as CUSTOM_AVATAR_ITEM_SCHEMA_DDL } from '../../../../api/src/custom-avatar-items-db'
 import { SCHEMA_DDL as INVENTION_SCHEMA_DDL } from '../../../../api/src/inventions-db'
 import { SCHEMA_DDL as ROOM_VOTE_SCHEMA_DDL } from '../../../../api/src/votes-db'
+import { BALANCE_SCHEMA_DDL, CurrencyType } from '../../../../econ/src/balance-db'
 import { NotificationType } from '../../../../notify/src/notification-types'
 import makerTemplates from '../../../migrations/0035_maker_templates.sql?raw'
 import templateImages from '../../../migrations/0036_maker_template_images.sql?raw'
@@ -149,6 +151,8 @@ beforeAll(async () => {
 	// The audit log the staff takedown writes to. Owned by `api`'s migrations; built here
 	// directly, the way `notify`'s tests do.
 	for (const stmt of AUDIT_LOG_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of BALANCE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of RECEIVED_GIFT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Vote-to-kick ballots (owned by `api`) and game invites (owned by `match`) — the cron
 	// here sweeps the stale ones.
 	for (const stmt of ROOM_VOTE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -5556,6 +5560,165 @@ describe('rooms endpoints', () => {
 
 		// Put it back for the tests that read room 2 by name.
 		await putForm('/rooms/2/name', { name: 'RenamedCenter' }, '1')
+	})
+
+	it('room name moderation grants creator tokens, explains the change and enforces timed locks', async () => {
+		const roomId = 9621
+		const creator = 9621
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: roomId,
+					Name: 'ModerationNameTest',
+					CreatorAccountId: creator,
+					IsDorm: false,
+					Accessibility: 1,
+					Roles: [{ AccountId: 9622, Role: 30 }],
+					SubRooms: [],
+				})
+			)
+			.run()
+		const rename = async (fields: Record<string, string>, sub = '999', roles = ['moderator']) =>
+			(await (
+				await SELF.fetch(`${ORIGIN}/rooms/${roomId}/name`, {
+					method: 'PUT',
+					headers: {
+						...(await bearer(sub, roles)),
+						'Content-Type': 'application/x-www-form-urlencoded',
+					},
+					body: new URLSearchParams(fields),
+				})
+			).json()) as { Success: boolean; Error?: string; ErrorId?: string; Value: Room }
+		try {
+			expect(
+				(await rename({ name: 'RefusedOptions', reason: 'bypass' }, String(creator), [])).Success
+			).toBe(false)
+			expect((await rename({ name: 'RefusedTokens', tokens: '100' })).Success).toBe(false)
+			const invalidOptions: Array<Record<string, string>> = [
+				{ tokens: '-1' },
+				{ tokens: '1.5' },
+				{ tokens: '100001' },
+				{ lockHours: '-1' },
+				{ lockHours: '0.5' },
+				{ lockHours: '8761' },
+				{ reason: 'x'.repeat(1001) },
+			]
+			for (const fields of invalidOptions) {
+				expect(
+					(await rename({ name: 'InvalidModeration', ...fields }, '999', ['developer'])).Success
+				).toBe(false)
+			}
+			await resetNotifications()
+			const renamed = await rename(
+				{
+					name: 'ModeratedName',
+					reason: 'Please use an appropriate title.',
+					tokens: '250',
+					lockHours: '24',
+				},
+				'999',
+				['developer']
+			)
+			expect(renamed.Success).toBe(true)
+			const until = String(renamed.Value.NameLockedUntil)
+			expect(Date.parse(until) - Date.now()).toBeGreaterThan(23 * 3600_000)
+			expect((await getRoomById(env.DB, roomId))!.NameLockedUntil).toBe(until)
+			const sent = await sentNotifications()
+			expect(
+				sent.find((n) => n.notificationType === NotificationType.GiftPackageReceivedImmediate)
+			).toMatchObject({
+				playerId: creator,
+				data: {
+					Currency: 250,
+					AvatarItemType: null,
+					BalanceType: -2,
+					Message: 'Room name change compensation for ^ModeratedName',
+				},
+			})
+			const balanceFrame = sent.find(
+				(n) => n.notificationType === NotificationType.StorefrontBalanceUpdate
+			)!
+			const balance = await env.DB.prepare(
+				'SELECT amount FROM balance WHERE account_id = ?1 AND currency_type = ?2'
+			)
+				.bind(creator, CurrencyType.RecCenterTokens)
+				.first<{ amount: number }>()
+			expect(balanceFrame.data).toMatchObject({ Balance: balance!.amount, Platform: -2 })
+			const message = sent.find((n) => n.notificationType === NotificationType.MessageReceived)!
+			expect(message.data).toMatchObject({ Type: MessageType.RoomModerationCompleted })
+			const readableUntil = `${new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeStyle: 'short', timeZone: 'UTC' }).format(new Date(until))} UTC`
+			expect(String(message.data.Data).split('\n')).toEqual([
+				'Staff changed your room name from ^ModerationNameTest to ^ModeratedName.',
+				'Reason: Please use an appropriate title.',
+				`The name is locked until ${readableUntil}.`,
+				'You received 250 tokens.',
+			])
+			expect(message.data.Data).not.toContain(until)
+			const box = await env.DB.prepare(
+				'SELECT data FROM received_gift WHERE account_id = ?1 ORDER BY id DESC LIMIT 1'
+			)
+				.bind(creator)
+				.first<{ data: string }>()
+			expect(JSON.parse(box!.data).Message).toBe('Room name change compensation for ^ModeratedName')
+			const audit = await env.DB.prepare(
+				"SELECT data FROM audit_log WHERE action = 'room_name' ORDER BY audit_log_id DESC LIMIT 1"
+			).first<{ data: string }>()
+			expect(JSON.parse(audit!.data)).toMatchObject({
+				reason: 'Please use an appropriate title.',
+				tokens: 250,
+				lockedUntil: until,
+			})
+			for (const sub of [String(creator), '9622']) {
+				const rejected = await rename({ name: 'OwnerBypass' }, sub, [])
+				expect(rejected).toMatchObject({
+					Success: false,
+					ErrorId: 'Rooms.InvalidName',
+					Error: `Staff locked this room name until ${readableUntil}.`,
+				})
+				expect(rejected.Error).not.toContain(until)
+			}
+			expect((await rename({ name: 'StaffOverride' })).Success).toBe(true)
+			expect((await getRoomById(env.DB, roomId))!.NameLockedUntil).toBe(until)
+			expect((await rename({ name: 'StaffOverride', lockHours: '0' })).Success).toBe(true)
+			expect((await getRoomById(env.DB, roomId))!.NameLockedUntil).toBeNull()
+			expect((await rename({ name: 'OwnerUnlocked' }, String(creator), [])).Success).toBe(true)
+			await env.DB.prepare(
+				"UPDATE room SET data = json_set(data, '$.NameLockedUntil', ?2) WHERE room_id = ?1"
+			)
+				.bind(roomId, new Date(Date.now() - 1000).toISOString())
+				.run()
+			expect((await rename({ name: 'OwnerAfterExpiry' }, String(creator), [])).Success).toBe(true)
+			// A storage failure in the box must roll back both the credit and the room edit.
+			await env.DB.prepare(
+				`CREATE TRIGGER fail_room_moderation_gift BEFORE INSERT ON received_gift
+				WHEN NEW.account_id = 9621 BEGIN SELECT RAISE(ABORT, 'test gift failure'); END`
+			).run()
+			try {
+				const failed = await SELF.fetch(`${ORIGIN}/rooms/${roomId}/name`, {
+					method: 'PUT',
+					headers: {
+						...(await bearer('999', ['developer'])),
+						'Content-Type': 'application/x-www-form-urlencoded',
+					},
+					body: new URLSearchParams({ name: 'MustRollBack', tokens: '100', lockHours: '24' }),
+				})
+				expect(failed.status).toBe(500)
+				expect((await getRoomById(env.DB, roomId))!.Name).toBe('OwnerAfterExpiry')
+				expect(
+					(await env.DB.prepare(
+						'SELECT amount FROM balance WHERE account_id = ?1 AND currency_type = ?2'
+					)
+						.bind(creator, CurrencyType.RecCenterTokens)
+						.first<{ amount: number }>())!.amount
+				).toBe(balance!.amount)
+			} finally {
+				await env.DB.prepare('DROP TRIGGER fail_room_moderation_gift').run()
+			}
+		} finally {
+			await env.DB.prepare('DELETE FROM room WHERE room_id = ?1').bind(roomId).run()
+			await env.DB.prepare('DELETE FROM balance WHERE account_id = ?1').bind(creator).run()
+			await env.DB.prepare('DELETE FROM received_gift WHERE account_id = ?1').bind(creator).run()
+		}
 	})
 
 	it('a description edit and a tag toggle push a RoomUpdate too', async () => {
