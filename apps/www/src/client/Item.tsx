@@ -375,26 +375,22 @@ export function inventionIdFromPath(path: string): number | null {
 }
 
 /**
- * The invention, or null when there's no PUBLISHED invention with that id.
- *
- * Read through `api`'s `GET /api/inventions/v2/batch?id=<id>` WITHOUT the session token,
- * deliberately: auth there only widens the answer to the caller's own unpublished
- * inventions, and this page is a public link, so it shows what anyone could see. Not
- * `GET /api/inventions/v1`, which serves an unpublished invention to anyone.
+ * Published inventions for visitors; staff also see unpublished ones so a report's
+ * link still opens the invention and its deletion controls after it is unpublished.
+ * The API verifies staff access. Ordinary visitors read anonymously, including creators.
  */
-async function fetchPublishedInvention(inventionId: number): Promise<SavedInvention | null> {
+async function fetchInvention(inventionId: number, staff: boolean): Promise<SavedInvention | null> {
 	const found = await call<SavedInvention[]>(
-		`${where().api}/api/inventions/v2/batch?id=${inventionId}`
+		`${where().api}/api/inventions/v2/batch?id=${inventionId}`,
+		{ authed: staff }
 	)
 	if (!Array.isArray(found)) return null
-	// The route already drops unpublished inventions for an anonymous caller; checked again
-	// so this page can't show one if that ever changes.
-	return found.find((i) => i.InventionId === inventionId && i.IsPublished) ?? null
+	return found.find((i) => i.InventionId === inventionId && (i.IsPublished || staff)) ?? null
 }
 
 /**
- * A published invention's page, at `/d/store/invention/<id>` — the store share link's
- * shape, like the custom avatar item page above. Public: no sign-in needed.
+ * An invention's store share page. Public for published inventions; staff may also
+ * inspect and delete unpublished inventions.
  */
 export function InventionPage({
 	inventionId,
@@ -402,11 +398,12 @@ export function InventionPage({
 	navigate,
 }: {
 	inventionId: number
-	/** Whether `/api/config` has landed — `where()` has no hostnames before it. */
+	/** Whether the worker hosts and the session have resolved. */
 	ready: boolean
 	navigate: (to: string) => void
 }) {
-	// undefined = not fetched yet; null = no published invention with this id.
+	const staff = isStaff()
+	// undefined = not fetched yet; null = no visible invention with this id.
 	const [invention, setInvention] = useState<SavedInvention | null | undefined>(undefined)
 	const [creator, setCreator] = useState<PublicAccount | null>(null)
 	const [error, setError] = useState('')
@@ -418,16 +415,23 @@ export function InventionPage({
 		setCreator(null)
 		setError('')
 		if (!ready) return
-		void fetchPublishedInvention(inventionId)
+		let cancelled = false
+		void fetchInvention(inventionId, staff)
 			.then((found) => {
+				if (cancelled) return
 				setInvention(found)
 				if (found)
-					void usernamesFor([found.CreatorPlayerId]).then((names) =>
-						setCreator(names.get(found.CreatorPlayerId) ?? null)
-					)
+					void usernamesFor([found.CreatorPlayerId]).then((names) => {
+						if (!cancelled) setCreator(names.get(found.CreatorPlayerId) ?? null)
+					})
 			})
-			.catch((e) => setError(e instanceof Error ? e.message : String(e)))
-	}, [inventionId, ready])
+			.catch((e) => {
+				if (!cancelled) setError(e instanceof Error ? e.message : String(e))
+			})
+		return () => {
+			cancelled = true
+		}
+	}, [inventionId, ready, staff])
 
 	if (error) {
 		return (
@@ -503,6 +507,7 @@ export function InventionPage({
 
 			<section className="card">
 				<h2>About this invention</h2>
+				{!invention.IsPublished && <p className="muted">Unpublished · Visible to staff only.</p>}
 				<dl className="facts">
 					<dt>Price</dt>
 					<dd>{price}</dd>
@@ -515,7 +520,11 @@ export function InventionPage({
 						{invention.Tags?.length ? invention.Tags.map((t) => `#${t.Tag}`).join(' ') : 'None'}
 					</dd>
 					<dt>Published</dt>
-					<dd>{formatDate(invention.FirstPublishedAt ?? invention.CreatedAt)}</dd>
+					<dd>
+						{invention.FirstPublishedAt || invention.IsPublished
+							? formatDate(invention.FirstPublishedAt ?? invention.CreatedAt)
+							: 'Never'}
+					</dd>
 					<dt>Updated</dt>
 					<dd>{formatDate(invention.ModifiedAt)}</dd>
 					<dt>Invention id</dt>

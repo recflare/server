@@ -4376,7 +4376,7 @@ describe('public endpoints', () => {
 		const commaSeparated = await batch(`id=${first.InventionId},999999`)
 		expect(commaSeparated.map((i) => i.InventionId)).toEqual([first.InventionId])
 
-		// The draft is hidden from everyone but its creator.
+		// The draft is hidden from ordinary visitors; its creator can still read it.
 		expect((await batch(`id=${draft.InventionId}`)).map((i) => i.InventionId)).toEqual([])
 		expect((await batch(`id=${draft.InventionId}`, '9999')).map((i) => i.InventionId)).toEqual([])
 		expect((await batch(`id=${draft.InventionId}`, '5566')).map((i) => i.InventionId)).toEqual([
@@ -4385,6 +4385,80 @@ describe('public endpoints', () => {
 
 		// No ids at all → an empty list, not an error.
 		expect(await batch('')).toEqual([])
+	})
+
+	test('invention batches let staff inspect unpublished inventions for moderation', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v6/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5568')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'Reported Invention', inventionDataFilename: 'reported.inv' }),
+		})
+		const { Invention } = (await save.json()) as InventionSaveResult
+		const id = Invention.InventionId
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v3/publish?inventionId=${id}`, {
+			headers: await bearer('5568'),
+		})
+		const report = await createReport(env.DB, {
+			reporterPlayerId: 5569,
+			reportedPlayerId: 5568,
+			inventionId: id,
+		})
+		const unpublished = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/unpublish`, {
+			method: 'POST',
+			headers: { ...(await bearer('5568')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id }),
+		})
+		expect(await unpublished.json()).toMatchObject({ Success: true })
+
+		// Both batch transports apply the same verified permission, including inherited roles.
+		for (const method of ['GET', 'POST'] as const) {
+			for (const role of [null, 'gameClient', 'artteam', 'moderator', 'developer', 'admin']) {
+				const headers = role === null ? {} : await bearer('5569', [role])
+				const res = await exports.default.fetch(
+					`${ORIGIN}/api/inventions/v2/batch${method === 'GET' ? `?id=${id}&id=999999` : ''}`,
+					{
+						method,
+						headers,
+						...(method === 'POST' && { body: new URLSearchParams({ id: `${id},999999` }) }),
+					}
+				)
+				expect(res.status).toBe(200)
+				const found = (await res.json()) as SavedInvention[]
+				const staff = ['moderator', 'developer', 'admin'].includes(role ?? '')
+				expect(found.map((i) => i.InventionId)).toEqual(staff ? [id] : [])
+				if (staff) expect(found[0]?.IsPublished).toBe(false)
+			}
+			// An unverified staff claim grants no visibility.
+			const forged = await bearer('5569', ['admin'])
+			forged.Authorization += 'invalid'
+			const denied = await exports.default.fetch(
+				`${ORIGIN}/api/inventions/v2/batch${method === 'GET' ? `?id=${id}` : ''}`,
+				{
+					method,
+					headers: forged,
+					...(method === 'POST' && { body: new URLSearchParams({ id: String(id) }) }),
+				}
+			)
+			expect(await denied.json()).toEqual([])
+		}
+
+		// Viewing it leads to the existing audited takedown even after unpublication.
+		const deleted = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
+			method: 'POST',
+			headers: { ...(await bearer('5569', ['moderator'])), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id }),
+		})
+		expect(await deleted.json()).toMatchObject({ Success: true })
+		const gone = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/batch?id=${id}`, {
+			headers: await bearer('5569', ['moderator']),
+		})
+		expect(await gone.json()).toEqual([])
+		expect((await getReportById(env.DB, report.id))?.invention_id).toBe(id)
+		const audit = await env.DB.prepare(
+			"SELECT player_id, data FROM audit_log WHERE action = 'delete_invention' ORDER BY audit_log_id DESC"
+		).first<{ player_id: number; data: string }>()
+		expect(audit?.player_id).toBe(5569)
+		expect(JSON.parse(audit!.data)).toMatchObject({ inventionId: id, creatorPlayerId: 5568 })
 	})
 
 	test('POST /api/inventions/v2/batch reads the ids from a form body', async () => {

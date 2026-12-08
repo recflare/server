@@ -374,8 +374,7 @@ const KIND_LABEL: Record<ReportKind, string> = {
 /**
  * Where to see the thing a report is against, or null when there's nothing to open (a
  * player or chat report, or a photo that's gone). Inventions and avatar items open their
- * public store pages, which show only PUBLISHED ones — an unpublished invention reads as
- * "no invention here", and the id in the title is still there to look it up by.
+ * store pages. Staff can inspect unpublished inventions there and delete them.
  */
 function reportTarget(report: ReportRow): { href: string; title: string } | null {
 	if (report.image_name && report.image_id != null) {
