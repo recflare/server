@@ -404,7 +404,9 @@ describe('auth-gated endpoints', () => {
 		expect(((await res.json()) as { success: boolean }).success).toBe(true)
 		const name = async (roomId: number) =>
 			(
-				await env.DB.prepare("SELECT json_extract(data, '$.Name') AS name FROM room WHERE room_id = ?1")
+				await env.DB.prepare(
+					"SELECT json_extract(data, '$.Name') AS name FROM room WHERE room_id = ?1"
+				)
 					.bind(roomId)
 					.first<{ name: string }>()
 			)?.name
@@ -1260,6 +1262,36 @@ describe('name, email and bio validation', () => {
 		// The refusal changed nothing: the 255-character bio is still what's stored.
 		const me = await exports.default.fetch(`${ORIGIN}/account/8804/bio`)
 		expect(((await me.json()) as { bio: string }).bio).toBe('b'.repeat(255))
+	})
+
+	test('PUT /account/me/bio refuses profanity and keeps the stored bio', async () => {
+		const headers = await authed('8805')
+
+		// Words that merely CONTAIN a swear are prose, not profanity.
+		const clean = 'Classic assassin from Scunthorpe.'
+		const ok = await exports.default.fetch(`${ORIGIN}/account/me/bio`, {
+			...form({ bio: clean }),
+			headers,
+		})
+		expect(ok.status).toBe(200)
+
+		for (const bio of ['fuck', 'I build rooms and shit.', 'Hello!\nFuck you']) {
+			const res = await exports.default.fetch(`${ORIGIN}/account/me/bio`, {
+				...form({ bio }),
+				headers,
+			})
+			expect(res.status, bio).toBe(400)
+		}
+
+		const me = await exports.default.fetch(`${ORIGIN}/account/8805/bio`)
+		expect(((await me.json()) as { bio: string }).bio).toBe(clean)
+
+		// Clearing the bio is still allowed.
+		const cleared = await exports.default.fetch(`${ORIGIN}/account/me/bio`, {
+			...form({ bio: '' }),
+			headers,
+		})
+		expect(cleared.status).toBe(200)
 	})
 })
 

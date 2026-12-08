@@ -608,6 +608,32 @@ async function changeUsername(username: string): Promise<SelfAccount> {
 }
 
 /**
+ * The longest bio `accounts` stores (`MAX_BIO_LENGTH` in `@repo/domain`, which can't come
+ * into the browser — see saveDisplayName). Counted the way the server counts it, in UTF-16
+ * units, which is also how a textarea's `maxLength` counts.
+ */
+const MAX_BIO_LENGTH = 255
+
+/** A player's bio — public, and `""` for one who never wrote any. */
+const fetchBio = async (accountId: number): Promise<string> => {
+	const res = await call<{ bio?: unknown }>(`${where().accounts}/account/${accountId}/bio`)
+	return typeof res.bio === 'string' ? res.bio : ''
+}
+
+/**
+ * Set the bio, through the same route the game's own bio box posts to — so the rule is
+ * the game's: free text, at most 255 characters, no profanity, empty to clear it. The
+ * route refuses with an empty 400 either way, so the refusal names both.
+ */
+const saveBio = (bio: string): Promise<unknown> =>
+	call(`${where().accounts}/account/me/bio`, {
+		method: 'PUT',
+		form: { bio },
+		authed: true,
+		refusal: `That bio can't be used. Keep it to ${MAX_BIO_LENGTH} characters, with no profanity.`,
+	})
+
+/**
  * Set the display name — the name other players read, as opposed to the username the
  * account signs in with. Unrationed, unlike a username change.
  *
@@ -2360,8 +2386,8 @@ function ImagePage({
 }
 
 /**
- * A player's public profile page (`/user/<username>`) — banner, avatar, bio-adjacent
- * info, their public rooms, and their public photos. Read-only: this is the
+ * A player's public profile page (`/user/<username>`) — banner, avatar, bio,
+ * their public rooms, and their public photos. Read-only: this is the
  * "rec.net-style profile" other players browse to, not the owner's own dashboard
  * (that stays on `/account`).
  *
@@ -2392,6 +2418,7 @@ function PlayerPage({
 }) {
 	const [account, setAccount] = useState<PublicAccount | null | undefined>(undefined)
 	const [rooms, setRooms] = useState<PublicRoom[] | null>(null)
+	const [bio, setBio] = useState('')
 	const [error, setError] = useState('')
 
 	useEffect(() => {
@@ -2402,16 +2429,27 @@ function PlayerPage({
 		if (config === undefined) return
 		setAccount(undefined)
 		setRooms(null)
+		setBio('')
+		let stale = false
 		void fetchPublicAccount(username)
 			.then((a) => {
+				if (stale) return
 				setAccount(a)
 				if (a) {
+					// Decoration: a bio that fails to load leaves the profile without one
+					// rather than taking the page down.
+					void fetchBio(a.accountId)
+						.then((b) => !stale && setBio(b))
+						.catch(() => {})
 					void fetchPublicRooms(a.accountId)
 						.then(setRooms)
 						.catch(() => setRooms([]))
 				}
 			})
-			.catch((e) => setError(e instanceof Error ? e.message : String(e)))
+			.catch((e) => !stale && setError(e instanceof Error ? e.message : String(e)))
+		return () => {
+			stale = true
+		}
 	}, [username, config])
 
 	if (error) {
@@ -2476,6 +2514,7 @@ function PlayerPage({
 							@{account.username}
 							{!Number.isNaN(created.getTime()) && ` · joined ${created.toLocaleDateString()}`}
 						</p>
+						{bio.trim() !== '' && <p className="player-bio">{bio}</p>}
 					</div>
 				</div>
 			</section>
@@ -6588,15 +6627,18 @@ function Dashboard({
 			label: 'Profile banner',
 			render: () => <BannerUpload account={account} onChange={onChange} />,
 		},
+		// Who the player is to everyone else, in one place: the name they sign in with, the
+		// name they're read by, and what they say about themselves.
 		{
-			id: 'username',
-			label: 'Username',
-			render: () => <UsernameForm account={account} onChange={onChange} />,
-		},
-		{
-			id: 'displayname',
-			label: 'Display name',
-			render: () => <DisplayNameForm account={account} onChange={onChange} />,
+			id: 'profile',
+			label: 'Profile',
+			render: () => (
+				<>
+					<UsernameForm account={account} onChange={onChange} />
+					<DisplayNameForm account={account} onChange={onChange} />
+					<BioForm account={account} />
+				</>
+			),
 		},
 		{
 			id: 'email',
@@ -8146,6 +8188,77 @@ function DisplayNameForm({
 					{pending ? 'Saving…' : 'Save display name'}
 				</button>
 			</form>
+		</section>
+	)
+}
+
+/**
+ * Write the bio shown on the player's profile, here and in the game.
+ *
+ * The bio isn't on the self account (`/account/me`), so it's read from its own public
+ * route first; the box stays disabled until that answers, or a save made before it landed
+ * would overwrite a bio the player never saw.
+ */
+function BioForm({ account }: { account: SelfAccount }) {
+	const [saved, setSaved] = useState<string | null>(null)
+	const [bio, setBio] = useState('')
+	const [loadError, setLoadError] = useState('')
+	const { pending, error, done, run } = useAction()
+
+	useEffect(() => {
+		let stale = false
+		void fetchBio(account.accountId)
+			.then((b) => {
+				if (stale) return
+				setSaved(b)
+				setBio(b)
+			})
+			.catch((e) => !stale && setLoadError(e instanceof Error ? e.message : String(e)))
+		return () => {
+			stale = true
+		}
+	}, [account.accountId])
+
+	const loading = saved === null
+
+	return (
+		<section className="card">
+			<h2>Bio</h2>
+			<p className="muted">A few words about you, shown on your profile here and in the game.</p>
+			{loadError ? (
+				<p className="error">{loadError}</p>
+			) : (
+				<form
+					onSubmit={(e) => {
+						e.preventDefault()
+						void run(async () => {
+							await saveBio(bio)
+							setSaved(bio)
+							return bio === '' ? 'Bio cleared.' : 'Bio saved.'
+						})
+					}}
+				>
+					<label>
+						Bio
+						<textarea
+							value={bio}
+							rows={4}
+							maxLength={MAX_BIO_LENGTH}
+							disabled={loading}
+							placeholder={loading ? 'Loading…' : ''}
+							onChange={(e) => setBio(e.target.value)}
+						/>
+						<span className="hint">
+							{bio.length} / {MAX_BIO_LENGTH} characters. Leave it empty to have no bio.
+						</span>
+					</label>
+					{error && <p className="error">{error}</p>}
+					{done && <p className="ok">{done}</p>}
+					<button type="submit" disabled={pending || loading || bio === saved}>
+						{pending ? 'Saving…' : 'Save bio'}
+					</button>
+				</form>
+			)}
 		</section>
 	)
 }

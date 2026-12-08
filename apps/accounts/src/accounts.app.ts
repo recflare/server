@@ -1079,15 +1079,17 @@ const app = new Hono<App>()
 		describeRoute({
 			tags: ['Profile'],
 			summary: 'Set bio',
-			description: 'Free text up to 255 characters; empty is allowed. Persisted and broadcast.',
+			description:
+				'Free text up to 255 characters with no profanity; empty is allowed. Persisted and broadcast.',
 			security: AUTHED,
 			responses: {
 				200: json(SuccessResponse, 'Updated'),
-				400: { description: 'Bio over 255 characters (empty body)' },
+				400: { description: 'Bio over 255 characters, or containing profanity (empty body)' },
 				401: UNAUTHORIZED_RESPONSE,
 			},
 		}),
-		// Refused rather than truncated: silently storing half a sentence reads as data loss.
+		// Refused rather than truncated or masked: silently storing half a sentence, or one
+		// with a word starred out, reads as data loss.
 		validator('form', BioRequest, (r, c) => (r.success ? undefined : c.body(null, 400))),
 		async (c) => {
 			const id = await authedId(c)

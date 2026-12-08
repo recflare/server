@@ -733,6 +733,11 @@ h2 {
 	margin-bottom: 0;
 }
 
+/* A tab holding more than one card (Profile) still needs them apart from each other. */
+.panel .card + .card {
+	margin-top: 16px;
+}
+
 .identity .handle {
 	font-size: 0.9rem;
 	color: var(--muted);
@@ -2622,6 +2627,17 @@ select.staff-role-select:disabled {
 	margin: 6px 0 0;
 	color: var(--muted);
 	font-size: 0.9rem;
+}
+
+/* Free text the player typed: keep their line breaks, and break a long unspaced run
+   rather than let it push the hero wider than the page. */
+.player-bio {
+	margin: 10px 0 0;
+	max-width: 60ch;
+	font-size: 0.95rem;
+	line-height: 1.45;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
 }
 
 .player-hero + .card {
