@@ -3640,9 +3640,12 @@ export function App() {
 					navigate={navigate}
 				/>
 			) : inventionId !== null ? (
-				// The store share link for an invention. Public, published inventions only (see
-				// InventionPage); a client-side route like the item page above.
-				<InventionPage inventionId={inventionId} ready={config !== undefined} navigate={navigate} />
+				// The store share link also lets staff inspect unpublished inventions.
+				<InventionPage
+					inventionId={inventionId}
+					ready={config !== undefined && account !== undefined}
+					navigate={navigate}
+				/>
 			) : imageId !== null ? (
 				// A photo's own link. Public images only, read without the session (see
 				// ImagePage); a client-side route, so a cold load falls through to the SPA shell.
