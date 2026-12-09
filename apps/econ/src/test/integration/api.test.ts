@@ -10898,6 +10898,8 @@ describe('Friend-o-tron', () => {
 		expect((await send({ ToPlayerIds: [42] }, false)).status).toBe(401)
 		expect((await send({ ToPlayerIds: [] })).status).toBe(400)
 		expect((await send({ ToPlayerIds: [9999999] })).status).toBe(404)
+		expect((await send({ ToPlayerIds: [42], Message: 'a'.repeat(251) })).status).toBe(400)
+		expect(await cooldownRow(42)).toBeNull()
 	})
 	test('cooldown is per sender and invalid requests do not start it', async () => {
 		const before = (await getPendingGifts(env.DB, 42)).length

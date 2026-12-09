@@ -291,7 +291,8 @@ export const SupportInfluencerResponse = z.object({
 /** Friend-o-tron's multi-recipient request and the RecNetResult its client decodes. */
 export const SendFreeGiftsRequest = z.object({
 	ToPlayerIds: z.array(z.number().int().positive()).min(1).max(2),
-	Message: z.string().max(2000).nullish(),
+	// The client's note field stops at 250 characters.
+	Message: z.string().max(250).nullish(),
 	GiftContext: z.literal(1300).optional(),
 })
 
