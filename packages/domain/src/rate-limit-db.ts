@@ -28,16 +28,17 @@ const RATE_LIMIT_PURGE_AFTER_SECONDS = 7 * 24 * 60 * 60
 /**
  * Count one hit against `key` and say whether it is within `limit` per `windowSeconds`.
  * The hit is counted whether or not it is allowed, so a caller that keeps hammering a
- * capped key stays capped. `count` is the window's total after this hit, for the log.
+ * capped key stays capped. `count` is the window's total after this hit, for the log;
+ * `retryAfter` is the seconds until the window lapses, for a `Retry-After` header.
  */
 export async function takeRateLimit(
 	db: D1Database,
 	key: string,
 	limit: number,
 	windowSeconds: number
-): Promise<{ allowed: boolean; count: number }> {
+): Promise<{ allowed: boolean; count: number; retryAfter: number }> {
 	const now = Math.floor(Date.now() / 1000)
-	const [, taken] = await db.batch<{ count: number }>([
+	const [, taken] = await db.batch<{ count: number; window_started_at: number }>([
 		db
 			.prepare('DELETE FROM rate_limit WHERE window_started_at < ?1')
 			.bind(now - RATE_LIMIT_PURGE_AFTER_SECONDS),
@@ -47,10 +48,20 @@ export async function takeRateLimit(
 				 ON CONFLICT (key) DO UPDATE SET
 					count = CASE WHEN window_started_at + ?3 <= ?2 THEN 1 ELSE count + 1 END,
 					window_started_at = CASE WHEN window_started_at + ?3 <= ?2 THEN ?2 ELSE window_started_at END
-				 RETURNING count`
+				 RETURNING count, window_started_at`
 			)
 			.bind(key, now, windowSeconds),
 	])
-	const count = taken!.results[0]?.count ?? 1
-	return { allowed: count <= limit, count }
+	const row = taken!.results[0]
+	const count = row?.count ?? 1
+	const retryAfter = Math.max(1, (row?.window_started_at ?? now) + windowSeconds - now)
+	return { allowed: count <= limit, count, retryAfter }
+}
+
+/**
+ * Forget `key`'s window, handing back the hit a caller took for something that then
+ * failed. Only right for a limit of 1, where the window holds nothing but that hit.
+ */
+export async function releaseRateLimit(db: D1Database, key: string): Promise<void> {
+	await db.prepare('DELETE FROM rate_limit WHERE key = ?1').bind(key).run()
 }

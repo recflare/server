@@ -25,10 +25,12 @@ import {
 	MAX_ROOM_OFFER_DESCRIPTION_LENGTH,
 	MAX_ROOM_OFFER_NAME_LENGTH,
 	ownsInvention,
+	releaseRateLimit,
 	ROOM_BOOST_DESC,
 	setOutfit,
 	setRoomEarningsDistribution,
 	settleRoomBoost,
+	takeRateLimit,
 	updateAccount,
 	withDatabase,
 } from '@repo/domain'
@@ -90,7 +92,6 @@ import {
 } from './consumables-db'
 import { grantDiscordRoleGifts } from './discord-role-gift'
 import { getEquipment, grantEquipment, setEquipmentFavorited } from './equipment-db'
-import { releaseFreeGift, reserveFreeGift } from './free-gift-rate-limit'
 import {
 	getOwnedCustomAvatarItems,
 	grantCustomAvatarItem,
@@ -7218,7 +7219,7 @@ const app = new Hono<App>({ strict: false })
 			tags: ['Gifts'],
 			summary: 'Send Friend-o-tron free gifts',
 			description:
-				'Grants a cheese pizza and gift box to each distinct recipient, including self-gifts. The client controls daily UI availability; a best-effort edge-cache limit allows one send per account every 24 hours (cache eviction or another data center can reset it). Inventory and boxes are committed atomically before recipients are notified.',
+				'Grants a cheese pizza and gift box to each distinct recipient, including self-gifts. The client controls daily UI availability; the server also allows one send per account every 24 hours (the shared `rate_limit` table). Inventory and boxes are committed atomically before recipients are notified.',
 			security: AUTHED,
 			requestBody: jsonBody(
 				SendFreeGiftsRequest,
@@ -7253,9 +7254,12 @@ const app = new Hono<App>({ strict: false })
 				ConsumableItemDesc: '5hIAZ9wg5EyG1cILf4FS2A',
 				Context: 1300,
 			}
-			const retryAfter = await reserveFreeGift(id, c.req.url)
-			if (retryAfter > 0) {
-				c.header('Retry-After', String(retryAfter))
+			// Taken only once the request is known good, and handed back if the grant fails,
+			// so neither a bad request nor a storage error costs the sender their day.
+			const cooldownKey = `free-gift:${id}`
+			const cooldown = await takeRateLimit(c.env.DB, cooldownKey, 1, 24 * 60 * 60)
+			if (!cooldown.allowed) {
+				c.header('Retry-After', String(cooldown.retryAfter))
 				return c.json(
 					{
 						Success: false,
@@ -7286,7 +7290,7 @@ const app = new Hono<App>({ strict: false })
 			try {
 				results = await c.env.DB.batch<{ id: number }>(statements)
 			} catch (error) {
-				await releaseFreeGift(id, c.req.url)
+				await releaseRateLimit(c.env.DB, cooldownKey)
 				throw error
 			}
 			for (const [index, recipient] of recipients.entries()) {

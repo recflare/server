@@ -19,6 +19,7 @@ import {
 	OUTFIT_SCHEMA_DDL,
 	PRESENCE_SCHEMA_DDL,
 	PROGRESSION_SCHEMA_DDL,
+	RATE_LIMIT_SCHEMA_DDL,
 	RECEIVED_GIFT_SCHEMA_DDL,
 	revokeRole,
 	ROOM_BOOST_DESC,
@@ -105,7 +106,6 @@ import {
 } from '../../discord-role-gift'
 import { scheduled } from '../../econ.app'
 import { EQUIPMENT_SCHEMA_DDL, grantEquipment } from '../../equipment-db'
-import { freeGiftCacheKey, freeGiftCooldowns } from '../../free-gift-rate-limit'
 import {
 	grantCustomAvatarItem,
 	INVENTORY_CUSTOM_SCHEMA_DDL,
@@ -238,6 +238,7 @@ beforeAll(async () => {
 	for (const stmt of CONSUMABLE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of EQUIPMENT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of RECEIVED_GIFT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of RATE_LIMIT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of INVENTORY_INVENTION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of INVENTION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of CUSTOM_AVATAR_ITEM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -10878,10 +10879,14 @@ describe('room boosts', () => {
 	})
 })
 
+const cooldownRow = (accountId: number) =>
+	env.DB.prepare('SELECT window_started_at, count FROM rate_limit WHERE key=?1')
+		.bind(`free-gift:${accountId}`)
+		.first<{ window_started_at: number; count: number }>()
+
 describe('Friend-o-tron', () => {
 	beforeEach(async () => {
-		freeGiftCooldowns.clear()
-		for (const id of [42, 99042]) await caches.default.delete(freeGiftCacheKey(id, ORIGIN))
+		await env.DB.prepare(`DELETE FROM rate_limit WHERE key LIKE 'free-gift:%'`).run()
 	})
 	const send = async (body: unknown, authenticated = true) =>
 		exports.default.fetch(`${ORIGIN}/api/freegifts/v1/sendmultiple`, {
@@ -10897,7 +10902,7 @@ describe('Friend-o-tron', () => {
 	test('cooldown is per sender and invalid requests do not start it', async () => {
 		const before = (await getPendingGifts(env.DB, 42)).length
 		expect((await send({ ToPlayerIds: [42, 9999999] })).status).toBe(404)
-		expect(freeGiftCooldowns.get(42)).toBeUndefined()
+		expect(await cooldownRow(42)).toBeNull()
 		expect((await getPendingGifts(env.DB, 42)).length).toBe(before)
 		await env.DB.prepare(
 			`INSERT OR IGNORE INTO account(data) VALUES ('{"accountId":99042,"username":"FriendotronRecipient","displayName":"Recipient"}')`
@@ -10952,16 +10957,23 @@ describe('Friend-o-tron', () => {
 			AvatarItemType: null,
 			ConsumableItemDesc: '5hIAZ9wg5EyG1cILf4FS2A',
 		})
-		freeGiftCooldowns.clear() // Simulate a new isolate; the edge cache still limits it.
 		const rejected = await send({ ToPlayerIds: [42] })
 		expect(rejected.status).toBe(429)
 		expect(Number(rejected.headers.get('Retry-After'))).toBeGreaterThan(86390)
 		expect(await rejected.json()).toMatchObject({ Success: false, error_id: 'FreeGiftRateLimited' })
 		expect((await getPendingGifts(env.DB, 42)).length).toBe(gifts.length)
-		freeGiftCooldowns.set(42, Date.now() + 60 * 60 * 1000)
-		expect((await send({ ToPlayerIds: [42] })).status).toBe(429)
-		freeGiftCooldowns.set(42, Date.now())
-		await caches.default.delete(freeGiftCacheKey(42, ORIGIN))
+		// Rejected sends don't push the window out: an hour from its end is still an hour.
+		const hourLeft = Math.floor(Date.now() / 1000) - 23 * 60 * 60
+		await env.DB.prepare(`UPDATE rate_limit SET window_started_at=?1 WHERE key='free-gift:42'`)
+			.bind(hourLeft)
+			.run()
+		const later = await send({ ToPlayerIds: [42] })
+		expect(later.status).toBe(429)
+		expect(Number(later.headers.get('Retry-After'))).toBeLessThanOrEqual(3600)
+		expect((await cooldownRow(42))?.window_started_at).toBe(hourLeft)
+		await env.DB.prepare(`UPDATE rate_limit SET window_started_at=?1 WHERE key='free-gift:42'`)
+			.bind(hourLeft - 60 * 60)
+			.run()
 		expect((await send({ ToPlayerIds: [42] })).status).toBe(200)
 		expect((await getPendingGifts(env.DB, 42)).length).toBe(gifts.length + 1)
 	})
@@ -10969,8 +10981,7 @@ describe('Friend-o-tron', () => {
 
 describe('Friend-o-tron atomic delivery', () => {
 	beforeEach(async () => {
-		freeGiftCooldowns.clear()
-		for (const id of [42, 99042]) await caches.default.delete(freeGiftCacheKey(id, ORIGIN))
+		await env.DB.prepare(`DELETE FROM rate_limit WHERE key LIKE 'free-gift:%'`).run()
 	})
 	const send = async () =>
 		exports.default.fetch(`${ORIGIN}/api/freegifts/v1/sendmultiple`, {
@@ -10989,7 +11000,7 @@ describe('Friend-o-tron atomic delivery', () => {
 		).run()
 		try {
 			expect((await send()).status).toBe(500)
-			expect(freeGiftCooldowns.get(42)).toBeUndefined()
+			expect(await cooldownRow(42)).toBeNull()
 			expect(
 				await env.DB.prepare('SELECT COUNT(*) n FROM consumable WHERE account_id=42').first()
 			).toEqual(before)
