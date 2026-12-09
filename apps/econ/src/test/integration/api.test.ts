@@ -6,7 +6,7 @@ import {
 	waitOnExecutionContext,
 } from 'cloudflare:test'
 import { exports } from 'cloudflare:workers'
-import { beforeAll, describe, expect, test } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, test } from 'vitest'
 
 import {
 	getAccount,
@@ -19,6 +19,7 @@ import {
 	OUTFIT_SCHEMA_DDL,
 	PRESENCE_SCHEMA_DDL,
 	PROGRESSION_SCHEMA_DDL,
+	RATE_LIMIT_SCHEMA_DDL,
 	RECEIVED_GIFT_SCHEMA_DDL,
 	revokeRole,
 	ROOM_BOOST_DESC,
@@ -237,6 +238,7 @@ beforeAll(async () => {
 	for (const stmt of CONSUMABLE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of EQUIPMENT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of RECEIVED_GIFT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of RATE_LIMIT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of INVENTORY_INVENTION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of INVENTION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of CUSTOM_AVATAR_ITEM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -9704,6 +9706,7 @@ describe('econ endpoints', () => {
 			'POST /api/consumables/v1/updateActive',
 			'POST /api/distanceMovedRewardTracks/distance',
 			'POST /api/equipment/v1/update',
+			'POST /api/freegifts/v1/sendmultiple',
 			'POST /api/gamerewards/v1/request',
 			'POST /api/influencerpartnerprogram/remove',
 			'POST /api/influencerpartnerprogram/support',
@@ -10873,5 +10876,153 @@ describe('room boosts', () => {
 		expect(await boosts()).toHaveLength(2)
 
 		await env.DB.prepare('DELETE FROM room_boost WHERE room_id = 2511').run()
+	})
+})
+
+const cooldownRow = (accountId: number) =>
+	env.DB.prepare('SELECT window_started_at, count FROM rate_limit WHERE key=?1')
+		.bind(`free-gift:${accountId}`)
+		.first<{ window_started_at: number; count: number }>()
+
+describe('Friend-o-tron', () => {
+	beforeEach(async () => {
+		await env.DB.prepare(`DELETE FROM rate_limit WHERE key LIKE 'free-gift:%'`).run()
+	})
+	const send = async (body: unknown, authenticated = true) =>
+		exports.default.fetch(`${ORIGIN}/api/freegifts/v1/sendmultiple`, {
+			method: 'POST',
+			headers: { ...(authenticated ? await bearer() : {}), 'Content-Type': 'application/json' },
+			body: JSON.stringify(body),
+		})
+	test('requires authentication and validates recipients before granting gifts', async () => {
+		expect((await send({ ToPlayerIds: [42] }, false)).status).toBe(401)
+		expect((await send({ ToPlayerIds: [] })).status).toBe(400)
+		expect((await send({ ToPlayerIds: [9999999] })).status).toBe(404)
+	})
+	test('cooldown is per sender and invalid requests do not start it', async () => {
+		const before = (await getPendingGifts(env.DB, 42)).length
+		expect((await send({ ToPlayerIds: [42, 9999999] })).status).toBe(404)
+		expect(await cooldownRow(42)).toBeNull()
+		expect((await getPendingGifts(env.DB, 42)).length).toBe(before)
+		await env.DB.prepare(
+			`INSERT OR IGNORE INTO account(data) VALUES ('{"accountId":99042,"username":"FriendotronRecipient","displayName":"Recipient"}')`
+		).run()
+		expect((await send({ ToPlayerIds: [99042] })).status).toBe(200)
+		const other = await exports.default.fetch(`${ORIGIN}/api/freegifts/v1/sendmultiple`, {
+			method: 'POST',
+			headers: { ...(await bearer('99042')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ ToPlayerIds: [42] }),
+		})
+		expect(other.status).toBe(200)
+		expect((await send({ ToPlayerIds: [42] })).status).toBe(429)
+	})
+	test('stores both recipients and announces their matching boxes', async () => {
+		await env.DB.prepare(
+			`INSERT OR IGNORE INTO account(data) VALUES ('{"accountId":99042,"username":"FriendotronRecipient","displayName":"Recipient"}')`
+		).run()
+		const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName('global') as unknown as {
+			drainFrames(): Promise<
+				Array<{ accountId: number; notificationType: number; payload: Record<string, unknown> }>
+			>
+		}
+		await hub.drainFrames()
+		const response = await send({ ToPlayerIds: [42, 99042], Message: 'Enjoy!', GiftContext: 1300 })
+		expect(response.status).toBe(200)
+		const frames = await hub.drainFrames()
+		expect(frames).toHaveLength(2)
+		for (const accountId of [42, 99042]) {
+			const gift = (await getPendingGifts(env.DB, accountId)).at(-1)!
+			expect(gift).toMatchObject({ Message: 'Enjoy!', FromPlayerId: 42, GiftContext: 1300 })
+			expect(
+				await env.DB.prepare('SELECT account_id,count FROM consumable WHERE id=?1')
+					.bind(gift.ConsumableMappingId)
+					.first()
+			).toEqual({ account_id: accountId, count: 1 })
+			expect(frames.find((f) => f.accountId === accountId)).toMatchObject({
+				notificationType: NotificationType.GiftPackageReceivedImmediate,
+				payload: { Id: gift.Id, FromPlayerId: 42, GiftContext: 1300, AvatarItemType: null },
+			})
+		}
+	})
+	test('delivers one real box per distinct recipient and limits further sends for 24 hours', async () => {
+		const before = (await getPendingGifts(env.DB, 42)).length
+		const response = await send({ ToPlayerIds: [42, 42], Message: null, GiftContext: 1300 })
+		expect(response.status).toBe(200)
+		expect(await response.json()).toEqual({ Success: true, Error: null, error_id: null })
+		const gifts = await getPendingGifts(env.DB, 42)
+		expect(gifts.length).toBe(before + 1)
+		expect(gifts.at(-1)).toMatchObject({
+			Message: '',
+			FromPlayerId: 42,
+			AvatarItemType: null,
+			ConsumableItemDesc: '5hIAZ9wg5EyG1cILf4FS2A',
+		})
+		const rejected = await send({ ToPlayerIds: [42] })
+		expect(rejected.status).toBe(429)
+		expect(Number(rejected.headers.get('Retry-After'))).toBeGreaterThan(86390)
+		expect(await rejected.json()).toMatchObject({ Success: false, error_id: 'FreeGiftRateLimited' })
+		expect((await getPendingGifts(env.DB, 42)).length).toBe(gifts.length)
+		// Rejected sends don't push the window out: an hour from its end is still an hour.
+		const hourLeft = Math.floor(Date.now() / 1000) - 23 * 60 * 60
+		await env.DB.prepare(`UPDATE rate_limit SET window_started_at=?1 WHERE key='free-gift:42'`)
+			.bind(hourLeft)
+			.run()
+		const later = await send({ ToPlayerIds: [42] })
+		expect(later.status).toBe(429)
+		expect(Number(later.headers.get('Retry-After'))).toBeLessThanOrEqual(3600)
+		expect((await cooldownRow(42))?.window_started_at).toBe(hourLeft)
+		await env.DB.prepare(`UPDATE rate_limit SET window_started_at=?1 WHERE key='free-gift:42'`)
+			.bind(hourLeft - 60 * 60)
+			.run()
+		expect((await send({ ToPlayerIds: [42] })).status).toBe(200)
+		expect((await getPendingGifts(env.DB, 42)).length).toBe(gifts.length + 1)
+	})
+})
+
+describe('Friend-o-tron atomic delivery', () => {
+	beforeEach(async () => {
+		await env.DB.prepare(`DELETE FROM rate_limit WHERE key LIKE 'free-gift:%'`).run()
+	})
+	const send = async () =>
+		exports.default.fetch(`${ORIGIN}/api/freegifts/v1/sendmultiple`, {
+			method: 'POST',
+			headers: { ...(await bearer()), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ ToPlayerIds: [42], Message: null, GiftContext: 1300 }),
+		})
+	test('a failed box insert rolls back the consumable, allowing a retry', async () => {
+		const before = await env.DB.prepare(
+			'SELECT COUNT(*) n FROM consumable WHERE account_id=42'
+		).first()
+		await env.DB.prepare(
+			`CREATE TRIGGER fail_free_gift BEFORE INSERT ON received_gift
+			WHEN NEW.account_id=42 AND json_extract(NEW.data,'$.GiftContext')=1300
+			BEGIN SELECT RAISE(ABORT,'test gift storage failure'); END`
+		).run()
+		try {
+			expect((await send()).status).toBe(500)
+			expect(await cooldownRow(42)).toBeNull()
+			expect(
+				await env.DB.prepare('SELECT COUNT(*) n FROM consumable WHERE account_id=42').first()
+			).toEqual(before)
+		} finally {
+			await env.DB.prepare('DROP TRIGGER fail_free_gift').run()
+		}
+		expect(await (await send()).json()).toMatchObject({ Success: true })
+	})
+	test('concurrent requests cannot bypass the cooldown', async () => {
+		const before = (await getPendingGifts(env.DB, 42)).length
+		const replies = await Promise.all([send(), send()])
+		const bodies = await Promise.all(
+			replies.map((r: Response) => r.json() as Promise<{ Success: boolean }>)
+		)
+		expect(bodies.filter((b: { Success: boolean }) => b.Success)).toHaveLength(1)
+		expect((await getPendingGifts(env.DB, 42)).length).toBe(before + 1)
+		const gift = (await getPendingGifts(env.DB, 42)).at(-1)!
+		expect(gift.ConsumableMappingId).toBeGreaterThan(0)
+		expect(
+			await env.DB.prepare('SELECT account_id,consumable_item_desc FROM consumable WHERE id=?1')
+				.bind(gift.ConsumableMappingId)
+				.first()
+		).toEqual({ account_id: 42, consumable_item_desc: gift.ConsumableItemDesc })
 	})
 })

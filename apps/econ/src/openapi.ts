@@ -288,6 +288,25 @@ export const SupportInfluencerResponse = z.object({
 	error_id: z.null().describe('Always null. Present as a key, and lowercase'),
 })
 
+/** Friend-o-tron's multi-recipient request and the RecNetResult its client decodes. */
+export const SendFreeGiftsRequest = z.object({
+	ToPlayerIds: z.array(z.number().int().positive()).min(1).max(2),
+	Message: z.string().max(2000).nullish(),
+	GiftContext: z.literal(1300).optional(),
+})
+
+export const SendFreeGiftsResponse = z.object({
+	Success: z.literal(true),
+	Error: z.null(),
+	error_id: z.null(),
+})
+
+export const SendFreeGiftsErrorResponse = z.object({
+	Success: z.literal(false),
+	Error: z.string(),
+	error_id: z.literal('FreeGiftRateLimited'),
+})
+
 /**
  * `GET /api/incentivizedreferrals/progress` — how far the caller has got with the
  * refer-a-friend rewards: how many referrals have been verified, and which rewards they

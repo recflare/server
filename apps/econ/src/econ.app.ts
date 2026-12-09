@@ -25,10 +25,12 @@ import {
 	MAX_ROOM_OFFER_DESCRIPTION_LENGTH,
 	MAX_ROOM_OFFER_NAME_LENGTH,
 	ownsInvention,
+	releaseRateLimit,
 	ROOM_BOOST_DESC,
 	setOutfit,
 	setRoomEarningsDistribution,
 	settleRoomBoost,
+	takeRateLimit,
 	updateAccount,
 	withDatabase,
 } from '@repo/domain'
@@ -194,6 +196,9 @@ import {
 	RRPlusSignUpBonus,
 	SaveOutfitRequest,
 	SaveOutfitV4Response,
+	SendFreeGiftsErrorResponse,
+	SendFreeGiftsRequest,
+	SendFreeGiftsResponse,
 	SubscriptionResponse,
 	SupportedInfluencerResponse,
 	SupportInfluencerBody,
@@ -7203,6 +7208,96 @@ const app = new Hono<App>({ strict: false })
 					)
 				: 0
 			return c.json([{ CurrencyType: currencyType, Platform: ALL_PLATFORMS, Balance: amount }])
+		}
+	)
+
+	// Friend-o-tron sends JSON and decodes RecNetResult, not a recipient-id array.
+	// Its formatter reads Success, Error and error_id (verified on 20260323.14).
+	.post(
+		'/api/freegifts/v1/sendmultiple',
+		describeRoute({
+			tags: ['Gifts'],
+			summary: 'Send Friend-o-tron free gifts',
+			description:
+				'Grants a cheese pizza and gift box to each distinct recipient, including self-gifts. The client controls daily UI availability; the server also allows one send per account every 24 hours (the shared `rate_limit` table). Inventory and boxes are committed atomically before recipients are notified.',
+			security: AUTHED,
+			requestBody: jsonBody(
+				SendFreeGiftsRequest,
+				'Recipients, optional note and Friend-o-tron context'
+			),
+			responses: {
+				200: json(SendFreeGiftsResponse, 'The gifts were stored'),
+				400: json(ErrorResponse, 'Invalid request'),
+				401: UNAUTHORIZED_RESPONSE,
+				404: json(ErrorResponse, 'Recipient not found'),
+				429: json(
+					SendFreeGiftsErrorResponse,
+					'Sender is within the 24-hour cooldown; Retry-After is seconds until eligible'
+				),
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const parsed = SendFreeGiftsRequest.safeParse(await c.req.json().catch(() => null))
+			if (!parsed.success) return c.json({ error: 'Invalid free gift request' }, 400)
+			const recipients = [...new Set(parsed.data.ToPlayerIds)]
+			for (const recipient of recipients) {
+				if ((await getAccount(c.env.DB, recipient)) === null)
+					return c.json({ error: 'Recipient not found' }, 404)
+			}
+
+			const message = censorSwears(parsed.data.Message ?? '')
+			const drop: StoreGiftDrop = {
+				...toGameRewardDrop(0),
+				FriendlyName: 'Cheese Pizza',
+				ConsumableItemDesc: '5hIAZ9wg5EyG1cILf4FS2A',
+				Context: 1300,
+			}
+			// Taken only once the request is known good, and handed back if the grant fails,
+			// so neither a bad request nor a storage error costs the sender their day.
+			const cooldownKey = `free-gift:${id}`
+			const cooldown = await takeRateLimit(c.env.DB, cooldownKey, 1, 24 * 60 * 60)
+			if (!cooldown.allowed) {
+				c.header('Retry-After', String(cooldown.retryAfter))
+				return c.json(
+					{
+						Success: false,
+						Error: 'You can send another free gift 24 hours after your last send.',
+						error_id: 'FreeGiftRateLimited',
+					},
+					429
+				)
+			}
+			const statements: D1PreparedStatement[] = []
+			for (const recipient of recipients) {
+				const content = toGiftContent(drop, message, 1, 0, 0, id, 1300)
+				const createdAt = new Date().toISOString()
+				statements.push(
+					c.env.DB.prepare(
+						'INSERT INTO consumable(account_id,consumable_item_desc,count,created_at) VALUES(?1,?2,1,?3)'
+					).bind(recipient, drop.ConsumableItemDesc, createdAt)
+				)
+				statements.push(
+					c.env.DB.prepare(
+						`INSERT INTO received_gift(account_id,data,created_at)
+					 SELECT ?1,json_set(?2,'$.ConsumableMappingId',last_insert_rowid(),
+					 '$.ConsumablePreExistingCount',(SELECT COALESCE(SUM(count),0)-1 FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4)),?3 RETURNING id`
+					).bind(recipient, JSON.stringify(content), createdAt, drop.ConsumableItemDesc)
+				)
+			}
+			let results: Array<D1Result<{ id: number }>>
+			try {
+				results = await c.env.DB.batch<{ id: number }>(statements)
+			} catch (error) {
+				await releaseRateLimit(c.env.DB, cooldownKey)
+				throw error
+			}
+			for (const [index, recipient] of recipients.entries()) {
+				const giftId = results[1 + index * 2]!.results[0]!.id
+				await pushGiftReceived(c, recipient, { id: giftId, drop }, message, id, 1300)
+			}
+			return c.json({ Success: true, Error: null, error_id: null })
 		}
 	)
 
