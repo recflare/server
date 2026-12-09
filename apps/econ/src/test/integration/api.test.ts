@@ -57,6 +57,7 @@ import questRewards from '../../../static/quest-rewards.json'
 import sf32025 from '../../../static/storefronts/sf3-2025.json'
 import sf3 from '../../../static/storefronts/sf3.json'
 import sf101 from '../../../static/storefronts/sf101.json'
+import sf300 from '../../../static/storefronts/sf300.json'
 import { SCHEMA_DDL } from '../../avatar-db'
 import {
 	BALANCE_SCHEMA_DDL,
@@ -10884,6 +10885,8 @@ const cooldownRow = (accountId: number) =>
 		.bind(`free-gift:${accountId}`)
 		.first<{ window_started_at: number; count: number }>()
 
+const FREE_GIFT_DESCS = sf300.StoreItems.map((item) => item.GiftDrop.ConsumableItemDesc)
+
 describe('Friend-o-tron', () => {
 	beforeEach(async () => {
 		await env.DB.prepare(`DELETE FROM rate_limit WHERE key LIKE 'free-gift:%'`).run()
@@ -10935,14 +10938,28 @@ describe('Friend-o-tron', () => {
 		for (const accountId of [42, 99042]) {
 			const gift = (await getPendingGifts(env.DB, accountId)).at(-1)!
 			expect(gift).toMatchObject({ Message: 'Enjoy!', FromPlayerId: 42, GiftContext: 1300 })
+			// Each box holds its own draw from the food store, and the row it points at is that item.
+			expect(FREE_GIFT_DESCS).toContain(gift.ConsumableItemDesc)
 			expect(
-				await env.DB.prepare('SELECT account_id,count FROM consumable WHERE id=?1')
+				await env.DB.prepare(
+					'SELECT account_id,consumable_item_desc,count FROM consumable WHERE id=?1'
+				)
 					.bind(gift.ConsumableMappingId)
 					.first()
-			).toEqual({ account_id: accountId, count: 1 })
+			).toEqual({
+				account_id: accountId,
+				consumable_item_desc: gift.ConsumableItemDesc,
+				count: 1,
+			})
 			expect(frames.find((f) => f.accountId === accountId)).toMatchObject({
 				notificationType: NotificationType.GiftPackageReceivedImmediate,
-				payload: { Id: gift.Id, FromPlayerId: 42, GiftContext: 1300, AvatarItemType: null },
+				payload: {
+					Id: gift.Id,
+					FromPlayerId: 42,
+					GiftContext: 1300,
+					AvatarItemType: null,
+					ConsumableItemDesc: gift.ConsumableItemDesc,
+				},
 			})
 		}
 	})
@@ -10957,8 +10974,8 @@ describe('Friend-o-tron', () => {
 			Message: '',
 			FromPlayerId: 42,
 			AvatarItemType: null,
-			ConsumableItemDesc: '5hIAZ9wg5EyG1cILf4FS2A',
 		})
+		expect(FREE_GIFT_DESCS).toContain(gifts.at(-1)!.ConsumableItemDesc)
 		const rejected = await send({ ToPlayerIds: [42] })
 		expect(rejected.status).toBe(429)
 		expect(Number(rejected.headers.get('Retry-After'))).toBeGreaterThan(86390)

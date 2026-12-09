@@ -1532,6 +1532,9 @@ function toEquipment(giftDrop: StoreGiftDrop): Equipment {
 	}
 }
 
+/** The storefront Friend-o-tron draws its free gifts from: the food and drink store. */
+const FREE_GIFT_STOREFRONT_TYPE = 300
+
 /** Quantity of a consumable granted per purchase — our storefront catalogs don't specify one. */
 const CONSUMABLE_GRANT_COUNT = 1
 
@@ -7219,7 +7222,7 @@ const app = new Hono<App>({ strict: false })
 			tags: ['Gifts'],
 			summary: 'Send Friend-o-tron free gifts',
 			description:
-				'Grants a cheese pizza and gift box to each distinct recipient, including self-gifts. The client controls daily UI availability; the server also allows one send per account every 24 hours (the shared `rate_limit` table). Inventory and boxes are committed atomically before recipients are notified.',
+				'Grants each distinct recipient, self included, a gift box holding a consumable drawn at random from storefront 300 (the food and drink store) — one draw per recipient. The client controls daily UI availability; the server also allows one send per account every 24 hours (the shared `rate_limit` table). Inventory and boxes are committed atomically before recipients are notified.',
 			security: AUTHED,
 			requestBody: jsonBody(
 				SendFreeGiftsRequest,
@@ -7248,12 +7251,19 @@ const app = new Hono<App>({ strict: false })
 			}
 
 			const message = censorSwears(parsed.data.Message ?? '')
-			const drop: StoreGiftDrop = {
-				...toGameRewardDrop(0),
-				FriendlyName: 'Cheese Pizza',
-				ConsumableItemDesc: '5hIAZ9wg5EyG1cILf4FS2A',
-				Context: 1300,
-			}
+			// One draw per recipient from the food store. The cheese pizza is what the machine
+			// gave before it drew at all, kept for a catalog that can't be read.
+			const catalog = (await loadStorefront(c, FREE_GIFT_STOREFRONT_TYPE))?.StoreItems ?? []
+			const drops = recipients.map((): StoreGiftDrop => {
+				const rolled = rollConsumableDrop(catalog)
+				if (rolled !== null) return rolled
+				logger.warn('free gift storefront has nothing to draw; sending a cheese pizza')
+				return {
+					...toGameRewardDrop(0),
+					FriendlyName: 'Cheese Pizza',
+					ConsumableItemDesc: '5hIAZ9wg5EyG1cILf4FS2A',
+				}
+			})
 			// Taken only once the request is known good, and handed back if the grant fails,
 			// so neither a bad request nor a storage error costs the sender their day.
 			const cooldownKey = `free-gift:${id}`
@@ -7270,7 +7280,8 @@ const app = new Hono<App>({ strict: false })
 				)
 			}
 			const statements: D1PreparedStatement[] = []
-			for (const recipient of recipients) {
+			for (const [index, recipient] of recipients.entries()) {
+				const drop = drops[index]!
 				const content = toGiftContent(drop, message, 1, 0, 0, id, 1300)
 				const createdAt = new Date().toISOString()
 				statements.push(
@@ -7295,7 +7306,7 @@ const app = new Hono<App>({ strict: false })
 			}
 			for (const [index, recipient] of recipients.entries()) {
 				const giftId = results[1 + index * 2]!.results[0]!.id
-				await pushGiftReceived(c, recipient, { id: giftId, drop }, message, id, 1300)
+				await pushGiftReceived(c, recipient, { id: giftId, drop: drops[index]! }, message, id, 1300)
 			}
 			return c.json({ Success: true, Error: null, error_id: null })
 		}
