@@ -11,6 +11,7 @@ import {
 	getImagesByPlayer,
 	getImagesByRoom,
 	getPlayerFeed,
+	getPresence,
 	getSlideshowImages,
 	mergePlayerSettings,
 	readPlayerSettings,
@@ -228,6 +229,8 @@ export const imageRoutes = new Hono<App>({ strict: false })
 				'it must be a PNG or JPEG, and the stored key’s extension and ' +
 				'content-type come from that signature. Anything else is refused with a 400 — the ' +
 				'`img` worker serves only those two formats, so it would never display.\n\n' +
+				'`imgMeta.roomId` is kept only when the caller’s live presence is in that room; ' +
+				'otherwise the image is stored with no room and stays out of the room’s feed.\n\n' +
 				'A caller a ban reaches — their own, or by evasion matching (a banned account ' +
 				'sharing their IP or proven platform identity) — is refused with a 403 and ' +
 				'nothing is stored.',
@@ -284,8 +287,17 @@ export const imageRoutes = new Hono<App>({ strict: false })
 			const num = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined)
 			const savedImageType = num(meta.savedImageType) ?? SavedImageType.None
 			// roomId / playerEventId use 0 or -1 as "none" — store null in that case.
-			const roomId = num(meta.roomId)
+			const claimedRoomId = num(meta.roomId)
 			const playerEventId = num(meta.playerEventId)
+			// The room is the uploader's claim, and it is what puts the photo in that room's
+			// feed (`/api/images/v4/room/:roomId`) — so it is only kept when the caller's live
+			// presence says they are standing in that room. Otherwise the photo is stored
+			// untagged: it still lands in their own gallery, and in nobody else's room.
+			let roomId: number | null = null
+			if (claimedRoomId !== undefined && claimedRoomId > 0) {
+				const presence = await getPresence<{ roomId?: number }>(c.env.DB, id)
+				if (presence?.roomInstance?.roomId === claimedRoomId) roomId = claimedRoomId
+			}
 
 			// The part's filename and content-type are the uploader's claims; the `img` worker
 			// serves the object back under whatever type is stored, so both the extension and
@@ -320,7 +332,7 @@ export const imageRoutes = new Hono<App>({ strict: false })
 				playerId: id,
 				type: savedImageType,
 				accessibility: num(meta.accessibility),
-				roomId: roomId !== undefined && roomId > 0 ? roomId : null,
+				roomId,
 				description: typeof meta.description === 'string' ? meta.description : null,
 				taggedPlayerIds: Array.isArray(meta.playerIds)
 					? meta.playerIds.filter((v): v is number => typeof v === 'number')

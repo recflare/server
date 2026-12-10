@@ -7755,6 +7755,56 @@ describe('images', () => {
 		}
 	})
 
+	// The room in imgMeta is the uploader's claim, and it is what lands a photo in that room's
+	// feed — so it only sticks when presence agrees.
+	test('POST /api/images/v4/uploadsaved drops a room the caller is not standing in', async () => {
+		const stand = (roomInstance: unknown, expiresIn = 600) =>
+			env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({
+						accountId: 7750,
+						roomInstance,
+						expiresAt: Math.floor(Date.now() / 1000) + expiresIn,
+					})
+				)
+				.run()
+		const uploadedRoom = async (roomId: number) => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1, roomId }))
+			fd.append('image', new File([PNG_BYTES], 'photo.png', { type: 'image/png' }))
+			const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7750'),
+				body: fd,
+			})
+			// Never refused: the photo is stored either way, with or without the room.
+			expect(res.status).toBe(200)
+			const { ImageName } = (await res.json()) as { ImageName: string }
+			const row = await env.DB.prepare(
+				'SELECT room_id, player_id FROM image WHERE image_name = ?1'
+			)
+				.bind(ImageName)
+				.first<{ room_id: number | null; player_id: number }>()
+			expect(row?.player_id).toBe(7750)
+			return row!.room_id
+		}
+
+		// No presence at all (a scripted upload).
+		expect(await uploadedRoom(7801)).toBeNull()
+		// Standing in a different room.
+		await stand({ roomInstanceId: 8801, roomId: 7802 })
+		expect(await uploadedRoom(7801)).toBeNull()
+		// Signed in but in no room.
+		await stand(null)
+		expect(await uploadedRoom(7801)).toBeNull()
+		// In the room, but the presence has lapsed.
+		await stand({ roomInstanceId: 8802, roomId: 7801 }, -1)
+		expect(await uploadedRoom(7801)).toBeNull()
+		// Actually there.
+		await stand({ roomInstanceId: 8802, roomId: 7801 })
+		expect(await uploadedRoom(7801)).toBe(7801)
+	})
+
 	// The part's filename and content-type are the uploader's claims, and the `img`
 	// worker serves the object under whatever type is stored — so an HTML body under an
 	// image name would be a page on the image origin. The bytes decide, and only images
@@ -8314,6 +8364,17 @@ describe('images', () => {
 	})
 
 	test('POST /api/images/v4/uploadsaved records metadata from imgMeta', async () => {
+		// The room is only recorded for a caller standing in it (presence is `match`'s;
+		// seeded straight into the table here).
+		await env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					accountId: 42,
+					roomInstance: { roomInstanceId: 8877, roomId: 777 },
+					expiresAt: Math.floor(Date.now() / 1000) + 600,
+				})
+			)
+			.run()
 		const fd = new FormData()
 		// The client's real imgMeta shape (tagged players are `playerIds`).
 		fd.append(
