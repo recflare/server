@@ -53,6 +53,12 @@ export type Env = SharedHonoEnv & {
 	// SignalR notifications hub (DO owned by the `notify` worker). Bound here to
 	// push RelationshipChanged notifications when a player's relationship changes.
 	RECFLARE_NOTIFICATIONS_HUB: DurableObjectNamespace<NotificationsHub>
+	/**
+	 * How far a ban reaches beyond the account it was handed to — the operator knob `match`
+	 * and `auth` read (see `banEvasionMatch` in bans-db.ts). Unset means both linked arms.
+	 * Read here by the saved-image upload.
+	 */
+	BAN_EVASION_MATCH?: string
 }
 
 /** Variables can be extended */

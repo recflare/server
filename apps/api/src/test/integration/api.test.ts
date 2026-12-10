@@ -7677,6 +7677,84 @@ describe('images', () => {
 		expect(meta.CheerCount).toBe(0)
 	})
 
+	// A banned account still holds a token, so the upload route has to refuse it itself.
+	test('POST /api/images/v4/uploadsaved refuses a banned account, and lets it back in after', async () => {
+		const upload = async () => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
+			fd.append('image', new File([PNG_BYTES], 'photo.png', { type: 'image/png' }))
+			return exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7741'),
+				body: fd,
+			})
+		}
+		const ban = await env.DB.prepare(
+			`INSERT INTO report (reporter_player_id, reported_player_id, created_at, banned)
+			 VALUES (1, 7741, ?1, 1) RETURNING id`
+		)
+			.bind(new Date().toISOString())
+			.first<{ id: number }>()
+		const objectsBefore = (await env.IMAGES.list()).objects.length
+
+		const refused = await upload()
+		expect(refused.status).toBe(403)
+		expect(await refused.json()).toEqual({ error: 'Account is banned' })
+		// Nothing stored, nothing recorded.
+		expect((await env.IMAGES.list()).objects.length).toBe(objectsBefore)
+		const rows = await env.DB.prepare(
+			'SELECT COUNT(*) AS n FROM image WHERE player_id = 7741'
+		).first<{
+			n: number
+		}>()
+		expect(rows?.n).toBe(0)
+
+		// A ban that has served its time no longer blocks.
+		await env.DB.prepare('UPDATE report SET ban_expires = ?2 WHERE id = ?1')
+			.bind(ban!.id, '2020-01-01T00:00:00.000Z')
+			.run()
+		expect((await upload()).status).toBe(200)
+	})
+
+	// The same reach matchmake gives a ban: an account sharing an address with a banned one
+	// is refused too, unless the operator has turned that arm off.
+	test('POST /api/images/v4/uploadsaved refuses an account evasion matching links to a ban', async () => {
+		const seed = (accountId: number) =>
+			env.DB.prepare('INSERT INTO account (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({ accountId, username: `Evader${accountId}`, signupIp: '203.0.113.77' })
+				)
+				.run()
+		await seed(7742) // banned
+		await seed(7743) // same network, not banned itself
+		await env.DB.prepare(
+			`INSERT INTO report (reporter_player_id, reported_player_id, created_at, banned)
+			 VALUES (1, 7742, ?1, 1)`
+		)
+			.bind(new Date().toISOString())
+			.run()
+		const upload = async () => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
+			fd.append('image', new File([PNG_BYTES], 'photo.png', { type: 'image/png' }))
+			return exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7743'),
+				body: fd,
+			})
+		}
+
+		expect((await upload()).status).toBe(403)
+
+		const original = env.BAN_EVASION_MATCH
+		try {
+			env.BAN_EVASION_MATCH = 'off'
+			expect((await upload()).status).toBe(200)
+		} finally {
+			env.BAN_EVASION_MATCH = original
+		}
+	})
+
 	// The part's filename and content-type are the uploader's claims, and the `img`
 	// worker serves the object under whatever type is stored — so an HTML body under an
 	// image name would be a page on the image origin. The bytes decide, and only images

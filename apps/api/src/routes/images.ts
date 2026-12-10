@@ -26,6 +26,7 @@ import {
 } from '@repo/domain'
 import { SNIFFED_IMAGE_FORMATS, sniffImage } from '@repo/hono-helpers'
 
+import { banEvasionMatch, isPlayerBlocked } from '../bans-db'
 import { authedId, authedStaff, unauthorized } from '../http'
 import {
 	AUTHED,
@@ -42,8 +43,8 @@ import {
 	json,
 	JsonArray,
 	jsonBody,
-	ModifyImageAccessibilityRequest,
 	MAX_IMAGE_DESCRIPTION_LENGTH,
+	ModifyImageAccessibilityRequest,
 	ModifyImageDescriptionRequest,
 	pageParams,
 	PhotoTaggingSettingRequest,
@@ -226,19 +227,34 @@ export const imageRoutes = new Hono<App>({ strict: false })
 				'The file is identified by its bytes, not by the part’s filename or content-type: ' +
 				'it must be a PNG or JPEG, and the stored key’s extension and ' +
 				'content-type come from that signature. Anything else is refused with a 400 — the ' +
-				'`img` worker serves only those two formats, so it would never display.',
+				'`img` worker serves only those two formats, so it would never display.\n\n' +
+				'A caller a ban reaches — their own, or by evasion matching (a banned account ' +
+				'sharing their IP or proven platform identity) — is refused with a 403 and ' +
+				'nothing is stored.',
 			security: AUTHED,
 			requestBody: form(UploadImageRequest, 'The image file plus its metadata'),
 			responses: {
 				200: json(UploadImageResponse, 'The stored bucket key'),
 				400: json(ErrorResponse, 'No file in the request, or the file is not an image'),
 				401: UNAUTHORIZED_RESPONSE,
+				403: json(ErrorResponse, 'A ban reaches the caller'),
 				413: json(ErrorResponse, 'The image exceeds the configured per-file limit'),
 			},
 		}),
 		async (c) => {
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
+			// A banned account still holds a token (it needs one to reach the block screen)
+			// and matchmake alone keeps it out of rooms — nothing stopped it posting here
+			// directly. The same test matchmake applies: the caller's own ban, plus the
+			// accounts sharing an IP or a proven platform identity with a banned one (the
+			// operator narrows those with BAN_EVASION_MATCH). Refused before anything is
+			// stored or recorded.
+			const blocked = await isPlayerBlocked(c.env.DB, id, {
+				identity: { ip: c.req.header('cf-connecting-ip') },
+				arms: banEvasionMatch(c.env.BAN_EVASION_MATCH),
+			})
+			if (blocked) return c.json({ error: 'Account is banned' }, 403)
 
 			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
 			// The client posts the file as `image`; accept `file` too for safety.

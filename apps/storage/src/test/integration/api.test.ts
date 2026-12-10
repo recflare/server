@@ -1,7 +1,11 @@
 import { adminSecretsStore, env, SELF } from 'cloudflare:test'
 import { beforeAll, expect, it } from 'vitest'
 
-import { FILE_SCHEMA_DDL } from '@repo/domain'
+import { ACCOUNT_IP_SCHEMA_DDL, FILE_SCHEMA_DDL } from '@repo/domain'
+import { SCHEMA_DDL as ACCOUNT_SCHEMA_DDL } from '@repo/domain/src/accounts-db'
+
+import { SCHEMA_DDL as REPORTS_SCHEMA_DDL } from '../../../../api/src/reports-db'
+import { PLATFORM_SCHEMA_DDL } from '../../../../auth/src/platform-db'
 
 import type { Env } from '../../context'
 
@@ -19,6 +23,16 @@ beforeAll(async () => {
 	await adminSecretsStore(env.JWT_SECRET).create('test-signing-key')
 	// The `file` table the video upload records to (this worker's own migration).
 	for (const ddl of FILE_SCHEMA_DDL) await env.DB.prepare(ddl).run()
+	// What an Image upload reads to resolve a ban: the `report` table (the `api` worker's)
+	// and the account, address-history and platform tables its evasion arms join (`auth`'s).
+	for (const ddl of [
+		...REPORTS_SCHEMA_DDL,
+		...ACCOUNT_SCHEMA_DDL,
+		...ACCOUNT_IP_SCHEMA_DDL,
+		...PLATFORM_SCHEMA_DDL,
+	]) {
+		await env.DB.prepare(ddl).run()
+	}
 })
 
 // Mint a token the way the `auth` worker does, signing with the shared test key seeded into the JWT_SECRET store, so the
@@ -239,6 +253,73 @@ it('POST /upload refuses an Image (FileType 3) whose bytes are not an image', as
 	})
 	expect(res.status).toBe(400)
 	expect(await res.json()).toEqual({ error: 'file is not a PNG or JPEG image' })
+})
+
+// A banned account still holds a token, so the upload has to refuse it here. Only an
+// Image is gated: the other types are not what a ban is keeping off other players' screens.
+it('POST /upload refuses an Image (FileType 3) from a banned account', async () => {
+	await env.DB.prepare(
+		`INSERT INTO report (reporter_player_id, reported_player_id, created_at, banned)
+		 VALUES (1, 7741, ?1, 1)`
+	)
+		.bind(new Date().toISOString())
+		.run()
+	const upload = async (sub: string, fileType: string) => {
+		const form = new FormData()
+		form.set('FileType', fileType)
+		form.set('File', new File([PNG_BYTES], 'photo.png', { type: 'image/png' }))
+		return SELF.fetch(`${ORIGIN}/upload`, {
+			method: 'POST',
+			headers: await bearer(sub),
+			body: form,
+		})
+	}
+	const objectsBefore = (await env.CDN_ASSETS.list({ prefix: 'image/' })).objects.length
+
+	const refused = await upload('7741', '3')
+	expect(refused.status).toBe(403)
+	expect(await refused.json()).toEqual({ error: 'Account is banned' })
+	expect((await env.CDN_ASSETS.list({ prefix: 'image/' })).objects.length).toBe(objectsBefore)
+
+	// Someone else's Image, and the banned account's non-image upload, still go through.
+	expect((await upload('42', '3')).status).toBe(200)
+	expect((await upload('7741', '2')).status).toBe(200)
+})
+
+// The same reach matchmake gives a ban: an account sharing an address with a banned one is
+// refused too, unless the operator has turned that arm off.
+it('POST /upload refuses an Image from an account evasion matching links to a ban', async () => {
+	for (const accountId of [7742, 7743]) {
+		await env.DB.prepare('INSERT INTO account (data) VALUES (?1)')
+			.bind(JSON.stringify({ accountId, username: `Evader${accountId}`, signupIp: '203.0.113.77' }))
+			.run()
+	}
+	await env.DB.prepare(
+		`INSERT INTO report (reporter_player_id, reported_player_id, created_at, banned)
+		 VALUES (1, 7742, ?1, 1)`
+	)
+		.bind(new Date().toISOString())
+		.run()
+	const upload = async () => {
+		const form = new FormData()
+		form.set('FileType', '3')
+		form.set('File', new File([PNG_BYTES], 'photo.png', { type: 'image/png' }))
+		return SELF.fetch(`${ORIGIN}/upload`, {
+			method: 'POST',
+			headers: await bearer('7743'),
+			body: form,
+		})
+	}
+
+	expect((await upload()).status).toBe(403)
+
+	const original = env.BAN_EVASION_MATCH
+	try {
+		env.BAN_EVASION_MATCH = 'off'
+		expect((await upload()).status).toBe(200)
+	} finally {
+		env.BAN_EVASION_MATCH = original
+	}
 })
 
 it('POST /upload stores an Image (FileType 3) under the type its bytes say, not the claim', async () => {

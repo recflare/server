@@ -29,6 +29,7 @@ import {
 	validateAndGetRoles,
 } from '@repo/jwt'
 
+import { banEvasionMatch, isPlayerBlocked } from '../../api/src/bans-db'
 import {
 	AUTHED,
 	ErrorResponse,
@@ -549,7 +550,8 @@ const app = new Hono<App>()
 				'both the key and the returned name. An Image (3) is',
 				'identified by its bytes — it must be a PNG, JPEG, GIF, WebP or BMP, and is stored under',
 				'that content-type rather than the part’s claimed one — because the `img` worker serves',
-				'it back under the stored type; anything else is refused with a 400. Auth-gated —',
+				'it back under the stored type; anything else is refused with a 400, and an account',
+				'a ban reaches (its own, or by evasion matching) is refused an Image with a 403. Auth-gated —',
 				'any valid account token is allowed, no role check; staff (developer/moderator) skip the size limit. A post with no binary part but',
 				'an explicit `imageName` / `filename` / `name` just echoes that name back. Mirrors',
 				'the reference server’s `Upload`.',
@@ -563,6 +565,7 @@ const app = new Hono<App>()
 					'Unknown/missing FileType, an Image (3) that is not an image, or neither a file nor a name'
 				),
 				401: UNAUTHORIZED_RESPONSE,
+				403: json(ErrorResponse, 'An Image (3) upload from a caller a ban reaches'),
 				413: json(
 					ErrorResponse,
 					'The binary file exceeds the configured upload limit (staff are exempt)'
@@ -610,6 +613,15 @@ const app = new Hono<App>()
 				// an image is refused rather than stored as a document on the image origin.
 				let contentType = file.type || 'application/octet-stream'
 				if (subfolder === 'image') {
+					// A banned account still holds a token (it needs one to reach the block
+					// screen), so being kept out of rooms does not keep it from posting here.
+					// The same test matchmake applies: the caller's own ban plus the evasion
+					// arms the operator leaves on (BAN_EVASION_MATCH).
+					const blocked = await isPlayerBlocked(c.env.DB, id, {
+						identity: { ip: c.req.header('cf-connecting-ip') },
+						arms: banEvasionMatch(c.env.BAN_EVASION_MATCH),
+					})
+					if (blocked) return c.json({ error: 'Account is banned' }, 403)
 					const image = sniffImage(new Uint8Array(bytes))
 					if (!image) {
 						return c.json({ error: `file is not a ${SNIFFED_IMAGE_FORMATS} image` }, 400)

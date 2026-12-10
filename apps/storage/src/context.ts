@@ -30,6 +30,12 @@ export type Env = SharedHonoEnv & {
 	 */
 	R2_ACCESS_KEY_ID: SecretsStoreSecret
 	R2_SECRET_ACCESS_KEY: SecretsStoreSecret
+	/**
+	 * How far a ban reaches beyond the account it was handed to — the operator knob `match`
+	 * and `auth` read (see `banEvasionMatch` in the api worker's bans-db.ts). Unset means
+	 * both linked arms. Read here by an Image upload.
+	 */
+	BAN_EVASION_MATCH?: string
 }
 
 /** Variables can be extended */
