@@ -4,6 +4,7 @@ import { describeRoute } from 'hono-openapi'
 import {
 	createImage,
 	deleteImage,
+	DuplicateImageError,
 	getCheeredImageIds,
 	getImageById,
 	getImageByName,
@@ -14,6 +15,8 @@ import {
 	getPlayerIdsInInstance,
 	getPresence,
 	getSlideshowImages,
+	hashImageBytes,
+	imageHashExists,
 	mergePlayerSettings,
 	readPlayerSettings,
 	SavedImageType,
@@ -230,6 +233,10 @@ export const imageRoutes = new Hono<App>({ strict: false })
 				'it must be a PNG or JPEG, and the stored key’s extension and ' +
 				'content-type come from that signature. Anything else is refused with a 400 — the ' +
 				'`img` worker serves only those two formats, so it would never display.\n\n' +
+				'A file whose bytes match an image already stored — the caller’s or anyone ' +
+				'else’s — is refused with a 409 and nothing is stored: every upload is meant ' +
+				'to be a fresh capture, so the same file twice is a re-post. Images uploaded ' +
+				'before hashes were recorded are not compared against.\n\n' +
 				'`imgMeta.roomId` is kept only when the caller’s live presence is in that room; ' +
 				'otherwise the image is stored with no room and stays out of the room’s feed. ' +
 				'Likewise `imgMeta.playerIds` keeps only the players whose live presence is in ' +
@@ -244,6 +251,7 @@ export const imageRoutes = new Hono<App>({ strict: false })
 				400: json(ErrorResponse, 'No file in the request, or the file is not an image'),
 				401: UNAUTHORIZED_RESPONSE,
 				403: json(ErrorResponse, 'A ban reaches the caller'),
+				409: json(ErrorResponse, 'An image with the same bytes is already stored'),
 				413: json(ErrorResponse, 'The image exceeds the configured per-file limit'),
 			},
 		}),
@@ -324,6 +332,12 @@ export const imageRoutes = new Hono<App>({ strict: false })
 			const image = sniffImage(bytes)
 			if (!image) return c.json({ error: `image is not a ${SNIFFED_IMAGE_FORMATS} image` }, 400)
 
+			// Every upload is meant to be a fresh capture, so the same bytes twice is a re-post
+			// (a script looping one file, usually). Refused before the object reaches the bucket.
+			const hash = await hashImageBytes(bytes)
+			const duplicate = () => c.json({ error: 'This image has already been uploaded' }, 409)
+			if (await imageHashExists(c.env.DB, hash)) return duplicate()
+
 			// Store the upload in the shared image bucket under a random key, foldered by
 			// the image type and then the upload date (e.g. `sharecamera/2026-06-15/`) so
 			// the bucket stays browsable over time. The `img` worker serves it back by that
@@ -332,6 +346,28 @@ export const imageRoutes = new Hono<App>({ strict: false })
 			const datePrefix = new Date().toISOString().slice(0, 10) + '/'
 			const name = typePrefix + datePrefix + crypto.randomUUID() + image.extension
 			await c.env.IMAGES.put(name, bytes, { httpMetadata: { contentType: image.contentType } })
+
+			// Record the image metadata (the `image` table the img worker owns), pulling
+			// the fields the client provided in imgMeta. Before the account row below is
+			// touched: two uploads of the same file can both pass the lookup above, and the
+			// unique index then refuses the slower one — whose object comes back out.
+			try {
+				await createImage(c.env.DB, {
+					imageName: name,
+					playerId: id,
+					type: savedImageType,
+					accessibility: num(meta.accessibility),
+					roomId,
+					description: typeof meta.description === 'string' ? meta.description : null,
+					taggedPlayerIds,
+					playerEventId: playerEventId !== undefined && playerEventId > 0 ? playerEventId : null,
+					hash,
+				})
+			} catch (err) {
+				if (!(err instanceof DuplicateImageError)) throw err
+				await c.env.IMAGES.delete(name)
+				return duplicate()
+			}
 
 			// A profile thumbnail becomes the account's avatar — persist it on the
 			// account row (a JSON blob in the shared accounts table) so it sticks.
@@ -342,19 +378,6 @@ export const imageRoutes = new Hono<App>({ strict: false })
 					.bind(id, name)
 					.run()
 			}
-
-			// Record the image metadata (the `image` table the img worker owns), pulling
-			// the fields the client provided in imgMeta.
-			await createImage(c.env.DB, {
-				imageName: name,
-				playerId: id,
-				type: savedImageType,
-				accessibility: num(meta.accessibility),
-				roomId,
-				description: typeof meta.description === 'string' ? meta.description : null,
-				taggedPlayerIds,
-				playerEventId: playerEventId !== undefined && playerEventId > 0 ? playerEventId : null,
-			})
 
 			return c.json({ ImageName: name })
 		}

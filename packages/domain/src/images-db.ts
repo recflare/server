@@ -14,6 +14,8 @@
  * type, not into strings.
  */
 
+import { isUniqueViolation } from './accounts-db'
+
 /** Schema DDL (mirror of the `img` worker's migrations, sans any seed rows). */
 export const IMAGE_SCHEMA_DDL: string[] = [
 	`CREATE TABLE IF NOT EXISTS image (
@@ -25,7 +27,8 @@ export const IMAGE_SCHEMA_DDL: string[] = [
 		type INTEGER GENERATED ALWAYS AS (json_extract(data, '$.Type')) VIRTUAL,
 		accessibility INTEGER GENERATED ALWAYS AS (json_extract(data, '$.Accessibility')) VIRTUAL,
 		created_at TEXT GENERATED ALWAYS AS (json_extract(data, '$.CreatedAt')) VIRTUAL,
-		cheer_count INTEGER GENERATED ALWAYS AS (json_extract(data, '$.CheerCount')) VIRTUAL
+		cheer_count INTEGER GENERATED ALWAYS AS (json_extract(data, '$.CheerCount')) VIRTUAL,
+		hash TEXT
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_image_id ON image (id)`,
 	`CREATE INDEX IF NOT EXISTS idx_image_image_name ON image (image_name)`,
@@ -41,6 +44,11 @@ export const IMAGE_SCHEMA_DDL: string[] = [
 	// it serves from the bucket ({@link isImageNameDeleted}), and for nearly every one of
 	// them the answer is a miss that reads no row at all.
 	`CREATE INDEX IF NOT EXISTS idx_image_deleted ON image (image_name) WHERE json_extract(data, '$.Deleted') = 1`,
+	// The SHA-256 of the uploaded bytes (migrations/0007), unique among the images that have
+	// one, so the same file cannot be uploaded twice ({@link imageHashExists}). A real column
+	// beside the blob rather than a key in it: the blob is what clients are served. Images
+	// from before the column have none and stay out of the index.
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_image_hash ON image (hash) WHERE hash IS NOT NULL`,
 	// A player's interaction with a saved image — one row per (player, image). Only
 	// `cheered` for now; named generically so other per-user interactions (e.g.
 	// favorited) can be added as columns. The `api` worker writes it (cheer endpoints)
@@ -145,9 +153,42 @@ export interface NewImage {
 	description?: string | null
 	taggedPlayerIds?: number[]
 	playerEventId?: number | null
+	/** {@link hashImageBytes} of the uploaded file. Omitted, the image is never a duplicate. */
+	hash?: string
 }
 
-/** Insert a new image record for an upload, returning the stored row. */
+/** The hash an upload is recorded and compared under: the SHA-256 of its bytes, in hex. */
+export async function hashImageBytes(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+	const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+	return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * Whether an image with these exact bytes ({@link hashImageBytes}) is already recorded —
+ * anyone's, of any type, and whether or not staff have since made it invisible. One probe
+ * of `idx_image_hash`. A really deleted image's row is gone, so its bytes may come back.
+ */
+export async function imageHashExists(db: D1Database, hash: string): Promise<boolean> {
+	const row = await db
+		.prepare('SELECT 1 AS hit FROM image WHERE hash = ?1 LIMIT 1')
+		.bind(hash)
+		.first<{ hit: number }>()
+	return row !== null
+}
+
+/** {@link createImage} refused the record: an image with the same `hash` already exists. */
+export class DuplicateImageError extends Error {
+	constructor() {
+		super('an image with the same bytes already exists')
+		this.name = 'DuplicateImageError'
+	}
+}
+
+/**
+ * Insert a new image record for an upload, returning the stored row. Throws
+ * {@link DuplicateImageError} when `hash` is given and already recorded — the unique index
+ * settling two uploads of the same file that both got past {@link imageHashExists}.
+ */
 export async function createImage(db: D1Database, input: NewImage): Promise<SavedImage> {
 	// Sequential id: one past the current max (the table starts empty).
 	const row = await db
@@ -168,7 +209,15 @@ export async function createImage(db: D1Database, input: NewImage): Promise<Save
 		CheerCount: 0,
 		CommentCount: 0,
 	}
-	await db.prepare('INSERT INTO image (data) VALUES (?1)').bind(JSON.stringify(image)).run()
+	try {
+		await db
+			.prepare('INSERT INTO image (data, hash) VALUES (?1, ?2)')
+			.bind(JSON.stringify(image), input.hash ?? null)
+			.run()
+	} catch (err) {
+		if (isUniqueViolation(err, 'image.hash')) throw new DuplicateImageError()
+		throw err
+	}
 	return image
 }
 

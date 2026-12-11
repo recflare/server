@@ -109,6 +109,8 @@ const ORIGIN = 'https://example.com'
 
 /** The PNG signature — the least an upload route accepts as an image. */
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+/** A PNG no other upload shares: uploadsaved refuses bytes it has already stored. */
+const freshPng = () => new Uint8Array([...PNG_BYTES, ...crypto.getRandomValues(new Uint8Array(16))])
 
 // `/api/rooms/v1/verifyRole` reads room roles from the shared recflare D1. Set
 // up the schema (matching the rooms worker's migration) + a couple of rooms.
@@ -7679,12 +7681,62 @@ describe('images', () => {
 		expect(meta.CheerCount).toBe(0)
 	})
 
+	// Uploads are meant to be fresh captures: the same bytes a second time is a re-post.
+	test('POST /api/images/v4/uploadsaved refuses a file that is already stored', async () => {
+		const upload = async (bytes: Uint8Array<ArrayBuffer>, accountId = '42') => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
+			fd.append('image', new File([bytes], 'photo.png', { type: 'image/png' }))
+			return exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer(accountId),
+				body: fd,
+			})
+		}
+		const bytes = new Uint8Array([...PNG_BYTES, 0xd0, 0x0b, 0x1e, 0x01])
+		const first = await upload(bytes)
+		expect(first.status).toBe(200)
+		const { ImageName } = (await first.json()) as { ImageName: string }
+		const count = async () =>
+			(await env.DB.prepare('SELECT COUNT(*) AS n FROM image').first<{ n: number }>())!.n
+		const before = await count()
+		const objects = (await env.IMAGES.list()).objects.length
+
+		// The same account again, and somebody else: both refused, nothing recorded or stored.
+		for (const accountId of ['42', '43']) {
+			const again = await upload(bytes, accountId)
+			expect(again.status).toBe(409)
+			expect(await again.json()).toEqual({ error: 'This image has already been uploaded' })
+		}
+		expect(await count()).toBe(before)
+		expect((await env.IMAGES.list()).objects.length).toBe(objects)
+
+		// One byte different is a different image.
+		expect((await upload(new Uint8Array([...bytes, 1]))).status).toBe(200)
+
+		// The hash never reaches a client: it is a column beside the blob, not a key in it.
+		const row = await env.DB.prepare('SELECT data, hash FROM image WHERE image_name = ?1')
+			.bind(ImageName)
+			.first<{ data: string; hash: string }>()
+		expect(row!.hash).toMatch(/^[0-9a-f]{64}$/)
+		expect(row!.data).not.toContain(row!.hash)
+
+		// Really deleting the image frees its bytes to be uploaded again.
+		const del = await exports.default.fetch(`${ORIGIN}/api/images/v1/deletesaved`, {
+			method: 'POST',
+			headers: { ...(await bearer()), 'content-type': 'application/json' },
+			body: JSON.stringify({ ImageName }),
+		})
+		expect(del.status).toBe(200)
+		expect((await upload(bytes)).status).toBe(200)
+	})
+
 	// A banned account still holds a token, so the upload route has to refuse it itself.
 	test('POST /api/images/v4/uploadsaved refuses a banned account, and lets it back in after', async () => {
 		const upload = async () => {
 			const fd = new FormData()
 			fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
-			fd.append('image', new File([PNG_BYTES], 'photo.png', { type: 'image/png' }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
 			return exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
 				method: 'POST',
 				headers: await bearer('7741'),
@@ -7738,7 +7790,7 @@ describe('images', () => {
 		const upload = async () => {
 			const fd = new FormData()
 			fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
-			fd.append('image', new File([PNG_BYTES], 'photo.png', { type: 'image/png' }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
 			return exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
 				method: 'POST',
 				headers: await bearer('7743'),
@@ -7773,7 +7825,7 @@ describe('images', () => {
 		const uploadedRoom = async (roomId: number) => {
 			const fd = new FormData()
 			fd.append('imgMeta', JSON.stringify({ savedImageType: 1, roomId }))
-			fd.append('image', new File([PNG_BYTES], 'photo.png', { type: 'image/png' }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
 			const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
 				method: 'POST',
 				headers: await bearer('7750'),
@@ -7823,7 +7875,7 @@ describe('images', () => {
 		const uploadedTags = async (playerIds: unknown, roomId = 7811) => {
 			const fd = new FormData()
 			fd.append('imgMeta', JSON.stringify({ savedImageType: 1, roomId, playerIds }))
-			fd.append('image', new File([PNG_BYTES], 'photo.png', { type: 'image/png' }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
 			const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
 				method: 'POST',
 				headers: await bearer('7760'),
@@ -7884,7 +7936,7 @@ describe('images', () => {
 		const fd = new FormData()
 		fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
 		// A real PNG posted as a JPEG under an HTML name.
-		fd.append('image', new File([PNG_BYTES], 'photo.html', { type: 'text/html' }))
+		fd.append('image', new File([freshPng()], 'photo.html', { type: 'text/html' }))
 		const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
 			method: 'POST',
 			headers: await bearer(),
@@ -8446,7 +8498,7 @@ describe('images', () => {
 				accessibility: 2,
 			})
 		)
-		fd.append('image', new File([PNG_BYTES], 'pic.png', { type: 'image/png' }))
+		fd.append('image', new File([freshPng()], 'pic.png', { type: 'image/png' }))
 		const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
 			method: 'POST',
 			headers: await bearer('42'),
