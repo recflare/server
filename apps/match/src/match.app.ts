@@ -26,6 +26,7 @@ import {
 	getMostActiveClubhouses,
 	getPlayerDormRoom,
 	getPlayerIdsInRoom,
+	getPlayerRoomFlags,
 	getPresence,
 	getPresences,
 	getRoomById,
@@ -105,6 +106,7 @@ import {
 	AUTHED,
 	AvoidJuniorsRequest,
 	AvoidJuniorsResponse,
+	BatchPlayerDto,
 	BatchPlayerIdsRequest,
 	ConnectionInfoResponse,
 	CorrelationIdRequest,
@@ -609,12 +611,15 @@ type Presence = StoredPresence<RoomInstance>
  */
 const PRESENCE_REFRESH_THRESHOLD = 300
 
+/** The batch lookup's room flags for a player who is in no room (or in one since deleted). */
+const NO_ROOM_FLAGS = { hasAntiCheat: false, hasMakerPen: false }
+
 /**
  * Default `/player` payload, served whenever the `id` is missing/invalid or the
  * account isn't found. Inlined here (Workers have no filesystem). The stub player
  * reads as online — it's a placeholder for a real, present player.
  */
-const DEFAULT_GET_PLAYER = [{ ...playerPayload(1), isOnline: true }]
+const DEFAULT_GET_PLAYER = [{ ...playerPayload(1), isOnline: true, ...NO_ROOM_FLAGS }]
 
 /**
  * The wire subset of a room instance a friend sees in a presence update — the
@@ -1413,7 +1418,7 @@ function batchPlayerRouteSpec(source: 'query' | 'body'): DescribeRouteOptions {
 					],
 				}
 			: { requestBody: form(BatchPlayerIdsRequest, 'Repeated `id` fields') }),
-		responses: { 200: json(PlayerDto.array(), 'One entry per requested player') },
+		responses: { 200: json(BatchPlayerDto.array(), 'One entry per requested player') },
 	}
 }
 
@@ -1443,7 +1448,24 @@ async function batchPlayers(c: Context<App>) {
 	const presences = await getPresences<RoomInstance>(c.env.DB, ids)
 	// Offline players have no stored build; show them on the viewer's own build.
 	const version = await callerVersion(c)
-	return c.json(ids.map((playerId) => playerPayload(playerId, presences.get(playerId), version)))
+	// What each player's room means for them: is its anticheat on, and do they hold the
+	// maker pen there. Only this lookup carries the two — nothing the game client reads.
+	// One query for everyone standing in a room; a player in none reads false for both.
+	const flags = await getPlayerRoomFlags(
+		c.env.DB,
+		[...presences].flatMap(([accountId, presence]) => {
+			const instance = presence.roomInstance
+			return typeof instance?.roomId === 'number'
+				? [{ accountId, roomId: instance.roomId, subRoomId: instance.subRoomId }]
+				: []
+		})
+	)
+	return c.json(
+		ids.map((playerId) => ({
+			...playerPayload(playerId, presences.get(playerId), version),
+			...(flags.get(playerId) ?? NO_ROOM_FLAGS),
+		}))
+	)
 }
 
 /**

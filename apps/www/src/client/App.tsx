@@ -178,6 +178,11 @@ interface OwnedRoom {
 	 */
 	ExcludeFromLists?: boolean
 	ExcludeFromSearch?: boolean
+	/**
+	 * The owner's anticheat switch (`PUT /rooms/{id}/anticheat`); absent on a room it was
+	 * never set on, which reads as off.
+	 */
+	hasAnticheat?: boolean
 	SupportsScreens: boolean
 	SupportsWalkVR: boolean
 	SupportsTeleportVR: boolean
@@ -1484,6 +1489,22 @@ async function setRoomExcluded(roomId: number, excluded: boolean): Promise<Owned
 	)
 	if (!result.success || result.value === null) {
 		throw new Error(result.error || 'The room’s listing couldn’t be changed.')
+	}
+	return result.value
+}
+
+/**
+ * Switch a room's anticheat on or off — recflare's own endpoint on `rooms`, for the room's
+ * owner or a co-owner (staff too, audited). Answers the lowercase `{ success, error, value }`
+ * envelope with the updated room.
+ */
+async function setRoomAnticheat(roomId: number, enabled: boolean): Promise<OwnedRoom> {
+	const result = await call<{ success: boolean; error: string; value: OwnedRoom | null }>(
+		`${where().rooms}/rooms/${roomId}/anticheat`,
+		{ method: 'PUT', authed: true, form: { enabled: String(enabled) } }
+	)
+	if (!result.success || result.value === null) {
+		throw new Error(result.error || 'The room’s anticheat setting couldn’t be changed.')
 	}
 	return result.value
 }
@@ -6011,6 +6032,7 @@ function RoomDetail({
 			<section className="card">
 				<h2>Settings</h2>
 				<RoomNameForm key={room.RoomId} room={room} onRoomChange={onRoomChange} />
+				<RoomAnticheatToggle room={room} onRoomChange={onRoomChange} />
 				<dl className="facts">
 					<dt>Room id</dt>
 					<dd>{room.RoomId}</dd>
@@ -6111,6 +6133,57 @@ function RoomNameForm({
 				</p>
 			)}
 		</form>
+	)
+}
+
+/**
+ * The room's anticheat switch. Writes on change; only the flag is taken from the answer,
+ * which is the stored record without the live counters the room on screen carries.
+ */
+function RoomAnticheatToggle({
+	room,
+	onRoomChange,
+}: {
+	room: OwnedRoom
+	onRoomChange: (room: OwnedRoom) => void
+}) {
+	const { pending, error, done, run } = useAction()
+
+	return (
+		<>
+			<label className="check">
+				<input
+					type="checkbox"
+					checked={room.hasAnticheat === true}
+					disabled={pending}
+					onChange={(e) => {
+						const enabled = e.target.checked
+						void run(async () => {
+							const updated = await setRoomAnticheat(room.RoomId, enabled)
+							onRoomChange({ ...room, hasAnticheat: updated.hasAnticheat === true })
+							return enabled
+								? `Anticheat is on for ^${room.Name}.`
+								: `Anticheat is off for ^${room.Name}.`
+						})
+					}}
+				/>
+				Anticheat
+			</label>
+			<p className="hint">
+				<strong>Experimental</strong> - this may break rooms that grant Maker Pen permissions
+				dynamically.
+			</p>
+			{error && (
+				<p className="error" role="alert">
+					{error}
+				</p>
+			)}
+			{done && (
+				<p className="ok" role="status">
+					{done}
+				</p>
+			)}
+		</>
 	)
 }
 

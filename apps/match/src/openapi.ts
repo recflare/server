@@ -140,6 +140,19 @@ export const PlayerDto = z.object({
 })
 
 /**
+ * A player as the batch lookup (`/player`) serves them: their presence plus what the room
+ * they are standing in means for them. Both flags are false for a player in no room.
+ */
+export const BatchPlayerDto = PlayerDto.extend({
+	hasAntiCheat: z
+		.boolean()
+		.describe('The room the player is in has anticheat switched on (its owner’s setting)'),
+	hasMakerPen: z
+		.boolean()
+		.describe('The player holds `CAN_USE_MAKER_PEN` in the subroom they are standing in'),
+})
+
+/**
  * The matchmake result envelope. Code 0 with a `roomInstance` is success; a non-zero
  * code (e.g. 20 NoSuchRoom) comes with `roomInstance: null`.
  *

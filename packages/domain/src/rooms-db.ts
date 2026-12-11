@@ -3314,6 +3314,88 @@ export async function getSubRoomPermissions(
 }
 
 /**
+ * Account ids granted the maker pen in every room, whatever their role — the reference
+ * server's hardcoded moderator/dev accounts.
+ */
+export const MAKER_PEN_ACCOUNT_IDS: ReadonlySet<number> = new Set([1, 2, 3])
+
+/** Where a player is standing, as their presence row records it. */
+export interface PlayerRoomPosition {
+	accountId: number
+	roomId: number
+	/** Absent for an instance that predates subroom tracking: no override can apply. */
+	subRoomId?: number | null
+}
+
+/** What the room a player is standing in means for them — see {@link getPlayerRoomFlags}. */
+export interface PlayerRoomFlags {
+	/** The room's owner switched anticheat on (`hasAnticheat` on the room blob). */
+	hasAntiCheat: boolean
+	/** The player holds `CAN_USE_MAKER_PEN` in the subroom they are standing in. */
+	hasMakerPen: boolean
+}
+
+/**
+ * The anticheat flag of the room each player is in and whether they hold the maker pen
+ * there, keyed by account id, in ONE query however many players are asked for (`match`'s
+ * batch `/player` lookup). A player whose room no longer exists is left out.
+ *
+ * The maker pen is resolved the way `rooms`' photon access token resolves
+ * `CAN_USE_MAKER_PEN` — keep the two in step: the player's role is Creator for the room's
+ * creator, else the tier `room_role` holds for them, else None; the value is the override
+ * stored on the subroom at exactly that role, and with none stored only a manager (co-owner
+ * and up) has it. {@link MAKER_PEN_ACCOUNT_IDS} always do.
+ */
+export async function getPlayerRoomFlags(
+	db: D1Database,
+	positions: PlayerRoomPosition[]
+): Promise<Map<number, PlayerRoomFlags>> {
+	const flags = new Map<number, PlayerRoomFlags>()
+	if (positions.length === 0) return flags
+	// The positions ride as one JSON array rather than binds per player, so no lookup can
+	// hit D1's bound-parameter cap.
+	const { results } = await db
+		.prepare(
+			`WITH position AS (
+			   SELECT json_extract(value, '$[0]') AS account_id,
+			          json_extract(value, '$[1]') AS room_id,
+			          json_extract(value, '$[2]') AS sub_room_id
+			   FROM json_each(?1)
+			 ), standing AS (
+			   SELECT p.account_id, p.sub_room_id,
+			          json_extract(r.data, '$.hasAnticheat') AS anticheat,
+			          CASE WHEN r.creator_account_id = p.account_id THEN ?2
+			               ELSE COALESCE(rr.role, ?3) END AS role
+			   FROM position p
+			   JOIN room r ON r.room_id = p.room_id
+			   LEFT JOIN room_role rr ON rr.room_id = p.room_id AND rr.account_id = p.account_id
+			 )
+			 SELECT s.account_id, s.anticheat, s.role, sp.value AS maker_pen
+			 FROM standing s
+			 LEFT JOIN subroom_permission sp
+			   ON sp.sub_room_id = s.sub_room_id AND sp.role = s.role
+			  AND sp.permission = 'CAN_USE_MAKER_PEN'`
+		)
+		.bind(
+			JSON.stringify(positions.map((p) => [p.accountId, p.roomId, p.subRoomId ?? null])),
+			Role.Creator,
+			Role.None
+		)
+		.all<{ account_id: number; anticheat: number | null; role: number; maker_pen: string | null }>()
+	for (const row of results) {
+		flags.set(row.account_id, {
+			hasAntiCheat: row.anticheat === 1,
+			hasMakerPen:
+				MAKER_PEN_ACCOUNT_IDS.has(row.account_id) ||
+				(row.maker_pen === null
+					? row.role >= Role.CoOwner
+					: row.maker_pen.toLowerCase() === 'true'),
+		})
+	}
+	return flags
+}
+
+/**
  * Apply permission changes to a subroom, keyed by (`Permission`, `Role`). Only the pairs
  * supplied are touched; every other stored entry is left alone.
  *
