@@ -6,6 +6,7 @@ import {
 	Accessibility,
 	areFriends,
 	canManageRoom,
+	ClubMembershipType,
 	countOnlinePlayers,
 	createRoomInstance,
 	createRoomInvite,
@@ -17,6 +18,7 @@ import {
 	GAME_VERSION,
 	gameBuild,
 	getAccount,
+	getClubMembers,
 	getClubSummary,
 	getExpiredPresenceAccountIds,
 	getExpiredPresenceInstanceIds,
@@ -1015,6 +1017,21 @@ function isPublished(room: Room): boolean {
 	)
 }
 
+/** A room anyone may enter: published, and not a player's dorm (see {@link canEnterRoom}). */
+function isOpenRoom(room: Room): boolean {
+	return isPublished(room) && !isPlayerDorm(room)
+}
+
+/**
+ * Whether an account has STANDING on a room — its creator, or anyone holding a role on it.
+ * Standing is the room's own word for who belongs there; an invite or a presence row only
+ * borrows it (see {@link canEnterRoom}).
+ */
+function hasRoomStanding(room: Room, accountId: number): boolean {
+	if (room.CreatorAccountId === accountId) return true
+	return roomRoles(room).some((r) => r.AccountId === accountId && r.Role !== Role.None)
+}
+
 /**
  * Whether a room MATCHMAKE may enter this room at all, before any instance is found or
  * made. A PUBLISHED room — Public, or Unlisted (reachable by whoever holds the id, just
@@ -1050,9 +1067,8 @@ async function canEnterRoom(
 	accountId: number,
 	presenceAdmits = true
 ): Promise<boolean> {
-	if (isPublished(room) && !isPlayerDorm(room)) return true
-	if (room.CreatorAccountId === accountId) return true
-	if (roomRoles(room).some((r) => r.AccountId === accountId && r.Role !== Role.None)) return true
+	if (isOpenRoom(room)) return true
+	if (hasRoomStanding(room, accountId)) return true
 	const roomId = Number(room.RoomId)
 	if (await hasRoomInviteTo(db, accountId, roomId)) return true
 	if (!presenceAdmits) return false
@@ -1810,7 +1826,8 @@ async function resolveRoomInstance(
 	ownerId: number,
 	requestedSubRoomId?: number,
 	gateOnAccessibility: AccessibilityGate = false,
-	eventId = 0
+	eventId = 0,
+	hosts?: () => Promise<readonly number[]>
 ): Promise<ResolvedInstance> {
 	const id = Number.parseInt(roomKey, 10)
 	const requested = Number.isNaN(id)
@@ -1853,6 +1870,26 @@ async function resolveRoomInstance(
 			accessibility: room.Accessibility,
 		})
 		return { instance: null, errorCode: ROOM_IS_PRIVATE }
+	}
+
+	// The event and clubhouse routes skip that gate because their own guest list decides who
+	// comes in — but a guest list can only open a room its HOSTS could open. Which room an
+	// event or a club points at is just an id its creator typed, so without this, creating
+	// an event (or a club) naming somebody else's unpublished room or dorm was a way into
+	// it. `hosts` names who vouches for the room (the event's creator, the club's co-owners
+	// and up); one of them, or the caller, must have standing on the room actually entered.
+	// Read lazily: a published room never asks.
+	if (hosts && !isOpenRoom(room) && !hasRoomStanding(room, ownerId)) {
+		const hostIds = await hosts()
+		if (!hostIds.some((hostId) => hasRoomStanding(room, hostId))) {
+			logger.info('matchmake refused: room is not published and no host has standing on it', {
+				roomId: f.roomId,
+				ownerId,
+				eventId,
+				accessibility: room.Accessibility,
+			})
+			return { instance: null, errorCode: ROOM_IS_PRIVATE }
+		}
 	}
 
 	// An unpublished room has no PUBLIC instances, whatever `JoinMode` asked for. The gate
@@ -2810,7 +2847,16 @@ const app = new Hono<App>()
 				c,
 				String(club.clubhouseRoomId),
 				joinMode === 2,
-				id
+				id,
+				undefined,
+				false,
+				0,
+				// An unpublished clubhouse is open to the club only if someone who runs the
+				// club also has standing on the room (see resolveRoomInstance).
+				async () =>
+					(await getClubMembers(c.env.DB, clubId, undefined, undefined))
+						.filter((m) => m.MembershipType >= ClubMembershipType.Coowner)
+						.map((m) => m.AccountId)
 			)
 			if (!instance) return matchmakeResult(c, errorCode, null)
 			await enterRoom(c, id, instance)
@@ -2895,7 +2941,10 @@ const app = new Hono<App>()
 				id,
 				event.SubRoomId ?? undefined,
 				false,
-				eventId
+				eventId,
+				// An event in an unpublished room is open to its guests only if the event's
+				// creator has standing on that room (see resolveRoomInstance).
+				async () => [event.CreatorPlayerId]
 			)
 			if (!instance) return matchmakeResult(c, errorCode, null)
 			await enterRoom(c, id, instance)
@@ -3847,7 +3896,15 @@ const app = new Hono<App>()
 				!Number.isNaN(roomInstanceId) && roomInstanceId > 0
 					? await getRoomInstance(c.env.DB, roomInstanceId)
 					: null
-			const roomId: number | null = instance?.roomId ?? null
+			// Only a room the sender is STANDING IN: the row's `room_id` is a key into that room
+			// for the invitee (canEnterRoom), so stamping whatever instance id the body named
+			// let anyone mint a key to an unpublished room — for a second account or for
+			// themselves — by naming one of its live instances. An instance the sender isn't in
+			// is treated as unresolved: the invite still goes out and still redeems against
+			// the sender's live presence, it just opens no room on its own.
+			const senderRoomId = (await getPresence<RoomInstance>(c.env.DB, id))?.roomInstance?.roomId
+			const invited = instance !== null && instance.roomId === senderRoomId ? instance : null
+			const roomId: number | null = invited?.roomId ?? null
 
 			// Record the invite before delivering it: the row is what mints the `RoomInviteId`
 			// the response carries, while the frame itself is fire-and-forget.
@@ -3869,7 +3926,7 @@ const app = new Hono<App>()
 				{
 					instanceId: roomInstanceIdStr,
 					roomId,
-					name: instance?.name ?? '',
+					name: invited?.name ?? '',
 					inviteId: invite.RoomInviteId,
 				},
 				await gameInviteType(c)
