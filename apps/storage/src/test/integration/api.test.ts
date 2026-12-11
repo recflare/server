@@ -444,6 +444,7 @@ it('GET /openapi.json documents every route', async () => {
 		'GET /files',
 		'POST /upload',
 		'POST /upload/unityassets',
+		'POST /upload/unityassets/presign',
 		'POST /upload/video',
 		'POST /upload/video/complete',
 	])
@@ -647,6 +648,12 @@ it('POST /upload/video 503s until the R2 credentials are set', async () => {
 	expect(await res.json()).toMatchObject({ error: expect.stringContaining('not set up') })
 })
 
+// Runs before the R2 credentials are seeded below, like the video case above.
+it('POST /upload/unityassets/presign 503s until the R2 credentials are set', async () => {
+	const res = await sourcePresign([{ Hash: b64(new Uint8Array(32)), OwnershipProof: '1' }], '42')
+	expect(res.status).toBe(503)
+})
+
 it('POST /upload/video refuses a file that is not a video', async () => {
 	const dev = await bearer('42', ['developer'])
 	for (const filename of ['notes.txt', 'archive.mp4.zip', 'noextension', '', '.mp4x']) {
@@ -809,4 +816,123 @@ it('GET /files lists only the caller’s uploads, and DELETE /files/:id removes 
 	// Gone is gone: a second delete finds nothing, and the other developer's file is untouched.
 	expect((await remove(fileId, mine)).status).toBe(404)
 	expect(await list(theirs)).toMatchObject([{ key: other, size: 7 }])
+})
+
+// The patched Studio SDK's direct upload: it sends its own UploadFileResponseDTO list (Hash =
+// base64 SHA-256, OwnershipProof = length) and PUTs each file to the URL it gets back.
+const sourcePresign = async (body: unknown, sub?: string) =>
+	SELF.fetch(`${ORIGIN}/upload/unityassets/presign`, {
+		method: 'POST',
+		headers: {
+			...(sub === undefined ? {} : await bearer(sub, [])),
+			'content-type': 'application/json',
+		},
+		body: JSON.stringify(body),
+	})
+const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes))
+
+it('POST /upload/unityassets/presign signs one PUT per file, bound to its length and SHA-256', async () => {
+	// Runs after the video test above has seeded the R2 credentials.
+	const files = ['first source', 'second source'].map((text) => new TextEncoder().encode(text))
+	const hashes = await Promise.all(
+		files.map(async (bytes) => new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+	)
+	const res = await sourcePresign(
+		files.map((bytes, i) => ({ Hash: b64(hashes[i]!), OwnershipProof: String(bytes.length) })),
+		'42'
+	)
+	expect(res.status).toBe(200)
+	const answers =
+		await res.json<Array<{ Filename: string; Hash: string; OwnershipProof: string }>>()
+	expect(answers).toHaveLength(2)
+
+	// The same content names the multipart route gives the same bytes, in request order.
+	const form = new FormData()
+	for (const bytes of files) form.append('file', new File([bytes], 'file.bin'))
+	const multipart = await (
+		await SELF.fetch(`${ORIGIN}/upload/unityassets`, {
+			method: 'POST',
+			headers: await bearer('42', []),
+			body: form,
+		})
+	).json<Array<{ Filename: string; Hash: string }>>()
+	expect(answers.map((a) => a.Filename)).toEqual(multipart.map((m) => m.Filename))
+	expect(answers.map((a) => a.Hash)).toEqual(multipart.map((m) => m.Hash))
+
+	for (const [i, answer] of answers.entries()) {
+		const url = new URL(answer.OwnershipProof)
+		expect(url.host).toBe('test-account.r2.cloudflarestorage.com')
+		expect(url.pathname).toBe(`/recflare-cdn/unityasset/${answer.Filename}`)
+		// R2 must see exactly the declared length and checksum, or it refuses the PUT.
+		expect(url.searchParams.get('X-Amz-SignedHeaders')).toBe(
+			'content-length;host;x-amz-checksum-sha256'
+		)
+		expect(url.searchParams.get('X-Amz-Expires')).toBe('3600')
+		expect(answer.Hash).toBe(b64(hashes[i]!))
+		expect(answer.OwnershipProof).not.toContain('test-secret-key')
+	}
+})
+
+it('POST /upload/unityassets/presign refuses no token, a bad list and an oversized file', async () => {
+	const ok = { Hash: b64(new Uint8Array(32)), OwnershipProof: '10' }
+	expect((await sourcePresign([ok])).status).toBe(401)
+	for (const bad of [
+		{},
+		[],
+		[{ Hash: 'not base64!', OwnershipProof: '10' }],
+		[{ Hash: b64(new Uint8Array(16)), OwnershipProof: '10' }],
+		[{ Hash: ok.Hash, OwnershipProof: '-1' }],
+		[{ Hash: ok.Hash }],
+	]) {
+		expect((await sourcePresign(bad, '42')).status, JSON.stringify(bad)).toBe(400)
+	}
+	const original = env.MAX_SOURCE_UPLOAD_BYTES
+	env.MAX_SOURCE_UPLOAD_BYTES = '5'
+	try {
+		expect((await sourcePresign([ok], '42')).status).toBe(413)
+	} finally {
+		if (original === undefined) delete env.MAX_SOURCE_UPLOAD_BYTES
+		else env.MAX_SOURCE_UPLOAD_BYTES = original
+	}
+})
+
+// Studio's request builder gzips the list and sets Content-Encoding: gzip, as the SDK sends it.
+const gzip = async (text: string) =>
+	new Uint8Array(
+		await new Response(
+			new Blob([new TextEncoder().encode(text)]).stream().pipeThrough(new CompressionStream('gzip'))
+		).arrayBuffer()
+	)
+const gzipPresign = async (body: Uint8Array, encoding = 'gzip') =>
+	SELF.fetch(`${ORIGIN}/upload/unityassets/presign`, {
+		method: 'POST',
+		headers: {
+			...(await bearer('42', [])),
+			'content-type': 'application/json; charset=utf-8',
+			'content-encoding': encoding,
+		},
+		body,
+	})
+
+it('POST /upload/unityassets/presign takes the list gzip-compressed, as the SDK sends it', async () => {
+	const bytes = new TextEncoder().encode('gzip source')
+	const hash = b64(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+	const list = [{ Hash: hash, OwnershipProof: String(bytes.length) }]
+	const compressed = await gzip(JSON.stringify(list))
+	expect([compressed[0], compressed[1]]).toEqual([0x1f, 0x8b])
+	const res = await gzipPresign(compressed)
+	expect(res.status).toBe(200)
+	const plain = await (await sourcePresign(list, '42')).json<Array<{ Filename: string }>>()
+	expect(
+		(await res.json<Array<{ Filename: string; Hash: string }>>()).map((a) => [a.Filename, a.Hash])
+	).toEqual([[plain[0]!.Filename, hash]])
+})
+
+it('POST /upload/unityassets/presign bounds a compressed list and refuses other encodings', async () => {
+	// 2 MiB of JSON that compresses to a few KiB: refused once decoding passes 1 MiB.
+	const bomb = await gzip(`[{"Hash":"${'A'.repeat(2 * 1024 * 1024)}","OwnershipProof":"1"}]`)
+	expect(bomb.length).toBeLessThan(64 * 1024)
+	expect((await gzipPresign(bomb)).status).toBe(413)
+	expect((await gzipPresign(new TextEncoder().encode('not gzip'))).status).toBe(400)
+	expect((await gzipPresign(await gzip('[]'), 'br')).status).toBe(415)
 })
