@@ -7805,6 +7805,60 @@ describe('images', () => {
 		expect(await uploadedRoom(7801)).toBe(7801)
 	})
 
+	// A tag attaches another player to the photo, so it only sticks for someone presence
+	// puts in the uploader's room instance at upload time.
+	test('POST /api/images/v4/uploadsaved drops tagged players who are not in the instance', async () => {
+		const stand = (accountId: number, roomInstance: unknown, expiresIn = 600) =>
+			env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({
+						accountId,
+						roomInstance,
+						expiresAt: Math.floor(Date.now() / 1000) + expiresIn,
+					})
+				)
+				.run()
+		const uploadedTags = async (playerIds: unknown, roomId = 7811) => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1, roomId, playerIds }))
+			fd.append('image', new File([PNG_BYTES], 'photo.png', { type: 'image/png' }))
+			const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7760'),
+				body: fd,
+			})
+			// Never refused: the photo is stored either way, with whichever tags hold up.
+			expect(res.status).toBe(200)
+			const { ImageName } = (await res.json()) as { ImageName: string }
+			const row = await env.DB.prepare('SELECT data FROM image WHERE image_name = ?1')
+				.bind(ImageName)
+				.first<{ data: string }>()
+			return (JSON.parse(row!.data) as { TaggedPlayerIds?: number[] }).TaggedPlayerIds ?? []
+		}
+		const here = { roomInstanceId: 8811, roomId: 7811 }
+
+		// 7761 shares the instance; 7762 is in another instance of the same room; 7763 is
+		// in the instance but lapsed; 7764 is signed in but in no room; 7765 has no presence.
+		await stand(7761, here)
+		await stand(7762, { roomInstanceId: 8812, roomId: 7811 })
+		await stand(7763, here, -1)
+		await stand(7764, null)
+		const claimed = [7761, 7762, 7763, 7764, 7765]
+
+		// The uploader has no presence at all (a scripted upload): nobody is tagged.
+		expect(await uploadedTags(claimed)).toEqual([])
+		// The uploader is signed in but in no room.
+		await stand(7760, null)
+		expect(await uploadedTags(claimed)).toEqual([])
+		// The uploader is in the instance: only the player actually there with them sticks,
+		// themself included, repeats and non-numbers aside.
+		await stand(7760, here)
+		expect(await uploadedTags(claimed)).toEqual([7761])
+		expect(await uploadedTags([7761, 7760, 7761, '7762', null])).toEqual([7761, 7760])
+		// The tags are judged by the instance, not by the room the upload claims.
+		expect(await uploadedTags(claimed, 0)).toEqual([7761])
+	})
+
 	// The part's filename and content-type are the uploader's claims, and the `img`
 	// worker serves the object under whatever type is stored — so an HTML body under an
 	// image name would be a page on the image origin. The bytes decide, and only images
@@ -8364,17 +8418,20 @@ describe('images', () => {
 	})
 
 	test('POST /api/images/v4/uploadsaved records metadata from imgMeta', async () => {
-		// The room is only recorded for a caller standing in it (presence is `match`'s;
-		// seeded straight into the table here).
-		await env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
-			.bind(
-				JSON.stringify({
-					accountId: 42,
-					roomInstance: { roomInstanceId: 8877, roomId: 777 },
-					expiresAt: Math.floor(Date.now() / 1000) + 600,
-				})
-			)
-			.run()
+		// The room is only recorded for a caller standing in it, and a tag only for a player
+		// in that instance with them (presence is `match`'s; seeded straight into the table
+		// here).
+		for (const accountId of [42, 5, 6]) {
+			await env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({
+						accountId,
+						roomInstance: { roomInstanceId: 8877, roomId: 777 },
+						expiresAt: Math.floor(Date.now() / 1000) + 600,
+					})
+				)
+				.run()
+		}
 		const fd = new FormData()
 		// The client's real imgMeta shape (tagged players are `playerIds`).
 		fd.append(
