@@ -13,7 +13,7 @@ export type Env = SharedHonoEnv & {
 	// serves them back.
 	CDN_ASSETS: R2Bucket
 	// Shared `recflare` D1 database. This worker owns the `file` table on it: who uploaded
-	// the files nothing else accounts for (the developer videos).
+	// each file that came through here.
 	DB: D1Database
 	/**
 	 * Cloudflare account id for the R2 S3 endpoint (`<id>.r2.cloudflarestorage.com`), which the

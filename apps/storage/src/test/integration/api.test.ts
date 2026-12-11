@@ -21,7 +21,7 @@ const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
 beforeAll(async () => {
 	// Seed the shared JWT signing key into the local Secrets Store so .get() resolves.
 	await adminSecretsStore(env.JWT_SECRET).create('test-signing-key')
-	// The `file` table the video upload records to (this worker's own migration).
+	// The `file` table every upload records to (this worker's own migration).
 	for (const ddl of FILE_SCHEMA_DDL) await env.DB.prepare(ddl).run()
 	// What an Image upload reads to resolve a ban: the `report` table (the `api` worker's)
 	// and the account, address-history and platform tables its evasion arms join (`auth`'s).
@@ -809,4 +809,84 @@ it('GET /files lists only the caller’s uploads, and DELETE /files/:id removes 
 	// Gone is gone: a second delete finds nothing, and the other developer's file is untouched.
 	expect((await remove(fileId, mine)).status).toBe(404)
 	expect(await list(theirs)).toMatchObject([{ key: other, size: 7 }])
+})
+
+// Every upload that goes through the worker is filed against the caller, not just the videos —
+// but only a developer's videos are theirs to list and delete.
+it('POST /upload and /upload/unityassets record each stored file on the file table', async () => {
+	const row = (key: string) =>
+		env.DB.prepare('SELECT * FROM file WHERE key = ?1').bind(key).first<{
+			file_id: number
+			player_id: number
+			kind: string
+			filename: string
+			content_type: string
+			size: number | null
+			uploaded_at: string | null
+		}>()
+	const dev = await bearer('95', ['developer'])
+
+	const form = new FormData()
+	form.set('FileType', '3')
+	form.set('File', new File([PNG_BYTES], 'selfie.png', { type: 'text/plain' }))
+	const res = await SELF.fetch(`${ORIGIN}/upload`, { method: 'POST', headers: dev, body: form })
+	expect(res.status).toBe(200)
+	const { filename } = await res.json<{ filename: string }>()
+	const image = await row(`image/${filename}`)
+	expect(image).toMatchObject({
+		player_id: 95,
+		kind: 'image',
+		filename: 'selfie.png',
+		// The stored type, not the part's claim.
+		content_type: 'image/png',
+		size: PNG_BYTES.byteLength,
+	})
+	expect(image?.uploaded_at).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+
+	// A name-only post stores nothing, so it records nothing.
+	const before = await env.DB.prepare('SELECT COUNT(*) AS n FROM file').first<{ n: number }>()
+	const echo = new FormData()
+	echo.set('imageName', 'echo.png')
+	await SELF.fetch(`${ORIGIN}/upload`, { method: 'POST', headers: dev, body: echo })
+	expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM file').first()).toEqual(before)
+
+	// A Studio source file is named by its hash, so the same bytes land on the same key —
+	// and every upload of them is on record, whoever sent it.
+	const source = async (headers: Record<string, string>) => {
+		const body = new FormData()
+		body.append('file', new File(['file-table source bytes'], 'Thing.prefab'))
+		const r = await SELF.fetch(`${ORIGIN}/upload/unityassets`, { method: 'POST', headers, body })
+		expect(r.status).toBe(200)
+		return (await r.json<Array<{ Filename: string }>>())[0]!.Filename
+	}
+	const name = await source(dev)
+	expect(await source(await bearer('96'))).toBe(name)
+	expect(await source(dev)).toBe(name)
+	const { results: uploads } = await env.DB.prepare(
+		'SELECT player_id, kind, filename, size FROM file WHERE key = ?1 ORDER BY file_id'
+	)
+		.bind(`unityasset/${name}`)
+		.all()
+	expect(uploads).toEqual(
+		[95, 96, 95].map((player_id) => ({
+			player_id,
+			kind: 'unityasset',
+			filename: 'Thing.prefab',
+			size: 23,
+		}))
+	)
+
+	// Not videos: neither listed for their uploader nor deletable through /files.
+	const listed = await (
+		await SELF.fetch(`${ORIGIN}/files`, { headers: dev })
+	).json<{
+		files: unknown[]
+	}>()
+	expect(listed.files).toEqual([])
+	const remove = await SELF.fetch(`${ORIGIN}/files/${image!.file_id}`, {
+		method: 'DELETE',
+		headers: dev,
+	})
+	expect(remove.status).toBe(404)
+	expect(await env.CDN_ASSETS.head(`image/${filename}`)).not.toBeNull()
 })

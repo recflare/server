@@ -9,6 +9,7 @@ import {
 	markFileDeleted,
 	markFileUploaded,
 	recordFile,
+	recordUploadedFile,
 	withDatabase,
 } from '@repo/domain'
 import {
@@ -53,6 +54,7 @@ import {
 	VIDEO_UPLOAD_TTL_SECONDS,
 } from './video-upload'
 
+import type { UploadedFile } from '@repo/domain'
 import type { App, Env } from './context'
 
 /**
@@ -127,6 +129,32 @@ function maxUploadBytes(value: unknown): number {
 
 function extensionForFileType(fileType: string): string {
 	return UPLOAD_EXTENSION[Number.parseInt(fileType, 10)] ?? ''
+}
+
+/**
+ * The `file` kind of a developer's presigned video — the one kind `GET /files` lists and
+ * `DELETE /files/:id` removes. Everything else on the table is named by something (a room, an
+ * image, an invention) that would be left pointing at nothing if its uploader could delete it.
+ */
+const MANAGED_FILE_KIND = 'video'
+
+/**
+ * File an upload that went through this worker on the `file` table, once it is in the bucket.
+ *
+ * Unlike the presigned video's row, a failure here does NOT fail the request: the object is
+ * already stored and the client is waiting on its name, so losing a room save to a tracking
+ * write would cost more than the row is worth. It is logged instead.
+ */
+async function trackUpload(db: D1Database, file: UploadedFile): Promise<void> {
+	try {
+		await recordUploadedFile(db, file)
+	} catch (error) {
+		logger.error('failed to record an upload on the file table', {
+			accountId: file.playerId,
+			key: file.key,
+			error: String(error),
+		})
+	}
 }
 
 /** Read a text form field by any of its accepted names, matched case-insensitively. */
@@ -327,6 +355,14 @@ const app = new Hono<App>()
 					.padStart(50, '0')
 					.slice(0, 40)
 				await c.env.CDN_ASSETS.put(`unityasset/${name}`, bytes, { sha256: hash })
+				await trackUpload(c.env.DB, {
+					key: `unityasset/${name}`,
+					playerId: id,
+					kind: 'unityasset',
+					filename: file.name,
+					contentType: file.type || 'application/octet-stream',
+					size: bytes.byteLength,
+				})
 				uploaded.push({ Filename: name, Hash: btoa(String.fromCharCode(...new Uint8Array(hash))) })
 			}
 			return c.json(uploaded)
@@ -383,7 +419,7 @@ const app = new Hono<App>()
 			await recordFile(c.env.DB, {
 				key: plan.key,
 				playerId: id,
-				kind: 'video',
+				kind: MANAGED_FILE_KIND,
 				filename,
 				contentType: plan.contentType,
 			})
@@ -441,9 +477,10 @@ const app = new Hono<App>()
 			return c.json({ key, size: object.size })
 		}
 	)
-	// A staffer's own one-off uploads (the `file` table): what they put in the bucket, so they
-	// can find a link again or take a file down. Own files only — the row's `player_id` is the
-	// gate on every read and on the delete.
+	// A staffer's own one-off uploads (the `file` table's `video` rows): what they put in the
+	// bucket, so they can find a link again or take a file down. Own files only — the row's
+	// `player_id` is the gate on every read and on the delete. The table also holds every game
+	// upload, which are not listed or deletable here: see MANAGED_FILE_KIND.
 	.get(
 		'/files',
 		describeRoute({
@@ -451,7 +488,7 @@ const app = new Hono<App>()
 			summary: 'List the caller’s uploaded files',
 			security: AUTHED,
 			description: [
-				'Developer-only. The caller’s own uploads that are in the bucket, newest first. An',
+				'Developer-only. The caller’s own videos that are in the bucket, newest first. An',
 				'upload that was issued but never confirmed is looked up in the bucket here: found, it',
 				'is confirmed and listed; not found, it is left out (nothing was uploaded).',
 			].join(' '),
@@ -468,7 +505,7 @@ const app = new Hono<App>()
 			const roles = await validateAndGetRoles(c.req.raw, secret)
 			if (!(await can(roles, PERMISSIONS.VIDEO_UPLOAD))) return c.json({ error: 'Forbidden' }, 403)
 
-			const rows = await listFilesForPlayer(c.env.DB, id)
+			const rows = await listFilesForPlayer(c.env.DB, id, MANAGED_FILE_KIND)
 			// A row with no size was never confirmed: the page closed before it could report
 			// back, or the upload never happened. The bucket knows which — and a file that IS
 			// there must be listed, or its uploader could never delete it.
@@ -523,7 +560,7 @@ const app = new Hono<App>()
 
 			const fileId = Number(c.req.param('id'))
 			const file = Number.isSafeInteger(fileId)
-				? await getFileByIdForPlayer(c.env.DB, fileId, id)
+				? await getFileByIdForPlayer(c.env.DB, fileId, id, MANAGED_FILE_KIND)
 				: null
 			if (file === null) return c.json({ error: 'That is not one of your files' }, 404)
 
@@ -554,7 +591,8 @@ const app = new Hono<App>()
 				'a ban reaches (its own, or by evasion matching) is refused an Image with a 403. Auth-gated —',
 				'any valid account token is allowed, no role check; staff (developer/moderator) skip the size limit. A post with no binary part but',
 				'an explicit `imageName` / `filename` / `name` just echoes that name back. Mirrors',
-				'the reference server’s `Upload`.',
+				'the reference server’s `Upload`. Each stored file is recorded on the `file` table',
+				'against the caller.',
 			].join(' '),
 			security: AUTHED,
 			requestBody: UPLOAD_REQUEST_BODY,
@@ -636,6 +674,14 @@ const app = new Hono<App>()
 					// only a checksum given at put time is readable later — this lets the `api`
 					// worker answer one from a HEAD instead of downloading the blob to digest it.
 					sha256: await crypto.subtle.digest('SHA-256', bytes),
+				})
+				await trackUpload(c.env.DB, {
+					key: `${subfolder}/${filename}`,
+					playerId: id,
+					kind: subfolder,
+					filename: file.name,
+					contentType,
+					size: bytes.byteLength,
 				})
 				if (c.req.header('user-agent')?.startsWith('RRStudio')) {
 					const hash = await crypto.subtle.digest('SHA-256', bytes)

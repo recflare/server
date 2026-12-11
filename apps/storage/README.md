@@ -38,6 +38,16 @@ Expanded request bodies are bounded before form parsing (with 64 KiB for the
 multipart envelope), then the configured file-size limit is checked. Existing
 staff size exemptions on the single-file route are preserved.
 
+## The `file` table
+
+Every upload stored through this worker is a row on the `file` table
+(`apps/storage/migrations/`): the object key, the account that uploaded it, the name
+they gave it, its content type and size. `kind` is the folder it landed in (`room`, `image`,
+`invention`, `unityasset`, `video`, …). `POST /upload` and `POST /upload/unityassets` write the row
+after the object is stored; if that write fails the upload still succeeds and the failure is
+logged. A row is an upload, not an object: a Studio source file is named by its hash, so the same bytes
+uploaded again — by anyone — write the same key and get a row each (`key` is indexed, not unique). Files stored before this was added have no row.
+
 ## Developer video uploads
 
 `POST /upload/video` (developer tokens only) takes `{ "filename": "intro.mp4" }` and answers
@@ -58,8 +68,9 @@ through the worker, the page follows its `PUT` with `POST /upload/video/complete
 finds the object in the bucket and stamps the row with `uploaded_at` and its `size`. A row with
 neither is an upload that was started and never finished (or whose page closed first).
 
-`GET /files` lists the caller's own files and `DELETE /files/:id` takes one down — both
-developer-only and scoped to the caller. The list checks the bucket for any upload that was never
+`GET /files` lists the caller's own videos and `DELETE /files/:id` takes one down — both
+developer-only and scoped to the caller and to `kind = 'video'`: the other kinds on the table are
+referenced by rooms, images and inventions and are not deletable here. The list checks the bucket for any upload that was never
 confirmed, so a file whose page closed early still shows up. A delete removes the object and keeps
 the row, stamped `deleted_at`. The `cdn` serves videos with a 30-day `Cache-Control`, so a copy
 already cached at the edge or in a browser can outlive the object.
