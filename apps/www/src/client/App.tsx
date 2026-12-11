@@ -652,6 +652,32 @@ const saveDisplayName = (displayName: string): Promise<unknown> =>
 	})
 
 /**
+ * Staff: set ANOTHER player's username, through the game's own route addressed by id
+ * (`accounts`' `PUT /account/:id/username`, gated on `players:rename` and audited there).
+ * Same envelope as {@link changeUsername} — a refusal is a 200 with the sentence in `error` —
+ * but it spends none of the player's changes. Answers the name as stored.
+ */
+async function staffChangeUsername(accountId: number, username: string): Promise<string> {
+	const result = await call<{ error?: unknown; value?: { username?: unknown } }>(
+		`${where().accounts}/account/${accountId}/username`,
+		{ method: 'PUT', form: { username }, authed: true }
+	)
+	const refusal = typeof result.error === 'string' ? result.error : ''
+	if (refusal !== '') throw new Error(refusal)
+	return typeof result.value?.username === 'string' ? result.value.username : username
+}
+
+/** Staff: set another player's display name — {@link saveDisplayName} addressed by id. */
+const staffSaveDisplayName = (accountId: number, displayName: string): Promise<unknown> =>
+	call(`${where().accounts}/account/${accountId}/displayname`, {
+		method: 'PUT',
+		form: { displayName },
+		authed: true,
+		refusal:
+			"That display name can't be used. Use up to 15 letters, numbers, spaces and .,'!?_&()#@:+- — and no profanity.",
+	})
+
+/**
  * Set the account's email.
  *
  * The address is NOT checked here first. `accounts` validates it with `isemail`, which
@@ -2522,7 +2548,11 @@ function PlayerPage({
 			{editing ? (
 				// Every endpoint behind the staff actions is gated by `requireStaff`; `staff` here
 				// only decides what to show.
-				<StaffPlayerTabs account={account} navigate={navigate} />
+				<StaffPlayerTabs
+					account={account}
+					navigate={navigate}
+					onDisplayName={(displayName) => setAccount({ ...account, displayName })}
+				/>
 			) : (
 				<>
 					<section className="card">
@@ -2608,15 +2638,20 @@ function GiftMessageField({ value, onChange }: { value: string; onChange: (v: st
 function StaffPlayerTabs({
 	account,
 	navigate,
+	onDisplayName,
 }: {
-	account: Pick<PublicAccount, 'accountId' | 'username'>
+	account: Pick<PublicAccount, 'accountId' | 'username' | 'displayName'>
 	navigate: Navigate
+	/** A staff rename landed: the page's own copy of the account follows it. */
+	onDisplayName: (displayName: string) => void
 }) {
 	const sections = [
 		{
 			id: 'staff',
 			label: 'Staff',
-			render: () => <StaffPlayerActions account={account} navigate={navigate} />,
+			render: () => (
+				<StaffPlayerActions account={account} navigate={navigate} onDisplayName={onDisplayName} />
+			),
 		},
 		{ id: 'griefing', label: 'Griefing tools', render: () => <GriefingTools account={account} /> },
 	]
@@ -2701,10 +2736,20 @@ function GriefingTools({ account }: { account: Pick<PublicAccount, 'accountId' |
 function StaffPlayerActions({
 	account,
 	navigate,
+	onDisplayName,
 }: {
-	account: Pick<PublicAccount, 'accountId' | 'username'>
+	account: Pick<PublicAccount, 'accountId' | 'username' | 'displayName'>
 	navigate: Navigate
+	/**
+	 * Given on another player's page, where it also turns the rename forms on. Left out on
+	 * the signed-in account's own settings, which has its own (rationed) name forms.
+	 */
+	onDisplayName?: (displayName: string) => void
 }) {
+	const [newUsername, setNewUsername] = useState(account.username)
+	const [newDisplayName, setNewDisplayName] = useState(account.displayName)
+	const rename = useAction()
+	const renameDisplay = useAction()
 	const [tokens, setTokens] = useState('')
 	// One message for every box sent from this card; it stays put between sends.
 	const [message, setMessage] = useState('')
@@ -2872,6 +2917,81 @@ function StaffPlayerActions({
 						</label>
 						{itemGift.error && <p className="error">{itemGift.error}</p>}
 						{itemGift.done && <p className="ok">{itemGift.done}</p>}
+					</form>
+				</>
+			)}
+
+			{/* Renames go to `accounts` — the game's own routes, addressed by id. It gates them on
+			    `players:rename` and writes the audit row; nothing here spends the player's changes. */}
+			{onDisplayName && (
+				<>
+					<form
+						onSubmit={(e) => {
+							e.preventDefault()
+							void rename.run(async () => {
+								const was = account.username
+								const now = await staffChangeUsername(account.accountId, newUsername.trim())
+								// This page is addressed by username, so it moves with the name.
+								navigate(`/user/${encodeURIComponent(now)}/edit`)
+								return `@${was} is now @${now}.`
+							})
+						}}
+					>
+						<label>
+							Username
+							<span className="staff-gift">
+								<input
+									value={newUsername}
+									required
+									maxLength={50}
+									onChange={(e) => setNewUsername(e.target.value)}
+								/>
+								<button
+									type="submit"
+									disabled={rename.pending || newUsername.trim() === account.username}
+								>
+									{rename.pending ? 'Saving…' : 'Change'}
+								</button>
+							</span>
+							<span className="hint">
+								Letters and digits only, up to 50. Doesn&apos;t use up one of the player&apos;s own
+								username changes, and their dorm is renamed to match.
+							</span>
+						</label>
+						{rename.error && <p className="error">{rename.error}</p>}
+						{rename.done && <p className="ok">{rename.done}</p>}
+					</form>
+
+					<form
+						onSubmit={(e) => {
+							e.preventDefault()
+							void renameDisplay.run(async () => {
+								const displayName = newDisplayName.trim()
+								await staffSaveDisplayName(account.accountId, displayName)
+								onDisplayName(displayName)
+								return `@${account.username}'s display name is now “${displayName}”.`
+							})
+						}}
+					>
+						<label>
+							Display name
+							<span className="staff-gift">
+								<input
+									value={newDisplayName}
+									required
+									maxLength={15}
+									onChange={(e) => setNewDisplayName(e.target.value)}
+								/>
+								<button
+									type="submit"
+									disabled={renameDisplay.pending || newDisplayName.trim() === account.displayName}
+								>
+									{renameDisplay.pending ? 'Saving…' : 'Change'}
+								</button>
+							</span>
+						</label>
+						{renameDisplay.error && <p className="error">{renameDisplay.error}</p>}
+						{renameDisplay.done && <p className="ok">{renameDisplay.done}</p>}
 					</form>
 				</>
 			)}

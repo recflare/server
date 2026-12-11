@@ -5,6 +5,7 @@ import { beforeAll, describe, expect, test } from 'vitest'
 import '../../accounts.app'
 
 import {
+	AUDIT_LOG_SCHEMA_DDL,
 	EMAIL_CODE_SCHEMA_DDL,
 	hashPassword,
 	RATE_LIMIT_SCHEMA_DDL,
@@ -34,6 +35,8 @@ beforeAll(async () => {
 	for (const stmt of RATE_LIMIT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Rooms (owned by `rooms`): a username change renames the account's dorm.
 	for (const stmt of ROOM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// Staff renames (`PUT /account/:id/username`) are recorded here (owned by `api`).
+	for (const stmt of AUDIT_LOG_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	const insert = env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
 	await env.DB.batch([
 		insert.bind(JSON.stringify({ accountId: 0, username: 'RecRoom', displayName: 'Rec Room' })),
@@ -1081,6 +1084,8 @@ describe('auth-gated endpoints', () => {
 			'PUT /account/me/personalpronouns',
 			'PUT /account/me/profileimage',
 			'PUT /account/me/username',
+			'PUT /account/{id}/displayname',
+			'PUT /account/{id}/username',
 		])
 
 		// Every operation carries a summary — a path present but undescribed is not
@@ -1125,6 +1130,131 @@ describe('auth-gated endpoints', () => {
 // Server-generated names go around this deliberately — the seeded "Rec Room" account
 // above has a space in its display name, and dorms are called `@<username>'s Dorm`. The
 // check belongs at the request handler, not in the db helpers.
+describe('staff renames (PUT /account/:id/…)', () => {
+	const MODERATOR = { role: ['moderator'] }
+	const put = async (path: string, sub: string, claims: object, fields: Record<string, string>) =>
+		exports.default.fetch(`${ORIGIN}${path}`, {
+			...form(fields),
+			headers: {
+				...(await bearer(sub, claims as Record<string, unknown>)),
+				'Content-Type': 'application/x-www-form-urlencoded',
+			},
+		})
+	const seed = (account: Record<string, unknown>) =>
+		env.DB.prepare('INSERT INTO account (data) VALUES (?1)').bind(JSON.stringify(account)).run()
+	const publicAccount = async (id: number) =>
+		(await (await exports.default.fetch(`${ORIGIN}/account/${id}`)).json()) as {
+			username: string
+			displayName: string
+		}
+	const audits = async (action: string, playerId: number) =>
+		(
+			await env.DB.prepare(
+				`SELECT player_id, data FROM audit_log
+				 WHERE action = ?1 AND json_extract(data, '$.playerId') = ?2`
+			)
+				.bind(action, playerId)
+				.all<{ player_id: number; data: string }>()
+		).results.map((r) => ({ actor: r.player_id, ...JSON.parse(r.data) }))
+
+	test('401 without a token, 403 for a player naming someone else', async () => {
+		await seed({ accountId: 7001, username: 'renamevictim', displayName: 'Victim' })
+		for (const [path, fields] of [
+			['/account/7001/username', { username: 'hijacked' }],
+			['/account/7001/displayname', { displayName: 'Hijacked' }],
+		] as const) {
+			const anon = await exports.default.fetch(`${ORIGIN}${path}`, form(fields))
+			expect(anon.status).toBe(401)
+			// `gameClient` is on every token and `influencer` is no staff role.
+			const player = await put(path, '7002', { role: ['gameClient', 'influencer'] }, fields)
+			expect(player.status).toBe(403)
+		}
+		expect(await publicAccount(7001)).toMatchObject({
+			username: 'renamevictim',
+			displayName: 'Victim',
+		})
+		expect(await audits('set_username', 7001)).toEqual([])
+	})
+
+	test('a moderator renames a player with no changes left, spending none, audited', async () => {
+		await seed({
+			accountId: 7010,
+			username: 'outofchanges',
+			displayName: 'Old',
+			availableUsernameChanges: 0,
+		})
+		const res = await put('/account/7010/username', '7011', MODERATOR, { username: 'freshname' })
+		expect(res.status).toBe(200)
+		expect(await res.json()).toMatchObject({
+			success: true,
+			error: '',
+			value: { accountId: 7010, username: 'freshname' },
+		})
+		const me = (await (
+			await exports.default.fetch(`${ORIGIN}/account/me`, { headers: await bearer('7010') })
+		).json()) as { username: string; availableUsernameChanges: number }
+		expect(me).toMatchObject({ username: 'freshname', availableUsernameChanges: 0 })
+		expect(await audits('set_username', 7010)).toEqual([
+			{ actor: 7011, playerId: 7010, from: 'outofchanges', to: 'freshname' },
+		])
+
+		const dn = await put('/account/7010/displayname', '7011', MODERATOR, { displayName: 'New' })
+		expect(dn.status).toBe(200)
+		expect(await dn.json()).toEqual({ success: true })
+		expect((await publicAccount(7010)).displayName).toBe('New')
+		expect(await audits('set_display_name', 7010)).toEqual([
+			{ actor: 7011, playerId: 7010, from: 'Old', to: 'New' },
+		])
+	})
+
+	test('a staff rename is held to the name rules and to uniqueness, and a refusal is not audited', async () => {
+		await seed({ accountId: 7020, username: 'ruletarget', displayName: 'Target' })
+		const taken = await put('/account/7020/username', '7011', MODERATOR, { username: 'Coach' })
+		expect(await taken.json()).toMatchObject({
+			success: false,
+			error: 'That username is already taken.',
+		})
+		const bad = await put('/account/7020/username', '7011', MODERATOR, { username: 'no spaces' })
+		expect(((await bad.json()) as { success: boolean }).success).toBe(false)
+		const badDn = await put('/account/7020/displayname', '7011', MODERATOR, {
+			displayName: 'x'.repeat(16),
+		})
+		expect(badDn.status).toBe(400)
+		expect(await publicAccount(7020)).toMatchObject({
+			username: 'ruletarget',
+			displayName: 'Target',
+		})
+		expect(await audits('set_username', 7020)).toEqual([])
+		expect(await audits('set_display_name', 7020)).toEqual([])
+	})
+
+	test('404 for an id nobody has, without creating the account', async () => {
+		const res = await put('/account/7999/username', '7011', MODERATOR, { username: 'ghostname' })
+		expect(res.status).toBe(404)
+		const dn = await put('/account/7999/displayname', '7011', MODERATOR, { displayName: 'Ghost' })
+		expect(dn.status).toBe(404)
+		const row = await env.DB.prepare('SELECT 1 FROM account WHERE account_id = 7999').first()
+		expect(row).toBeNull()
+	})
+
+	test('your own id is the `me` route: rationed even for staff, and not audited', async () => {
+		await seed({
+			accountId: 7030,
+			username: 'selfmod',
+			displayName: 'Self',
+			availableUsernameChanges: 1,
+		})
+		const ok = await put('/account/7030/username', '7030', MODERATOR, { username: 'selfmodtwo' })
+		expect(((await ok.json()) as { success: boolean }).success).toBe(true)
+		const spent = await put('/account/7030/username', '7030', MODERATOR, { username: 'selfmodx' })
+		expect(await spent.json()).toMatchObject({
+			success: false,
+			error: 'You have no username changes remaining.',
+		})
+		expect(await audits('set_username', 7030)).toEqual([])
+	})
+})
+
 describe('name, email and bio validation', () => {
 	const authed = async (sub: string) => ({
 		...(await bearer(sub)),

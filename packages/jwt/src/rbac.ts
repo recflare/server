@@ -47,6 +47,8 @@ export const PERMISSIONS = {
 	PLAYERS_VIEW: 'players:view',
 	/** Account fixes: extra username changes, clear password, clear dorm. */
 	PLAYERS_FIX: 'players:fix',
+	/** Set another player's username or display name (`accounts`' `PUT /account/:id/…`). */
+	PLAYERS_RENAME: 'players:rename',
 	/** Act on a room the caller doesn't manage: edit, kick, take down, clear instances. */
 	ROOMS_MODERATE: 'rooms:moderate',
 	/** Take down someone else's photo or invention. */
@@ -109,6 +111,7 @@ export const RBAC_ROLES: Roles = {
 			P.REPORTS_ACT,
 			P.PLAYERS_VIEW,
 			P.PLAYERS_FIX,
+			P.PLAYERS_RENAME,
 			P.ROOMS_MODERATE,
 			P.CONTENT_MODERATE,
 			P.STUDIO_GRANTS_VIEW,

@@ -22,6 +22,7 @@ import {
 	searchAccounts,
 	updateAccount,
 	withDatabase,
+	writeAuditLog,
 } from '@repo/domain'
 import {
 	logger,
@@ -30,7 +31,13 @@ import {
 	withNotFound,
 	withOnError,
 } from '@repo/hono-helpers'
-import { validateAndGetAccountId, validateAndGetPlus } from '@repo/jwt'
+import {
+	can,
+	PERMISSIONS,
+	validateAndGetAccountId,
+	validateAndGetPlus,
+	validateAndGetRoles,
+} from '@repo/jwt'
 
 // The notification-type ids the hub carries (owned by the `notify` worker). Imported as a
 // value — the enum has no runtime dependencies.
@@ -271,6 +278,111 @@ async function pushAccountUpdate(c: Context<App>, account: Account): Promise<voi
 
 /** The empty-body 401 every auth-gated route returns; reused across their specs. */
 const UNAUTHORIZED_RESPONSE = { description: 'Missing or invalid bearer token (empty body)' }
+
+/**
+ * Who a `PUT /account/:id/…` rename is by and for. `staff` is true when the caller is naming
+ * somebody ELSE, which takes `players:rename` in `@repo/jwt`'s RBAC policy; addressing your
+ * own id is the `/account/me/…` call under another spelling and is held to the same rules.
+ * Answers the refusal itself: 401 with no valid token, 403 without the permission, 404 for
+ * an id nobody has (so a typo cannot mint an account row).
+ */
+async function renameTarget(
+	c: Context<App>
+): Promise<{ actor: number; target: number; staff: boolean } | Response> {
+	const secret = await c.env.JWT_SECRET.get()
+	const actor = await validateAndGetAccountId(c.req.raw, secret)
+	if (actor === null) return unauthorized(c)
+	const target = Number.parseInt(c.req.param('id') ?? '', 10)
+	if (target === actor) return { actor, target, staff: false }
+	if (!(await can(await validateAndGetRoles(c.req.raw, secret), PERMISSIONS.PLAYERS_RENAME))) {
+		return c.json({ error: 'Forbidden' }, 403)
+	}
+	if (!(await getAccount(c.env.DB, target))) return c.json({ error: 'No such player' }, 404)
+	return { actor, target, staff: true }
+}
+
+/**
+ * Record a staff rename on `audit_log`, against the staffer with the target in `data` — the
+ * shape `www`'s staff actions write. After the change has committed, and never throws.
+ */
+async function recordRenameAudit(
+	c: Context<App>,
+	actor: number,
+	action: 'set_username' | 'set_display_name',
+	data: { playerId: number; from: string; to: string }
+): Promise<void> {
+	try {
+		await writeAuditLog(c.env.DB, { playerId: actor, action, data })
+	} catch (err) {
+		logger.error('could not write an audit log row', {
+			action,
+			moderatorId: actor,
+			error: err instanceof Error ? err.message : String(err),
+		})
+	}
+}
+
+/** Persist a display name and tell the hub. Shared by the `me` and `:id` routes. */
+async function applyDisplayName(c: Context<App>, id: number, displayName: string) {
+	const account = await updateAccount(c.env.DB, id, { displayName })
+	await pushAccountUpdate(c, account)
+	return c.json({ success: true })
+}
+
+/**
+ * Change `id`'s username, shared by the `me` and `:id` routes. `rationed` is the player's
+ * own change: it needs one of the account's remaining changes and spends it. A staff rename
+ * is not rationed — it neither needs nor spends one.
+ */
+async function applyUsername(c: Context<App>, id: number, username: string, rationed: boolean) {
+	// Duplicate check first (case-insensitive); keeping your own name is allowed.
+	const existing = await getAccountByUsername(c.env.DB, username)
+	if (existing && existing.accountId !== id) {
+		return usernameResult(c, 'That username is already taken.')
+	}
+
+	// Then require a remaining change.
+	const account = (await getAccount(c.env.DB, id)) ?? defaultAccount(id)
+	const remaining = account.availableUsernameChanges ?? DEFAULT_USERNAME_CHANGES
+	if (rationed && remaining <= 0) {
+		return usernameResult(c, 'You have no username changes remaining.')
+	}
+
+	// The unique index is the backstop: two players claiming the same name at once both
+	// pass the lookup above, and the second write is refused here.
+	let updated: Awaited<ReturnType<typeof updateAccount>>
+	try {
+		updated = await updateAccount(c.env.DB, id, {
+			username,
+			...(rationed ? { availableUsernameChanges: remaining - 1 } : {}),
+		})
+	} catch (err) {
+		if (isUniqueViolation(err, 'username_lower')) {
+			return usernameResult(c, 'That username is already taken.')
+		}
+		throw err
+	}
+	// The dorm is named after its owner (`@<username>'s Dorm`); it follows the new name.
+	await renameAutoNamedDorms(c.env.DB, id, updated.username)
+	await pushAccountUpdate(c, updated)
+	return usernameResult(c, '', toAccountDto(updated))
+}
+
+/** The `:id` path parameter of the staff-addressable rename routes. */
+const RENAME_ID_PARAMETER = {
+	name: 'id',
+	in: 'path',
+	required: true,
+	description: 'Account id (digits only)',
+	schema: { type: 'string', pattern: '^[0-9]+$' },
+} as const
+
+/** What the `:id` rename routes answer a caller who may not rename that account. */
+const RENAME_REFUSALS = {
+	401: UNAUTHORIZED_RESPONSE,
+	403: { description: 'Not your account, and the token lacks `players:rename`' },
+	404: { description: 'No account has that id' },
+}
 
 /** What the email routes say when the address is already on another account. */
 const EMAIL_TAKEN = 'That email address is already on another account.'
@@ -701,10 +813,47 @@ const app = new Hono<App>()
 		async (c) => {
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
+			return applyDisplayName(c, id, c.req.valid('form').displayName)
+		}
+	)
+
+	// The same change addressed by account id. Your own id is `/account/me/displayname`;
+	// anyone else's takes `players:rename` (staff — the website's player page) and is audited.
+	.put(
+		'/account/:id{[0-9]+}/displayname',
+		describeRoute({
+			tags: ['Profile'],
+			summary: 'Set an account’s display name (staff)',
+			description: [
+				'`PUT /account/me/displayname` addressed by id, under the same name rules. Another',
+				'player’s id requires the `players:rename` permission and is written to the audit log.',
+			].join(' '),
+			security: AUTHED,
+			parameters: [RENAME_ID_PARAMETER],
+			responses: {
+				200: json(SuccessResponse, 'Updated'),
+				400: {
+					description:
+						'Empty, over 15 characters, outside the display name charset, or profane (empty body)',
+				},
+				...RENAME_REFUSALS,
+			},
+		}),
+		validator('form', DisplayNameRequest, (r, c) => (r.success ? undefined : c.body(null, 400))),
+		async (c) => {
+			const who = await renameTarget(c)
+			if (who instanceof Response) return who
 			const { displayName } = c.req.valid('form')
-			const account = await updateAccount(c.env.DB, id, { displayName })
-			await pushAccountUpdate(c, account)
-			return c.json({ success: true })
+			if (!who.staff) return applyDisplayName(c, who.target, displayName)
+
+			const from = (await getAccount(c.env.DB, who.target))?.displayName ?? ''
+			const res = await applyDisplayName(c, who.target, displayName)
+			await recordRenameAudit(c, who.actor, 'set_display_name', {
+				playerId: who.target,
+				from,
+				to: displayName,
+			})
+			return res
 		}
 	)
 
@@ -744,39 +893,52 @@ const app = new Hono<App>()
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
 
+			return applyUsername(c, id, c.req.valid('form').username, true)
+		}
+	)
+
+	// The same change addressed by account id. Your own id is `/account/me/username`, rationed
+	// as ever; anyone else's takes `players:rename` (staff — the website's player page), spends
+	// none of the player's changes, and is audited.
+	.put(
+		'/account/:id{[0-9]+}/username',
+		describeRoute({
+			tags: ['Profile'],
+			summary: 'Change an account’s username (staff)',
+			description: [
+				'`PUT /account/me/username` addressed by id: the same name rules and the same',
+				'UsernameResult envelope. Another player’s id requires the `players:rename` permission,',
+				'neither needs nor spends one of that player’s changes, and is written to the audit log.',
+			].join(' '),
+			security: AUTHED,
+			parameters: [RENAME_ID_PARAMETER],
+			responses: {
+				200: json(UsernameResult, 'Result envelope (success or a validation error)'),
+				...RENAME_REFUSALS,
+			},
+		}),
+		validator('form', UsernameRequest, (r, c: Context<App>) =>
+			r.success
+				? undefined
+				: usernameResult(c, r.error[0]?.message ?? 'That username cannot be used.')
+		),
+		async (c) => {
+			const who = await renameTarget(c)
+			if (who instanceof Response) return who
 			const { username } = c.req.valid('form')
+			if (!who.staff) return applyUsername(c, who.target, username, true)
 
-			// Duplicate check first (case-insensitive); keeping your own name is allowed.
-			const existing = await getAccountByUsername(c.env.DB, username)
-			if (existing && existing.accountId !== id) {
-				return usernameResult(c, 'That username is already taken.')
-			}
-
-			// Then require a remaining change.
-			const account = (await getAccount(c.env.DB, id)) ?? defaultAccount(id)
-			const remaining = account.availableUsernameChanges ?? DEFAULT_USERNAME_CHANGES
-			if (remaining <= 0) {
-				return usernameResult(c, 'You have no username changes remaining.')
-			}
-
-			// The unique index is the backstop: two players claiming the same name at once both
-			// pass the lookup above, and the second write is refused here.
-			let updated: Awaited<ReturnType<typeof updateAccount>>
-			try {
-				updated = await updateAccount(c.env.DB, id, {
-					username,
-					availableUsernameChanges: remaining - 1,
+			const from = (await getAccount(c.env.DB, who.target))?.username ?? ''
+			const res = await applyUsername(c, who.target, username, false)
+			// A refusal (a taken name) is a 200 too; only a rename that happened is recorded.
+			if ((await getAccount(c.env.DB, who.target))?.username === username && from !== username) {
+				await recordRenameAudit(c, who.actor, 'set_username', {
+					playerId: who.target,
+					from,
+					to: username,
 				})
-			} catch (err) {
-				if (isUniqueViolation(err, 'username_lower')) {
-					return usernameResult(c, 'That username is already taken.')
-				}
-				throw err
 			}
-			// The dorm is named after its owner (`@<username>'s Dorm`); it follows the new name.
-			await renameAutoNamedDorms(c.env.DB, id, updated.username)
-			await pushAccountUpdate(c, updated)
-			return usernameResult(c, '', toAccountDto(updated))
+			return res
 		}
 	)
 
