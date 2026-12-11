@@ -5,8 +5,8 @@
  * JSON — the same JSON-blob pattern the rooms/accounts tables use.
  *
  * The `img` worker owns the schema/migrations (migrations/0001_image.sql,
- * 0002_image_interaction.sql, 0003_image_slideshow_index.sql, 0004_image_tag.sql and
- * 0005_image_room_feed_index.sql, applied with its own `migrations_table` so they don't
+ * 0002_image_interaction.sql, 0003_image_slideshow_index.sql, 0004_image_tag.sql,
+ * 0005_image_room_feed_index.sql and 0006_image_deleted_index.sql, applied with its own `migrations_table` so they don't
  * clash with the other workers' migrations on the shared database); the `api` worker
  * handles uploads, cheers and the photo feeds. Other workers (`clubs`, for a club's
  * gallery) only read: they store an image *name* but have to serve the client the
@@ -36,6 +36,11 @@ export const IMAGE_SCHEMA_DDL: string[] = [
 	// The slideshow's window scan (migrations/0003): public photos by recency, so the feed
 	// reads only the recent window's rows rather than json_extracting the whole table.
 	`CREATE INDEX IF NOT EXISTS idx_image_slideshow ON image (type, accessibility, created_at)`,
+	// The images staff have made invisible (migrations/0006) — only those, so the index
+	// stays a handful of entries however large the table gets. `img` asks it on every image
+	// it serves from the bucket ({@link isImageNameDeleted}), and for nearly every one of
+	// them the answer is a miss that reads no row at all.
+	`CREATE INDEX IF NOT EXISTS idx_image_deleted ON image (image_name) WHERE json_extract(data, '$.Deleted') = 1`,
 	// A player's interaction with a saved image — one row per (player, image). Only
 	// `cheered` for now; named generically so other per-user interactions (e.g.
 	// favorited) can be added as columns. The `api` worker writes it (cheer endpoints)
@@ -98,6 +103,28 @@ export interface SavedImage {
 	CreatedAt: string
 	CheerCount: number
 	CommentCount: number
+	/**
+	 * Set (`true`) when staff have made the image invisible — see
+	 * {@link markPlayerImagesDeleted}. Absent on every other record, and never part of what
+	 * a client is served: no read here returns a deleted image unless asked to.
+	 */
+	Deleted?: boolean
+}
+
+/**
+ * For the lookups that can be told to return an image staff have made invisible
+ * ({@link SavedImage.Deleted}). By default they answer as though it did not exist; only a
+ * caller acting ON the record rather than showing it — the real delete, staff's report
+ * evidence — passes `includeDeleted`.
+ */
+export interface ImageLookupOptions {
+	includeDeleted?: boolean
+}
+
+/** Parse a stored blob, or null when it is deleted and the caller didn't ask for those. */
+function visibleImage(data: string, opts?: ImageLookupOptions): SavedImage | null {
+	const image = JSON.parse(data) as SavedImage
+	return image.Deleted === true && opts?.includeDeleted !== true ? null : image
 }
 
 interface ImageRow {
@@ -221,28 +248,41 @@ export async function getCheeredImageIds(
 	return cheered
 }
 
-/** Look up an image record by its ImageName (the R2 key / filename), or null. */
-export async function getImageByName(db: D1Database, name: string): Promise<SavedImage | null> {
+/**
+ * Look up an image record by its ImageName (the R2 key / filename), or null. An image
+ * staff have made invisible is null too, unless `includeDeleted`.
+ */
+export async function getImageByName(
+	db: D1Database,
+	name: string,
+	opts?: ImageLookupOptions
+): Promise<SavedImage | null> {
 	const row = await db
 		.prepare('SELECT data FROM image WHERE image_name = ?1')
 		.bind(name)
 		.first<ImageRow>()
-	return row ? (JSON.parse(row.data) as SavedImage) : null
+	return row ? visibleImage(row.data, opts) : null
 }
 
 /**
  * Look up one image record by id, or null. Whatever its accessibility — unlike
  * {@link getImagesByIds} this does not filter, so the caller decides who may see a
- * private one.
+ * private one. An image staff have made invisible is null, unless `includeDeleted`.
  */
-export async function getImageById(db: D1Database, id: number): Promise<SavedImage | null> {
+export async function getImageById(
+	db: D1Database,
+	id: number,
+	opts?: ImageLookupOptions
+): Promise<SavedImage | null> {
 	const row = await db.prepare('SELECT data FROM image WHERE id = ?1').bind(id).first<ImageRow>()
-	return row ? (JSON.parse(row.data) as SavedImage) : null
+	return row ? visibleImage(row.data, opts) : null
 }
 
 /**
  * Look up image records by name (the R2 key), returned keyed by ImageName. One query
- * for the whole set; names with no record are simply absent from the map.
+ * for the whole set; names with no record are simply absent from the map. An image staff
+ * have made invisible IS in the map, flagged `Deleted`, so the caller can tell it from a
+ * name that never had a record — and must not serve it.
  */
 export async function getSavedImagesByNames(
 	db: D1Database,
@@ -289,7 +329,7 @@ export async function getImagesByIds(db: D1Database, ids: number[]): Promise<Sav
 			.all<ImageRow>()
 		for (const row of results) {
 			const image = JSON.parse(row.data) as SavedImage
-			if (image.Accessibility === 1) found.set(image.Id, image)
+			if (image.Accessibility === 1 && image.Deleted !== true) found.set(image.Id, image)
 		}
 	}
 
@@ -333,6 +373,57 @@ export async function deleteImage(db: D1Database, image: SavedImage): Promise<vo
 }
 
 /**
+ * Make every image a player has uploaded invisible — photos and thumbnails alike. Each
+ * record is flagged `Deleted`, made private (`Accessibility` 0) and `AccessibilityLocked`,
+ * in one statement on the `player_id` index. Nothing is removed: the rows and the bucket
+ * objects stay, so the evidence does.
+ *
+ * What each part buys:
+ * - `Deleted` takes the image out of every read here that isn't told `includeDeleted` —
+ *   the owner's own lists included, which a merely private photo stays in — and is what
+ *   `img` checks before serving the bytes ({@link isImageNameDeleted}).
+ * - `Accessibility` 0 is what keeps the public feeds fast: the room feed, the slideshow
+ *   and the player feed already select `accessibility = 1` from their indexes, so a
+ *   deleted image drops out of them without a second predicate or a wider index. They
+ *   rely on this function always setting the two together.
+ * - `AccessibilityLocked` is what `modifyaccessibility` refuses on, so the player cannot
+ *   make the image public again.
+ *
+ * Returns how many images changed; ones already deleted are left alone and not counted,
+ * so running it twice is harmless. Images the player uploads afterwards are not affected.
+ */
+export async function markPlayerImagesDeleted(db: D1Database, playerId: number): Promise<number> {
+	const result = await db
+		.prepare(
+			`UPDATE image
+			 SET data = json_set(data, '$.Deleted', json('true'), '$.AccessibilityLocked', json('true'), '$.Accessibility', 0)
+			 WHERE player_id = ?1 AND json_extract(data, '$.Deleted') IS NOT 1`
+		)
+		.bind(playerId)
+		.run()
+	return result.meta.changes
+}
+
+/**
+ * Whether the image stored under this name (the R2 key) is one staff have made invisible.
+ * `img` asks this for every image it is about to serve from its bucket, so it is answered
+ * from `idx_image_deleted` alone — a partial index holding only the deleted images. For
+ * any other name, which is nearly all of them, that is one probe of a near-empty index
+ * and no row read. The predicate must stay spelled exactly as the index's.
+ */
+export async function isImageNameDeleted(db: D1Database, name: string): Promise<boolean> {
+	const row = await db
+		.prepare(
+			`SELECT 1 AS hit FROM image INDEXED BY idx_image_deleted
+			 WHERE image_name = ?1 AND json_extract(data, '$.Deleted') = 1
+			 LIMIT 1`
+		)
+		.bind(name)
+		.first<{ hit: number }>()
+	return row !== null
+}
+
+/**
  * Set an image's `Accessibility` (0 private, 1 public) in place on the stored record.
  * Authorization — the caller must be the image's `PlayerId`, and a locked image
  * (`AccessibilityLocked`, set by moderation) refuses — is the route's job
@@ -372,7 +463,8 @@ export async function setImageDescription(
 
 /**
  * The public images taken in a room, for the room's photo feed. Only publicly
- * accessible images (Accessibility === 1) are returned. `filter` narrows by
+ * accessible images (Accessibility === 1) are returned — which also keeps out the ones
+ * staff have made invisible, always private ({@link markPlayerImagesDeleted}). `filter` narrows by
  * `SavedImageType` (0 = all types); `sort` orders the feed — `1` puts the most
  * cheered first (ties broken by newest), anything else is newest-first. Paginated
  * via skip/take; returns a bare array of SavedImage.
@@ -438,7 +530,8 @@ const isPhoto = (img: SavedImage): boolean => img.Type === SavedImageType.ShareC
 /**
  * The camera photos a player has taken ({@link isPhoto}) — their photo list, newest
  * first. Public only, unless `viewerId` is the player themself (see {@link ownView}),
- * in which case their private photos are in the list too.
+ * in which case their private photos are in the list too. A photo staff have made
+ * invisible is in nobody's list, the owner's included.
  * Paginated via skip/take; returns a bare array of SavedImage. Uses the
  * player_id index; the per-player set is small, so filtering/sorting is in memory.
  */
@@ -457,7 +550,7 @@ export async function getImagesByPlayer(
 	const own = ownView(playerId, viewerId)
 	return results
 		.map((r) => JSON.parse(r.data) as SavedImage)
-		.filter((img) => isPhoto(img) && (own || img.Accessibility === 1))
+		.filter((img) => isPhoto(img) && img.Deleted !== true && (own || img.Accessibility === 1))
 		.sort(sort === 1 ? (a, b) => b.CheerCount - a.CheerCount || newestFirst(a, b) : newestFirst)
 		.slice(skip, skip + take)
 }
@@ -600,7 +693,8 @@ async function getRoomNames(db: D1Database, ids: number[]): Promise<Map<number, 
  * (newest breaks ties), capped at `limit`. When the window holds fewer than `limit`, older
  * photos follow newest first, so a quiet stretch still fills the feed instead of serving it
  * short or empty. Accessibility 0 is a private photo — the same bar every other public
- * image read here applies — and the feed is anonymous, so it must never surface one. Only
+ * image read here applies — and the feed is anonymous, so it must never surface one (nor
+ * one staff have made invisible, which is always private). Only
  * ShareCamera images are surfaced (not room/profile/invention thumbnails), and only ones
  * taken in a room: a photo with no `RoomId` (null, or the 0/-1 "none" a client may send)
  * stays out, since the slideshow captions every photo with where it was taken. Each row is
@@ -673,6 +767,10 @@ export async function getSlideshowImages(
  * through private ones included, as on {@link getImagesByPlayer}. A photo someone
  * else took and tagged them in stays public-only either way: its privacy is the
  * taker's to decide, and being tagged in it doesn't grant a view of it.
+ *
+ * A photo staff have made invisible is private, so the public half drops it already; the
+ * explicit `Deleted` test is for the owner's half, which serves private photos. It runs
+ * only on the player's own candidate rows, whose blobs the query reads anyway.
  */
 export async function getPlayerFeed(
 	db: D1Database,
@@ -690,7 +788,7 @@ export async function getPlayerFeed(
 			         SELECT saved_image_id FROM image_tag WHERE player_id = ?1
 			       )
 			   AND +type = ?2
-			   AND (+accessibility = 1 OR (?3 AND player_id = ?1))
+			   AND (+accessibility = 1 OR (?3 AND player_id = ?1 AND json_extract(data, '$.Deleted') IS NOT 1))
 			 ORDER BY created_at DESC, id DESC
 			 LIMIT ?4 OFFSET ?5`
 		)

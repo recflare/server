@@ -25,6 +25,7 @@ import {
 	listAccountIpsFor,
 	listRoleAccounts,
 	listSandboxAccounts,
+	markPlayerImagesDeleted,
 	movePlayerToDorm,
 	setListItems,
 	setRole,
@@ -531,7 +532,8 @@ async function withReportTargets(db: D1Database, reports: ReportRow[]) {
 		...new Set(reports.flatMap((r) => (r.chat_message_id == null ? [] : [r.chat_message_id]))),
 	]
 	const [images, messages] = await Promise.all([
-		Promise.all(imageIds.map((id) => getImageById(db, id))),
+		// A photo made invisible is evidence all the same, so its name is still given.
+		Promise.all(imageIds.map((id) => getImageById(db, id, { includeDeleted: true }))),
 		Promise.all(messageIds.map((id) => getMessage(db, id))),
 	])
 	const names = new Map(imageIds.map((id, i) => [id, images[i]?.ImageName ?? null]))
@@ -1884,6 +1886,35 @@ export async function clearIpsHandler(c: Context<App>) {
 	await recordPlayerAudit(c, 'clear_ips', { playerId, cleared })
 	logger.info('staff cleared an ip history', { moderatorId: staffId(c), playerId, cleared })
 	return c.json({ playerId, cleared })
+}
+
+/**
+ * Make every image a player has uploaded invisible — the griefing tool for an account whose
+ * pictures have to come down NOW, all of them. Each image is flagged deleted, made private
+ * and accessibility-locked (`markPlayerImagesDeleted`): it leaves every list and lookup
+ * `api` serves, the owner's own included, the player cannot make it public again, and
+ * `img` serves the default picture in its place. Nothing is removed from the table or the
+ * bucket, so the evidence stays.
+ *
+ * `marked` is how many images changed; running it again marks only what was uploaded
+ * since, succeeds with 0 when there is nothing, and is still logged.
+ */
+export async function markImagesInvisibleHandler(c: Context<App>) {
+	const playerId = playerIdParam(c)
+	if (playerId === null) return c.json({ error: 'A numeric player id is required' }, 400)
+
+	if ((await getAccount(c.env.DB, playerId)) === null) {
+		return c.json({ error: 'No such player' }, 404)
+	}
+	const marked = await markPlayerImagesDeleted(c.env.DB, playerId)
+
+	await recordPlayerAudit(c, 'mark_images_invisible', { playerId, marked })
+	logger.info('staff marked a player’s images invisible', {
+		moderatorId: staffId(c),
+		playerId,
+		marked,
+	})
+	return c.json({ playerId, marked })
 }
 
 /**

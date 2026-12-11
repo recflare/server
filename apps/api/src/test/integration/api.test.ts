@@ -11,10 +11,12 @@ import {
 	GAME_VERSION,
 	getImageByName,
 	grantInvention,
+	isImageNameDeleted,
 	IMAGE_SCHEMA_DDL,
 	INVENTORY_INVENTION_SCHEMA_DDL,
 	LEVEL_REQUIRED_XP,
 	LEVEL_REWARDS,
+	markPlayerImagesDeleted,
 	MAX_LEVEL,
 	MessageType,
 	NOTIFICATION_SCHEMA_DDL,
@@ -8672,6 +8674,104 @@ describe('images', () => {
 			403
 		)
 		expect((await getImageByName(env.DB, locked))!.Accessibility).toBe(0)
+	})
+
+	// www's "Delete images": every image of the account flagged deleted, private and
+	// locked. Nothing here serves one afterwards — not even to its owner — and nobody else's
+	// image is touched.
+	test('an account’s images marked deleted leave every image read, the owner’s included', async () => {
+		const mine = [
+			await createImage(env.DB, { imageName: 'grief/a.jpg', playerId: 7770, roomId: 7771 }),
+			await createImage(env.DB, { imageName: 'grief/b.jpg', playerId: 7770, accessibility: 0 }),
+			await createImage(env.DB, { imageName: 'grief/thumb.jpg', playerId: 7770, type: 4 }),
+		]
+		const theirs = await createImage(env.DB, {
+			imageName: 'grief/bystander.jpg',
+			playerId: 7772,
+			roomId: 7771,
+			taggedPlayerIds: [7770],
+		})
+		await env.IMAGES.put('grief/a.jpg', new Uint8Array([1, 2, 3]))
+
+		const owner = await bearer('7770')
+		const names = async (path: string, headers: Record<string, string> = owner) =>
+			(
+				(await (await exports.default.fetch(`${ORIGIN}${path}`, { headers })).json()) as Array<{
+					ImageName: string
+				}>
+			).map((i) => i.ImageName)
+		const reads = [
+			'/api/images/v4/player/7770?skip=0&take=50',
+			'/api/images/v3/feed/player/7770?skip=0&take=50',
+			'/api/images/v4/room/7771?skip=0&take=50',
+			`/api/images/v5/bulk?ids=${[...mine, theirs].map((i) => i.Id).join(',')}`,
+		]
+		// Before: the owner sees their own two photos (the private one too) wherever a list
+		// is theirs, and the bystander's wherever it is public.
+		expect((await names(reads[0])).sort()).toEqual(['grief/a.jpg', 'grief/b.jpg'])
+
+		expect(await markPlayerImagesDeleted(env.DB, 7770)).toBe(3)
+		// Again marks nothing: they are already deleted.
+		expect(await markPlayerImagesDeleted(env.DB, 7770)).toBe(0)
+
+		// Stored: deleted, private and locked, every one — and the bystander's as it was.
+		for (const image of mine) {
+			const stored = await getImageByName(env.DB, image.ImageName, { includeDeleted: true })
+			expect(stored).toMatchObject({ Deleted: true, Accessibility: 0, AccessibilityLocked: true })
+		}
+		expect(await getImageByName(env.DB, theirs.ImageName)).toMatchObject({
+			Accessibility: 1,
+			AccessibilityLocked: false,
+		})
+		expect(await getImageByName(env.DB, theirs.ImageName)).not.toHaveProperty('Deleted')
+
+		// Every list: none of the account's images, to the owner or anyone; the bystander's
+		// photo is still in the ones it belongs to (the room, the owner's tagged-in feed).
+		expect(await names(reads[0])).toEqual([])
+		expect(await names(reads[1])).toEqual(['grief/bystander.jpg'])
+		expect(await names(reads[2])).toEqual(['grief/bystander.jpg'])
+		expect(await names(reads[3])).toEqual(['grief/bystander.jpg'])
+		expect(await names(reads[0], await bearer('7772'))).toEqual([])
+
+		// The single lookups are a 404, for the owner and for staff alike.
+		for (const headers of [owner, await bearer('7773', ['moderator'])]) {
+			for (const path of ['/api/images/v6?name=grief/a.jpg', `/api/images/v6/${mine[0].Id}`]) {
+				expect((await exports.default.fetch(`${ORIGIN}${path}`, { headers })).status).toBe(404)
+			}
+		}
+
+		// The owner cannot make one public again, or caption it.
+		expect(
+			(
+				await postImageJson('/api/images/v2/modifyaccessibility', owner, {
+					ImageName: 'grief/a.jpg',
+					Accessibility: 1,
+				})
+			).status
+		).toBe(404)
+		expect(
+			(
+				await postImageJson('/api/images/v1/modifydescription', owner, {
+					ImageName: 'grief/a.jpg',
+					Description: 'still here',
+				})
+			).status
+		).toBe(404)
+		expect(
+			(await getImageByName(env.DB, 'grief/a.jpg', { includeDeleted: true }))!.Accessibility
+		).toBe(0)
+
+		// `img`'s check: answered for the deleted names only, from the partial index.
+		expect(await isImageNameDeleted(env.DB, 'grief/a.jpg')).toBe(true)
+		expect(await isImageNameDeleted(env.DB, 'grief/bystander.jpg')).toBe(false)
+		expect(await isImageNameDeleted(env.DB, 'grief/never-uploaded.jpg')).toBe(false)
+
+		// It can still be deleted for real.
+		expect(
+			(await postImageJson('/api/images/v1/deletesaved', owner, { ImageName: 'grief/a.jpg' })).status
+		).toBe(200)
+		expect(await getImageByName(env.DB, 'grief/a.jpg', { includeDeleted: true })).toBeNull()
+		expect(await env.IMAGES.get('grief/a.jpg')).toBeNull()
 	})
 
 	test('POST /api/images/v1/modifydescription sets the owner’s caption and gates on the owner', async () => {

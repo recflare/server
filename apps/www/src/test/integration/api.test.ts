@@ -22,7 +22,7 @@ import { AUDIT_LOG_SCHEMA_DDL } from '@repo/domain/src/audit-db'
 import { AVATAR_STUDIO_SCHEMA, avatarStudioFlags } from '@repo/domain/src/avatar-studio'
 import { PlatformType } from '@repo/domain/src/enums'
 import { getPendingGifts, RECEIVED_GIFT_SCHEMA_DDL } from '@repo/domain/src/gifts-db'
-import { IMAGE_SCHEMA_DDL } from '@repo/domain/src/images-db'
+import { createImage, getImageByName, IMAGE_SCHEMA_DDL } from '@repo/domain/src/images-db'
 import { CURATED_LIST_SCHEMA_DDL, getPlayerList } from '@repo/domain/src/lists-db'
 import {
 	getNotificationsForPlayer,
@@ -1290,6 +1290,7 @@ it('refuses every staff endpoint without a token, and without a staff role', asy
 		'/api/staff/players/1/clear-password',
 		'/api/staff/players/1/clear-dorm',
 		'/api/staff/players/1/clear-ips',
+		'/api/staff/players/1/mark-images-invisible',
 		'/api/staff/studio-access',
 		'/api/staff/players/1/grant-plus',
 	]
@@ -2936,6 +2937,43 @@ it('clears a player’s IP history and nobody else’s', async () => {
 		{ actor: 8110, data: { playerId: 8330, cleared: 0 } },
 	])
 	expect((await staffPost('/api/staff/players/8395/clear-ips', 8110, {})).status).toBe(404)
+})
+
+it('marks every image of a player invisible and nobody else’s', async () => {
+	await updateAccount(env.DB, 8350, { username: 'Griefer' })
+	await createImage(env.DB, { imageName: 'grief/8350-a.jpg', playerId: 8350 })
+	await createImage(env.DB, { imageName: 'grief/8350-b.jpg', playerId: 8350, type: 4 })
+	await createImage(env.DB, { imageName: 'grief/8351.jpg', playerId: 8351 })
+
+	let res = await staffPost('/api/staff/players/8350/mark-images-invisible', 8110, {})
+	expect(res.status).toBe(200)
+	expect(await res.json()).toEqual({ playerId: 8350, marked: 2 })
+	// Gone to every ordinary read, and stored deleted, private and locked.
+	for (const name of ['grief/8350-a.jpg', 'grief/8350-b.jpg']) {
+		expect(await getImageByName(env.DB, name)).toBeNull()
+		expect(await getImageByName(env.DB, name, { includeDeleted: true })).toMatchObject({
+			Deleted: true,
+			Accessibility: 0,
+			AccessibilityLocked: true,
+		})
+	}
+	// Another player's image is as it was.
+	expect(await getImageByName(env.DB, 'grief/8351.jpg')).toMatchObject({
+		Accessibility: 1,
+		AccessibilityLocked: false,
+	})
+
+	// Marking again is harmless, and says there was nothing left to mark.
+	res = await staffPost('/api/staff/players/8350/mark-images-invisible', 8110, {})
+	expect(await res.json()).toEqual({ playerId: 8350, marked: 0 })
+
+	expect(await auditRows('mark_images_invisible', 8350)).toEqual([
+		{ actor: 8110, data: { playerId: 8350, marked: 2 } },
+		{ actor: 8110, data: { playerId: 8350, marked: 0 } },
+	])
+	expect((await staffPost('/api/staff/players/8396/mark-images-invisible', 8110, {})).status).toBe(
+		404
+	)
 })
 
 it('clears a player’s dorm by publishing an empty save over the newest one', async () => {

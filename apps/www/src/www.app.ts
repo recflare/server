@@ -64,6 +64,7 @@ import {
 	bansInForceHandler,
 	clearDormHandler,
 	clearIpsHandler,
+	markImagesInvisibleHandler,
 	clearPasswordHandler,
 	deleteReportHandler,
 	getCuratedRowHandler,
@@ -1036,6 +1037,12 @@ const app = new Hono<App>()
 		'/api/staff/players/:id/clear-ips',
 		requirePermission(PERMISSIONS.PLAYERS_FIX),
 		clearIpsHandler
+	)
+	// Griefing tools: flags every image the player has uploaded deleted, private and locked.
+	.post(
+		'/api/staff/players/:id/mark-images-invisible',
+		requirePermission(PERMISSIONS.CONTENT_MODERATE),
+		markImagesInvisibleHandler
 	)
 	// The signed-in developer's OWN sandbox flag: read it, and opt in or out. Developer-only:
 	// moderators get moderation tools and nothing else; `match` honours it on the next join.

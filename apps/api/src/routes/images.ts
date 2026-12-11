@@ -393,7 +393,9 @@ export const imageRoutes = new Hono<App>({ strict: false })
 			const imageName = typeof body?.ImageName === 'string' ? body.ImageName : ''
 			if (imageName === '') return c.json({ error: 'ImageName is required' }, 400)
 
-			const image = await getImageByName(c.env.DB, imageName)
+			// An image staff have made invisible can still be deleted for real — by its owner,
+			// who merely loses nothing they could see, or by staff.
+			const image = await getImageByName(c.env.DB, imageName, { includeDeleted: true })
 			if (!image) return c.notFound()
 			// Staff may take down anyone's photo; that takedown is audit-logged.
 			const staffTakedown = image.PlayerId !== id

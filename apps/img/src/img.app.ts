@@ -3,7 +3,7 @@ import { Hono } from 'hono'
 import { describeRoute, openAPIRouteHandler } from 'hono-openapi'
 import { useWorkersLogger } from 'workers-tagged-logger'
 
-import { withDatabase } from '@repo/domain'
+import { isImageNameDeleted, withDatabase } from '@repo/domain'
 import {
 	withCleanSpec,
 	withNoExecute,
@@ -162,6 +162,23 @@ function resolveObject(env: Env, key: string): { bucket: R2Bucket; objectKey: st
 	return filename.includes('.')
 		? { bucket: env.IMAGES, objectKey: key }
 		: { bucket: env.CDN_ASSETS, objectKey: CDN_IMAGE_PREFIX + key }
+}
+
+/**
+ * Whether staff have made the image under this bucket key invisible ("Delete images" on www), in which case it is served as though it were missing.
+ *
+ * Started alongside the R2 read rather than before it, so it adds no round trip of its
+ * own, and answered from a partial index that holds only the hidden images — for any
+ * other key it reads no row. It fails OPEN: if the lookup cannot be made (the database is
+ * unreachable, the index not yet migrated) the image is served, since the alternative is
+ * every picture in the game going blank.
+ */
+async function isHidden(env: Env, objectKey: string): Promise<boolean> {
+	try {
+		return await isImageNameDeleted(env.DB, objectKey)
+	} catch {
+		return false
+	}
 }
 
 // Import the signing key once per isolate. The key material is constant for the
@@ -407,7 +424,8 @@ app.get(
 			'Serves the image stored under `key`, which may contain slashes for nested objects',
 			'(e.g. `Base/Clearcut.jpg`). A bundled static asset always wins over an R2 object of',
 			'the same key; when neither exists the bundled `DefaultProfileImage.jpg` is served',
-			'with a 200 rather than a 404, so the client never renders a broken image.',
+			'with a 200 rather than a 404, so the client never renders a broken image. An image',
+			'staff have made invisible is answered the same way, as though it were missing.',
 			'',
 			'Which bucket the key resolves in depends on its extension. A key with one (always',
 			'the case for an `api` image upload) comes from `recflare-img`. A key WITHOUT one is',
@@ -544,10 +562,14 @@ app.get(
 		// writeContentRange() below for why it is never answered with a bare 200.
 		const buffered = needsBody(transform, signing)
 		const range = buffered ? undefined : c.req.raw.headers
-		const object = await bucket.get(objectKey, {
-			...(ifNoneMatch ? { onlyIf: { etagDoesNotMatch: ifNoneMatch } } : {}),
-			...(range ? { range } : {}),
-		})
+		// Only `recflare-img` keys have metadata rows; a `storage` upload has nothing to hide.
+		const [object, hidden] = await Promise.all([
+			bucket.get(objectKey, {
+				...(ifNoneMatch ? { onlyIf: { etagDoesNotMatch: ifNoneMatch } } : {}),
+				...(range ? { range } : {}),
+			}),
+			bucket === c.env.IMAGES ? isHidden(c.env, objectKey) : false,
+		])
 
 		// Missing from both static and R2, or not a PNG/JPEG → serve the bundled
 		// DefaultProfileImage.jpg static asset so clients still get a valid image instead
@@ -557,6 +579,12 @@ app.get(
 			return serveStaticAsset(c.env, asset, transform, signing)
 		}
 		if (!object) return serveFallback()
+		// Hidden by staff: the default picture, exactly as for a key that isn't there. This
+		// comes before the 304 below, so a browser revalidating its copy isn't told to keep it.
+		if (hidden) {
+			if ('body' in object) await object.body.cancel()
+			return serveFallback()
+		}
 
 		// Only a PNG or JPEG is ever served, judged by the object's stored content-type.
 		// Uploads store the type their bytes name (`sniffImage` in every writer), so the

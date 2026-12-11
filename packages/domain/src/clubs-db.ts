@@ -877,13 +877,18 @@ export async function getClubAdditionalImages(db: D1Database, clubId: number): P
 /**
  * A club's gallery as the client reads it: the image record behind each name, in
  * order. A name whose metadata row is missing falls back to a placeholder record so
- * the picture still renders.
+ * the picture still renders. So does an image staff have made invisible: its record is
+ * withheld, the slot keeps its place (the client sets gallery images by index), and `img`
+ * serves the default picture for it.
  */
 export async function getClubGallery(db: D1Database, clubId: number): Promise<SavedImage[]> {
 	const names = await getClubAdditionalImages(db, clubId)
 	if (names.length === 0) return []
 	const records = await getSavedImagesByNames(db, names)
-	return names.map((name) => records.get(name) ?? placeholderSavedImage(name))
+	return names.map((name) => {
+		const record = records.get(name)
+		return record && record.Deleted !== true ? record : placeholderSavedImage(name)
+	})
 }
 
 /**

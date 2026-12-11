@@ -2522,7 +2522,7 @@ function PlayerPage({
 			{editing ? (
 				// Every endpoint behind the staff actions is gated by `requireStaff`; `staff` here
 				// only decides what to show.
-				<StaffPlayerActions account={account} navigate={navigate} />
+				<StaffPlayerTabs account={account} navigate={navigate} />
 			) : (
 				<>
 					<section className="card">
@@ -2597,6 +2597,104 @@ function GiftMessageField({ value, onChange }: { value: string; onChange: (v: st
 				Goes on every gift box sent below. Optional; blank sends the default.
 			</span>
 		</label>
+	)
+}
+
+/**
+ * The staff page for one player (`/user/<username>/edit`), as tabs: the everyday staff
+ * actions, and the griefing tools — kept on a tab of their own so nobody reaches them
+ * while looking for a gift box.
+ */
+function StaffPlayerTabs({
+	account,
+	navigate,
+}: {
+	account: Pick<PublicAccount, 'accountId' | 'username'>
+	navigate: Navigate
+}) {
+	const sections = [
+		{
+			id: 'staff',
+			label: 'Staff',
+			render: () => <StaffPlayerActions account={account} navigate={navigate} />,
+		},
+		{ id: 'griefing', label: 'Griefing tools', render: () => <GriefingTools account={account} /> },
+	]
+	const [active, setActive] = useState(sections[0].id)
+	const current = sections.find((s) => s.id === active) ?? sections[0]
+
+	return (
+		<div className="workspace">
+			<nav className="vtabs">
+				{sections.map((s) => (
+					<button
+						key={s.id}
+						className={s.id === active ? 'active' : ''}
+						onClick={() => setActive(s.id)}
+					>
+						{s.label}
+					</button>
+				))}
+			</nav>
+			<div className="panel">{current.render()}</div>
+		</div>
+	)
+}
+
+/**
+ * The tools for an account that is griefing: blunt, account-wide, and behind a confirm.
+ * `www` gates the endpoint (`content:moderate`) and audits every use.
+ */
+function GriefingTools({ account }: { account: Pick<PublicAccount, 'accountId' | 'username'> }) {
+	const [confirming, setConfirming] = useState(false)
+	const deleteImages = useAction()
+
+	return (
+		<section className="card">
+			<h2>Griefing tools</h2>
+			<div className="mod-filter-actions staff-actions">
+				{confirming ? (
+					<>
+						<button
+							type="submit"
+							disabled={deleteImages.pending}
+							onClick={() =>
+								void deleteImages.run(async () => {
+									const res = await call<{ marked: number }>(
+										`/api/staff/players/${account.accountId}/mark-images-invisible`,
+										{ authed: true, method: 'POST' }
+									)
+									setConfirming(false)
+									return res.marked === 0
+										? `@${account.username} had no images left to delete.`
+										: `Deleted ${res.marked.toLocaleString()} of @${account.username}'s image${res.marked === 1 ? '' : 's'}.`
+								})
+							}
+						>
+							{deleteImages.pending ? 'Deleting…' : 'Confirm delete images'}
+						</button>
+						<button
+							type="button"
+							className="linkish"
+							disabled={deleteImages.pending}
+							onClick={() => setConfirming(false)}
+						>
+							Cancel
+						</button>
+					</>
+				) : (
+					<button type="submit" onClick={() => setConfirming(true)}>
+						Delete images
+					</button>
+				)}
+			</div>
+			<p className="hint">
+				<strong>Delete images:</strong> This will make all images private and mark them for
+				deletion. The player cannot make the images public again.
+			</p>
+			{deleteImages.error && <p className="error">{deleteImages.error}</p>}
+			{deleteImages.done && <p className="ok">{deleteImages.done}</p>}
+		</section>
 	)
 }
 
