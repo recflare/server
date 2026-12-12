@@ -6148,27 +6148,36 @@ function RoomAnticheatToggle({
 	onRoomChange: (room: OwnedRoom) => void
 }) {
 	const { pending, error, done, run } = useAction()
+	const on = room.hasAnticheat === true
 
 	return (
 		<>
-			<label className="check">
-				<input
-					type="checkbox"
-					checked={room.hasAnticheat === true}
-					disabled={pending}
-					onChange={(e) => {
-						const enabled = e.target.checked
-						void run(async () => {
-							const updated = await setRoomAnticheat(room.RoomId, enabled)
-							onRoomChange({ ...room, hasAnticheat: updated.hasAnticheat === true })
-							return enabled
-								? `Anticheat is on for ^${room.Name}.`
-								: `Anticheat is off for ^${room.Name}.`
-						})
-					}}
-				/>
-				Anticheat
-			</label>
+			<div className="switch-row">
+				<span id="room-anticheat-label">Anticheat</span>
+				<div className="stats-ranges" role="group" aria-labelledby="room-anticheat-label">
+					{[true, false].map((enabled) => (
+						<button
+							key={String(enabled)}
+							type="button"
+							className={enabled === on ? 'active' : ''}
+							aria-pressed={enabled === on}
+							disabled={pending}
+							onClick={() => {
+								if (enabled === on) return
+								void run(async () => {
+									const updated = await setRoomAnticheat(room.RoomId, enabled)
+									onRoomChange({ ...room, hasAnticheat: updated.hasAnticheat === true })
+									return enabled
+										? `Anticheat is on for ^${room.Name}.`
+										: `Anticheat is off for ^${room.Name}.`
+								})
+							}}
+						>
+							{enabled ? 'On' : 'Off'}
+						</button>
+					))}
+				</div>
+			</div>
 			<p className="hint">
 				<strong>Experimental</strong> - this may break rooms that grant Maker Pen permissions
 				dynamically.

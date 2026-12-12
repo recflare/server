@@ -1741,6 +1741,24 @@ select.staff-role-select:disabled {
 	font-weight: 600;
 }
 
+/* A setting with two positions, written out — "Anticheat: [On] [Off]" — where a lone
+   checkbox was too small a target. The control is the stats ranges' one. */
+.switch-row {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	margin-top: 16px;
+}
+
+.switch-row .stats-ranges {
+	margin-bottom: 0;
+}
+
+.switch-row .stats-ranges button:disabled {
+	cursor: default;
+	opacity: 0.6;
+}
+
 /* The last range's numbers, held while the next one loads. */
 .stats-body {
 	transition: opacity 0.15s;
