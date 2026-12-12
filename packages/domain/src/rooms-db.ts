@@ -1227,11 +1227,31 @@ export async function setRoomProgression(
 }
 
 /** Set a room's Name in place (the caller checks ownership + name uniqueness first). */
+export function roomNameStatement(
+	db: D1Database,
+	roomId: number,
+	name: string,
+	staff = false,
+	lockedUntil?: string | null
+) {
+	return db
+		.prepare(
+			`UPDATE room SET data = json_set(data, '$.Name', ?2,
+		'$.NameLockedUntil', CASE WHEN ?3 THEN ?4 ELSE json_extract(data, '$.NameLockedUntil') END)
+		WHERE room_id = ?1 AND (?5 OR COALESCE(json_extract(data, '$.NameLockedUntil'), '') <= ?6)`
+		)
+		.bind(
+			roomId,
+			name,
+			lockedUntil !== undefined ? 1 : 0,
+			lockedUntil ?? null,
+			staff ? 1 : 0,
+			new Date().toISOString()
+		)
+}
+
 export async function setRoomName(db: D1Database, roomId: number, name: string): Promise<void> {
-	await db
-		.prepare("UPDATE room SET data = json_set(data, '$.Name', ?2) WHERE room_id = ?1")
-		.bind(roomId, name)
-		.run()
+	await roomNameStatement(db, roomId, name).run()
 }
 
 /**

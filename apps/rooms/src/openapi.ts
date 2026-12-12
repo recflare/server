@@ -683,6 +683,18 @@ export const DescriptionRequest = z.object({
 /** `PUT /rooms/{roomId}/name`. */
 export const NameRequest = z.object({
 	name: z.string().describe('Non-empty, and not already taken by another room'),
+	reason: z
+		.string()
+		.optional()
+		.describe('Staff only: optional reason shared with the creator, up to 1000 characters'),
+	tokens: z
+		.string()
+		.optional()
+		.describe('Requires gifts:send: grant the creator 0–100000 whole tokens'),
+	lockHours: z
+		.string()
+		.optional()
+		.describe('Staff only: lock for 1–8760 whole hours, 0 removes the lock; omitted preserves it'),
 })
 
 /**

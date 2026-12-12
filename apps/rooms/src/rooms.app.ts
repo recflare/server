@@ -78,6 +78,7 @@ import {
 	requestSubRoomSaveModeration,
 	Role,
 	roomNameRejection,
+	roomNameStatement,
 	roomProgression,
 	roomRoles,
 	saveSubRoomData,
@@ -87,7 +88,6 @@ import {
 	setRoomDescription,
 	setRoomImage,
 	setRoomLeaderboard,
-	setRoomName,
 	setRoomProgression,
 	setRoomRole,
 	setSubRoomPermissions,
@@ -119,6 +119,12 @@ import {
 
 // The notification-type ids the hub carries (owned by the `notify` worker). Imported
 // as a value — the enum has no runtime dependencies.
+import {
+	ALL_PLATFORMS,
+	CurrencyType,
+	DEFAULT_STARTING_TOKENS,
+	tokenGiftStatements,
+} from '../../econ/src/balance-db'
 import { NotificationType } from '../../notify/src/notification-types'
 import {
 	AccessibilityRequest,
@@ -217,6 +223,8 @@ import {
 import type { Context } from 'hono'
 import type { Room, RoomBan, RoomBanRecord, RoomPermission } from '@repo/domain'
 import type {
+	BalanceResponsePayload,
+	GiftPackagePayload,
 	MessageReceivedPayload,
 	RoomBoostCountUpdatedPayload,
 } from '../../notify/src/notification-payloads'
@@ -1029,6 +1037,15 @@ function roomResult(
 		ErrorId: fields.ErrorId ?? null,
 		Error: fields.Error ?? null,
 	})
+}
+
+/** Client messages have no timezone context, so include a readable date and explicit zone. */
+function roomNameLockTime(until: string): string {
+	return `${new Intl.DateTimeFormat('en-US', {
+		dateStyle: 'long',
+		timeStyle: 'short',
+		timeZone: 'UTC',
+	}).format(new Date(until))} UTC`
 }
 
 /**
@@ -2734,7 +2751,8 @@ const app = new Hono<App>()
 				})
 			}
 			const isManager = canManageRoom(room, accountId)
-			if (!isManager && !(await isStaff(c))) {
+			const staff = await isStaff(c)
+			if (!isManager && !staff) {
 				return roomResult(c, {
 					Success: false,
 					ErrorId: 'Rooms.NotOwner',
@@ -2743,6 +2761,66 @@ const app = new Hono<App>()
 			}
 
 			const body = (await c.req.parseBody().catch(() => ({}))) as Record<string, unknown>
+			const moderation = ['reason', 'tokens', 'lockHours'].some((key) => body[key] !== undefined)
+			if (moderation && !staff)
+				return roomResult(c, { Success: false, Error: 'Only staff may set moderation options.' })
+			if (
+				['reason', 'tokens', 'lockHours'].some(
+					(key) => body[key] !== undefined && typeof body[key] !== 'string'
+				)
+			)
+				return roomResult(c, {
+					Success: false,
+					Error: 'Moderation options must be single text fields.',
+				})
+			const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
+			const tokens = body.tokens === undefined ? 0 : Number(body.tokens)
+			const lockHours = body.lockHours === undefined ? undefined : Number(body.lockHours)
+			if (
+				reason.length > 1000 ||
+				!Number.isSafeInteger(tokens) ||
+				tokens < 0 ||
+				tokens > 100_000 ||
+				(lockHours !== undefined &&
+					(!Number.isSafeInteger(lockHours) || lockHours < 0 || lockHours > 8760))
+			) {
+				return roomResult(c, {
+					Success: false,
+					Error:
+						'Use a reason up to 1000 characters, 0–100,000 whole tokens and 0–8760 whole lock hours.',
+				})
+			}
+			const roles = await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get())
+			if (tokens > 0 && !(await can(roles, PERMISSIONS.GIFTS_SEND)))
+				return roomResult(c, {
+					Success: false,
+					Error: 'You do not have permission to grant tokens.',
+				})
+			if (
+				tokens > 0 &&
+				(!Number.isSafeInteger(room.CreatorAccountId) || Number(room.CreatorAccountId) <= 0)
+			)
+				return roomResult(c, {
+					Success: false,
+					Error: 'This room has no player creator to receive tokens.',
+				})
+			if (
+				!staff &&
+				typeof room.NameLockedUntil === 'string' &&
+				room.NameLockedUntil > new Date().toISOString()
+			) {
+				return roomResult(c, {
+					Success: false,
+					ErrorId: 'Rooms.InvalidName',
+					Error: `Staff locked this room name until ${roomNameLockTime(room.NameLockedUntil)}.`,
+				})
+			}
+			const lockedUntil =
+				lockHours === undefined
+					? undefined
+					: lockHours === 0
+						? null
+						: new Date(Date.now() + lockHours * 3600_000).toISOString()
 			const name = typeof body.name === 'string' ? body.name.trim() : ''
 			if (name === '') {
 				return roomResult(c, {
@@ -2768,16 +2846,97 @@ const app = new Hono<App>()
 				})
 			}
 
-			await setRoomName(c.env.DB, roomId, name)
-			if (!isManager) {
-				await auditStaffRoomEdit(c, accountId, 'room_name', room, { from: room.Name, to: name })
-				if (name !== room.Name && typeof room.CreatorAccountId === 'number') {
+			const gift = {
+				FromPlayerId: 1,
+				GiftContext: 0,
+				ConsumableItemDesc: '',
+				ConsumableCount: 0,
+				AvatarItemDesc: '',
+				AvatarItemType: null,
+				CurrencyType: CurrencyType.RecCenterTokens,
+				Currency: tokens,
+				Xp: 0,
+				PackageType: 0,
+				Message: `Room name change compensation for ^${name}`,
+				EquipmentPrefabName: '',
+				EquipmentModificationGuid: '',
+				GiftRarity: 0,
+				Platform: -1,
+				PlatformsToSpawnOn: -1,
+				BalanceType: null,
+			}
+			const writes = [roomNameStatement(c.env.DB, roomId, name, staff, lockedUntil)]
+			if (tokens > 0)
+				writes.push(
+					...tokenGiftStatements(
+						c.env.DB,
+						{ accountId: Number(room.CreatorAccountId), amount: tokens, content: gift },
+						intVar(c.env.STARTING_TOKENS, DEFAULT_STARTING_TOKENS)
+					)
+				)
+			const results = await c.env.DB.batch<{ amount?: number; id?: number }>(writes)
+			if (!results[0]!.meta.changes) {
+				const current = await getRoomById(c.env.DB, roomId)
+				return roomResult(c, {
+					Success: false,
+					ErrorId: 'Rooms.InvalidName',
+					Error:
+						typeof current?.NameLockedUntil === 'string'
+							? `Staff locked this room name until ${roomNameLockTime(current.NameLockedUntil)}.`
+							: 'This room name is locked by staff.',
+				})
+			}
+			if (tokens > 0) {
+				try {
+					const hub = c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE)
+					await hub.notifyPlayer(
+						Number(room.CreatorAccountId),
+						NotificationType.StorefrontBalanceUpdate,
+						{
+							Balance: Number(results[2]!.results[0]!.amount),
+							CurrencyType: CurrencyType.RecCenterTokens,
+							Platform: ALL_PLATFORMS,
+						} satisfies BalanceResponsePayload
+					)
+					await hub.notifyPlayer(
+						Number(room.CreatorAccountId),
+						NotificationType.GiftPackageReceivedImmediate,
+						{
+							...gift,
+							Id: Number(results[3]!.results[0]!.id),
+							BalanceType: ALL_PLATFORMS,
+						} satisfies GiftPackagePayload
+					)
+				} catch (err) {
+					logger.error('failed to announce room moderation tokens', { roomId, error: String(err) })
+				}
+			}
+			if (!isManager || moderation) {
+				await auditStaffRoomEdit(c, accountId, 'room_name', room, {
+					from: room.Name,
+					to: name,
+					reason,
+					tokens,
+					lockedUntil: lockedUntil === undefined ? (room.NameLockedUntil ?? null) : lockedUntil,
+				})
+				if ((name !== room.Name || moderation) && typeof room.CreatorAccountId === 'number') {
 					try {
 						const message = await createNotification(c.env.DB, {
 							FromPlayerId: 1,
 							ToPlayerId: room.CreatorAccountId,
 							Type: MessageType.RoomModerationCompleted,
-							Data: `Staff changed your room name from ^${room.Name} to ^${name}.`,
+							Data: [
+								`Staff changed your room name from ^${String(room.Name)} to ^${name}.`,
+								reason ? `Reason: ${reason}` : null,
+								lockedUntil
+									? `The name is locked until ${roomNameLockTime(lockedUntil)}.`
+									: lockedUntil === null
+										? 'The name lock has been removed.'
+										: null,
+								tokens > 0 ? `You received ${tokens.toLocaleString('en-US')} tokens.` : null,
+							]
+								.filter((line) => line !== null)
+								.join('\n'),
 							RoomId: roomId,
 						})
 						await c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayer(
@@ -2793,14 +2952,17 @@ const app = new Hono<App>()
 					}
 				}
 			}
-			// The rename answers a bare `{ Success }` with no room in it, so the client has
-			// nothing to re-render from and kept showing the old name until the push arrived.
-			// Built from the room already in hand rather than re-read, like the image route's.
-			await pushRoomUpdate(c, accountId, { ...room, Name: name })
-			if (typeof room.CreatorAccountId === 'number' && room.CreatorAccountId !== accountId) {
-				await pushRoomUpdate(c, room.CreatorAccountId, { ...room, Name: name })
+			// Push the new name and lock to the creator's other sessions too.
+			const updatedRoom = {
+				...room,
+				Name: name,
+				...(lockedUntil !== undefined ? { NameLockedUntil: lockedUntil } : {}),
 			}
-			return roomResult(c, { Success: true })
+			await pushRoomUpdate(c, accountId, updatedRoom)
+			if (typeof room.CreatorAccountId === 'number' && room.CreatorAccountId !== accountId) {
+				await pushRoomUpdate(c, room.CreatorAccountId, updatedRoom)
+			}
+			return roomResult(c, { Success: true, Value: updatedRoom })
 		}
 	)
 
