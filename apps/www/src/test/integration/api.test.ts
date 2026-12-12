@@ -4454,6 +4454,17 @@ it('lets staff set a curated row, in order', async () => {
 	await put('staffpicks', { roomIds: [97_301] })
 	expect((await getPlayerList(env.DB, 1, 1, 'staffpicks'))?.ItemIds).toEqual(['97301'])
 
+	// The homepage reads the same row without a token, and only its public rooms.
+	const featured = () => SELF.fetch('https://example.com/api/featured-rooms').then((r) => r.json())
+	expect(await featured()).toEqual({
+		title: 'Featured This Week',
+		rooms: [{ roomId: 97_301, name: 'PickOne', imageName: null }],
+	})
+	await env.DB.prepare(
+		`UPDATE room SET data = json_set(data, '$.Accessibility', 0) WHERE json_extract(data, '$.RoomId') = 97301`
+	).run()
+	expect(await featured()).toEqual({ title: 'Featured This Week', rooms: [] })
+
 	// Each row is its own list.
 	await put('inkshowcase', { roomIds: [97_302] })
 	expect((await getPlayerList(env.DB, 1, 1, 'inkshowcase'))?.ItemIds).toEqual(['97302'])

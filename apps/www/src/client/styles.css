@@ -246,6 +246,134 @@ body {
 	outline-color: var(--nav-ink);
 }
 
+/* ---- Featured rooms (above the stage) ----------------------------------- */
+
+/*
+ * One row of the rooms staff picked, above the headline. Never scrolls and never wraps: the
+ * row is `--n` equal columns, and any room past the `--n`th is not drawn, so it is one row
+ * tall whatever the count and the headline stays on the first screen. `--n` steps down with
+ * the width (see the queries under this block) to keep a tile near 150px. The row's
+ * min-height is a tile's — thumbnail plus one line of name, worked out from the container's
+ * width — so the row holds its space while the rooms load and the stage below doesn't jump.
+ */
+.featured {
+	--n: 6;
+	max-width: 1040px;
+	margin: 0 auto;
+	padding: 28px 20px 0;
+}
+
+.featured-title {
+	margin: 0 0 10px;
+	font-family: var(--display);
+	font-weight: 700;
+	font-size: 0.8rem;
+	letter-spacing: 0.08em;
+	text-transform: uppercase;
+	color: var(--muted);
+}
+
+/* Its own box, so the row inside can measure it: `cqw` needs a container above the row. */
+.featured-fit {
+	container-type: inline-size;
+}
+
+.featured-row {
+	--gap: 12px;
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: grid;
+	grid-template-columns: repeat(var(--n), minmax(0, 1fr));
+	gap: var(--gap);
+	min-height: calc((100cqw - (var(--n) - 1) * var(--gap)) / var(--n) * 2 / 3 + 2.1rem);
+}
+
+.featured-room {
+	min-width: 0;
+}
+
+/* Removed rather than clipped, so a room that isn't drawn can't be tabbed to either. */
+.featured-room:nth-child(n + 7) {
+	display: none;
+}
+
+@media (max-width: 860px) {
+	.featured {
+		--n: 5;
+	}
+
+	.featured-room:nth-child(n + 6) {
+		display: none;
+	}
+}
+
+@media (max-width: 700px) {
+	.featured {
+		--n: 4;
+	}
+
+	.featured-room:nth-child(n + 5) {
+		display: none;
+	}
+}
+
+@media (max-width: 540px) {
+	.featured {
+		--n: 3;
+	}
+
+	.featured-room:nth-child(n + 4) {
+		display: none;
+	}
+}
+
+@media (max-width: 400px) {
+	.featured {
+		--n: 2;
+	}
+
+	.featured-room:nth-child(n + 3) {
+		display: none;
+	}
+}
+
+.featured-room a {
+	display: block;
+	color: var(--text);
+	text-decoration: none;
+}
+
+.featured-thumb {
+	display: block;
+	width: 100%;
+	aspect-ratio: 3 / 2;
+	object-fit: cover;
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+	background: var(--surface-hi);
+}
+
+.featured-room a:hover .featured-thumb,
+.featured-room a:focus-visible .featured-thumb {
+	border-color: var(--accent);
+}
+
+.featured-name {
+	display: block;
+	margin-top: 6px;
+	font-size: 0.875rem;
+	font-weight: 600;
+	line-height: 1.5;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.featured-room a:hover .featured-name {
+	color: var(--accent);
+}
+
 /* ---- The stage (hero) --------------------------------------------------- */
 
 /*

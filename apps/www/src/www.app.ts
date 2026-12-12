@@ -67,6 +67,7 @@ import {
 	markImagesInvisibleHandler,
 	clearPasswordHandler,
 	deleteReportHandler,
+	featuredRoomsHandler,
 	getCuratedRowHandler,
 	getReportHandler,
 	giftItemHandler,
@@ -339,6 +340,10 @@ const app = new Hono<App>()
 		c.header('cache-control', 'public, max-age=60')
 		return c.json({ status: 'online', ...snapshot, queriedAt: now })
 	})
+
+	// The homepage's row of featured rooms: the `staffpicks` curated row, public rooms only
+	// (src/staff.ts). Public and same-origin — only the SPA reads it.
+	.get('/api/featured-rooms', featuredRoomsHandler)
 
 	// ---- Signup -------------------------------------------------------------
 

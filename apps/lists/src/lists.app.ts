@@ -10,6 +10,7 @@ import {
 	getNewRooms,
 	getPlayerList,
 	getRecentlyUpdatedRooms,
+	getTrendingRooms,
 	getVisitedRooms,
 	isCuratedRowSlug,
 	removePlayerListItem,
@@ -196,8 +197,9 @@ const tagRow = (tag: string): RowFeed => ranked((db) => getHotRooms(db, tag, 0, 
  *
  * The three "what's happening" rows — Hot, Recently Updated, New — share one notion of
  * which rooms are eligible (public, listable, and made by a PLAYER rather than by the Coach
- * account), so none of them can show a room its siblings hide. A CATEGORY row deliberately
- * does not: `quest` is carried by five rooms on this server and every one of them is the
+ * account), so none of them can show a room its siblings hide. `activenow` and a CATEGORY
+ * row deliberately do not — `activenow` is about where players are, whoever built the room —
+ * and for a category: `quest` is carried by five rooms on this server and every one of them is the
  * Coach's, so filtering them out would leave the Quests carousel permanently empty. A
  * category row asks what a room is about, not who made it.
  *
@@ -207,6 +209,13 @@ const ROW_FEEDS: Record<string, RowFeed> = {
 	// The same ranking the rooms worker's `/rooms/hot` serves — live player count first,
 	// then engagement — so the Hot row shows the rooms people are actually in.
 	hotlist: ranked((db) => getHotRooms(db, HOT_LIST_FEED, 0, LIST_SIZE)),
+
+	// "Active now": the listable rooms somebody is standing in RIGHT NOW, busiest first — the
+	// same feed as the rooms worker's `rising` carousel. Unlike Hot, presence FILTERS here
+	// rather than merely ranks, so a room nobody is in never pads the row and a quiet server
+	// serves an empty one. And unlike the three rows around it, the Coach's rooms count: the
+	// row answers "where are people?", and the Rec Center with a crowd in it is an answer.
+	activenow: ranked((db) => getTrendingRooms(db, 0, LIST_SIZE)),
 
 	// Ordered by when each room's live scene was last PUBLISHED. A staged save doesn't
 	// count: nothing anyone else can load has changed, so it must not float the room.
@@ -865,7 +874,7 @@ const app = new Hono<App>()
 	// `Rooms_Battle_AlgoEndpoint_PlayHighlight_TabsTest_Explore`), and the answer is the
 	// ranked entities that fill it, which the client then resolves by id itself.
 	//
-	// `HotList`, `recentlyupdated` and `new` are ranked for real (see `ROW_FEEDS`),
+	// `HotList`, `activenow`, `recentlyupdated` and `new` are ranked for real (see `ROW_FEEDS`),
 	// `recentlyvisited` is per-caller (see `PERSONAL_ROW_FEEDS`), and a few are hand-picked id
 	// lists (see `STATIC_ROW_ENTITIES`). Every other row — an unknown key included — answers an
 	// EMPTY 200 rather than a 404, which the client renders as a row that failed to load
@@ -887,7 +896,9 @@ const app = new Hono<App>()
 				'only the IDS travel — the client resolves each room or item itself.',
 				'',
 				'`HotList`, `recentlyupdated` and `new` are ranked live off the same room tables the',
-				'`rooms` worker’s browse feeds read, so a row and its feed can’t disagree. The',
+				'`rooms` worker’s browse feeds read, so a row and its feed can’t disagree. `activenow`',
+				'serves only the public, listable rooms with a player in them right now, busiest first —',
+				'the Coach’s rooms included — and is EMPTY when nobody is in one. The',
 				'`*_algoendpoint` category rows serve the public rooms carrying one tag, busiest first.',
 				'`recentlyvisited` is per-caller and is the one row that reads the token; without one it',
 				'answers EMPTY rather than 401ing, since canned rooms would claim the caller visited',

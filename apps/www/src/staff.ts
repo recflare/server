@@ -2319,6 +2319,29 @@ export async function getCuratedRowHandler(c: Context<App>) {
 }
 
 /**
+ * `GET /api/featured-rooms` — the `staffpicks` row ("Featured This Week") for the homepage,
+ * in row order. PUBLIC, unlike everything else in this module: it is the same row `lists`
+ * serves the game for `/algorithmiclists/staffpicks`, resolved here because the browser has
+ * no `lists` host and would otherwise need a second call to `rooms` for the names. Only
+ * Public rooms are served — staff can pick a room that is later made private or deleted,
+ * and the homepage must not name it.
+ */
+export async function featuredRoomsHandler(c: Context<App>) {
+	const key = curatedRowKey('staffpicks')
+	const list = await getPlayerList(c.env.DB, key.creatorAccountId, key.type, key.name)
+	const { rooms } = await curatedRowView(c.env.DB, list?.ItemIds ?? [])
+	// The row changes when staff save it, so a minute of cache keeps a busy homepage from
+	// costing two reads a visitor.
+	c.header('cache-control', 'public, max-age=60')
+	return c.json({
+		title: CURATED_ROWS.staffpicks.title,
+		rooms: rooms
+			.filter((room) => !room.missing && room.accessibility === 1)
+			.map(({ roomId, name, imageName }) => ({ roomId, name, imageName })),
+	})
+}
+
+/**
  * Replace a curated row's rooms: `{ roomIds: number[] }`, in the order the row should show
  * them. One write covers add, remove and reorder. Every id must name an existing room — a
  * typo would otherwise sit in the row as a tile the client can't resolve.

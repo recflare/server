@@ -47,7 +47,7 @@ import {
 import { MessagesPage } from './Messages'
 import { ModerationPage, PlayerBanStatus } from './Moderation'
 import { PumpleBossFight } from './PumpleBossFight'
-import { RoomsPage } from './Rooms'
+import { FeaturedRooms, RoomsPage } from './Rooms'
 import { ShirtMaker } from './ShirtMaker'
 import { StatsPage } from './Stats'
 import { STUDIO_ACCESS_KINDS, StudioAccessPage, StudioAccessPanel } from './StudioAccess'
@@ -4132,6 +4132,7 @@ function HomePage({
 
 	return (
 		<main>
+			<FeaturedRooms ready={config !== undefined} navigate={navigate} />
 			<Stage slides={feed.slides} offerSignup={offerSignup} navigate={navigate} />
 			<div className="shell home">
 				<About slides={feed.slides} error={feed.error} />
