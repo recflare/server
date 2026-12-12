@@ -49,7 +49,7 @@ it('stores avatar source and baked uploads with immutable account ownership meta
 		form.set('file', new File(['avatar source'], 'source.bin'))
 		const r = await SELF.fetch(ORIGIN + '/upload', {
 			method: 'POST',
-			headers: { ...(await bearer()), 'User-Agent': 'RRStudio' },
+			headers: { ...(await bearer('42', ['betastudio'])), 'User-Agent': 'RRStudio' },
 			body: form,
 		})
 		expect(r.status).toBe(200)
@@ -255,9 +255,9 @@ it('POST /upload refuses an Image (FileType 3) whose bytes are not an image', as
 	expect(await res.json()).toEqual({ error: 'file is not a PNG or JPEG image' })
 })
 
-// A banned account still holds a token, so the upload has to refuse it here. Only an
-// Image is gated: the other types are not what a ban is keeping off other players' screens.
-it('POST /upload refuses an Image (FileType 3) from a banned account', async () => {
+// A banned account still holds a token, so the upload has to refuse it here — every type, not
+// only an Image: a room blob is as public on the CDN as a photo, whatever it claims to be.
+it('POST /upload refuses every upload from a banned account', async () => {
 	await env.DB.prepare(
 		`INSERT INTO report (reporter_player_id, reported_player_id, created_at, banned)
 		 VALUES (1, 7741, ?1, 1)`
@@ -281,14 +281,130 @@ it('POST /upload refuses an Image (FileType 3) from a banned account', async () 
 	expect(await refused.json()).toEqual({ error: 'Account is banned' })
 	expect((await env.CDN_ASSETS.list({ prefix: 'image/' })).objects.length).toBe(objectsBefore)
 
-	// Someone else's Image, and the banned account's non-image upload, still go through.
+	// Its other types are refused too — RoomSave, Holotar, Invention, RoomMetadata — and so is
+	// the name-only echo. Nothing lands in the bucket and nothing is filed.
+	const stored = async () => (await env.CDN_ASSETS.list()).objects.length
+	const filed = async () =>
+		(await env.DB.prepare('SELECT COUNT(*) AS n FROM file WHERE player_id = 7741').first<{
+			n: number
+		}>())!.n
+	const storedBefore = await stored()
+	for (const fileType of ['1', '2', '5', '6']) {
+		const res = await upload('7741', fileType)
+		expect(res.status).toBe(403)
+		expect(await res.json()).toEqual({ error: 'Account is banned' })
+	}
+	const echo = new FormData()
+	echo.set('imageName', 'echo.png')
+	expect(
+		(
+			await SELF.fetch(`${ORIGIN}/upload`, {
+				method: 'POST',
+				headers: await bearer('7741'),
+				body: echo,
+			})
+		).status
+	).toBe(403)
+	expect(await stored()).toBe(storedBefore)
+	expect(await filed()).toBe(0)
+
+	// Holding Studio access does not get a banned account past it, on either Studio path.
+	const studio = await bearer('7741', ['betastudio'])
+	const source = new FormData()
+	source.append('file', new File(['banned source'], 'a.txt'))
+	const refusedSource = await SELF.fetch(`${ORIGIN}/upload/unityassets`, {
+		method: 'POST',
+		headers: studio,
+		body: source,
+	})
+	expect(refusedSource.status).toBe(403)
+	expect(await refusedSource.json()).toEqual({ error: 'Account is banned' })
+	expect(
+		(
+			await SELF.fetch(`${ORIGIN}/upload`, {
+				method: 'POST',
+				headers: studio,
+				body: uploadForm('9', new Uint8Array([1])),
+			})
+		).status
+	).toBe(403)
+	expect(await stored()).toBe(storedBefore)
+
+	// Someone else's uploads still go through.
 	expect((await upload('42', '3')).status).toBe(200)
-	expect((await upload('7741', '2')).status).toBe(200)
+	expect((await upload('42', '6')).status).toBe(200)
+})
+
+// Studio's folders take Studio's callers only: the `betastudio` claim `auth` stamps for the
+// account's own role or a Discord role in STUDIO_ROLLOUT. Before this any signed-in account
+// could write `unityasset/` — which is how a throwaway's probe file got there.
+it('refuses Studio uploads from a caller without Studio access', async () => {
+	const stored = async () =>
+		(
+			await Promise.all(
+				['unityasset/', 'roomunityasset/', 'avatar/', 'avatarunityasset/'].map((prefix) =>
+					env.CDN_ASSETS.list({ prefix })
+				)
+			)
+		).reduce((n, list) => n + list.objects.length, 0)
+	const before = await stored()
+	const source = async (headers: Record<string, string>) => {
+		const body = new FormData()
+		body.append('file', new File(['RECFLARE_PROBE'], 'probe.assetbundle'))
+		return SELF.fetch(`${ORIGIN}/upload/unityassets`, { method: 'POST', headers, body })
+	}
+
+	// No role at all, and a staff role: developer does not imply Studio access.
+	for (const headers of [await bearer('7750'), await bearer('7751', ['developer'])]) {
+		const res = await source(headers)
+		expect(res.status).toBe(403)
+		expect(await res.json()).toEqual({ error: 'Studio access is required' })
+		for (const fileType of ['9', '10', '13', '14']) {
+			const typed = await SELF.fetch(`${ORIGIN}/upload`, {
+				method: 'POST',
+				headers,
+				body: uploadForm(fileType, new Uint8Array([1, 2, 3])),
+			})
+			expect(typed.status).toBe(403)
+			expect(await typed.json()).toEqual({ error: 'Studio access is required' })
+		}
+		// The game's own types are untouched by the gate.
+		expect(
+			(
+				await SELF.fetch(`${ORIGIN}/upload`, {
+					method: 'POST',
+					headers,
+					body: uploadForm('6', new Uint8Array([1])),
+				})
+			).status
+		).toBe(200)
+	}
+	expect(await stored()).toBe(before)
+	expect(
+		await env.DB.prepare(
+			`SELECT COUNT(*) AS n FROM file WHERE player_id IN (7750, 7751) AND kind <> 'room'`
+		).first()
+	).toEqual({ n: 0 })
+
+	// With the claim, all of them go through.
+	const studio = await bearer('7752', ['betastudio'])
+	expect((await source(studio)).status).toBe(200)
+	for (const fileType of ['9', '10', '13', '14']) {
+		expect(
+			(
+				await SELF.fetch(`${ORIGIN}/upload`, {
+					method: 'POST',
+					headers: studio,
+					body: uploadForm(fileType, new Uint8Array([1, 2, 3])),
+				})
+			).status
+		).toBe(200)
+	}
 })
 
 // The same reach matchmake gives a ban: an account sharing an address with a banned one is
 // refused too, unless the operator has turned that arm off.
-it('POST /upload refuses an Image from an account evasion matching links to a ban', async () => {
+it('POST /upload refuses an upload from an account evasion matching links to a ban', async () => {
 	for (const accountId of [7742, 7743]) {
 		await env.DB.prepare('INSERT INTO account (data) VALUES (?1)')
 			.bind(JSON.stringify({ accountId, username: `Evader${accountId}`, signupIp: '203.0.113.77' }))
@@ -319,6 +435,52 @@ it('POST /upload refuses an Image from an account evasion matching links to a ba
 		expect((await upload()).status).toBe(200)
 	} finally {
 		env.BAN_EVASION_MATCH = original
+	}
+})
+
+// The website's picture upload obeys the image knob `api` shares, not the far larger general
+// limit that exists for room saves.
+it('POST /upload holds an Image (FileType 3) to MAX_API_UPLOAD_BYTES', async () => {
+	const big = new Uint8Array(64)
+	big.set(PNG_BYTES)
+	const upload = async (fileType: string, bytes: Uint8Array, headers: Record<string, string>) =>
+		SELF.fetch(`${ORIGIN}/upload`, { method: 'POST', headers, body: uploadForm(fileType, bytes) })
+	const player = await bearer()
+	const original = env.MAX_API_UPLOAD_BYTES
+	try {
+		env.MAX_API_UPLOAD_BYTES = '16'
+		const objectsBefore = (await env.CDN_ASSETS.list({ prefix: 'image/' })).objects.length
+		const refused = await upload('3', big, player)
+		expect(refused.status).toBe(413)
+		expect(await refused.json()).toEqual({ error: 'image exceeds the 16-byte upload limit' })
+		expect((await env.CDN_ASSETS.list({ prefix: 'image/' })).objects.length).toBe(objectsBefore)
+
+		// At the limit it is stored; other types answer to the general limit only; staff are
+		// exempt, as they are from that one.
+		expect((await upload('3', PNG_BYTES, player)).status).toBe(200)
+		expect((await upload('1', big, player)).status).toBe(200)
+		expect((await upload('3', big, await bearer('90', ['moderator']))).status).toBe(200)
+
+		// It can lower the ceiling for an image, never raise it past the general one.
+		const general = env.MAX_UPLOAD_BYTES
+		try {
+			env.MAX_UPLOAD_BYTES = '32'
+			env.MAX_API_UPLOAD_BYTES = '1000'
+			expect((await upload('3', big, player)).status).toBe(413)
+		} finally {
+			if (general === undefined) delete env.MAX_UPLOAD_BYTES
+			else env.MAX_UPLOAD_BYTES = general
+		}
+
+		// Unset or invalid, the general limit stands.
+		for (const value of [undefined, '0', 'nonsense']) {
+			if (value === undefined) delete env.MAX_API_UPLOAD_BYTES
+			else env.MAX_API_UPLOAD_BYTES = value
+			expect((await upload('3', big, player)).status).toBe(200)
+		}
+	} finally {
+		if (original === undefined) delete env.MAX_API_UPLOAD_BYTES
+		else env.MAX_API_UPLOAD_BYTES = original
 	}
 })
 
@@ -459,7 +621,7 @@ it('GET /openapi.json documents every route', async () => {
 })
 
 it('uploads Studio source files in order with verified hashes and a manifest under its own prefix', async () => {
-	const headers = { ...(await bearer()), 'User-Agent': 'RRStudio' }
+	const headers = { ...(await bearer('42', ['betastudio'])), 'User-Agent': 'RRStudio' }
 	const body = new FormData()
 	body.append('file', new File(['first'], 'a.txt'))
 	body.append('file', new File(['second'], 'b.txt'))
@@ -515,7 +677,7 @@ it('accepts the Mono multipart wire format without changing binary file bytes', 
 	const result = await SELF.fetch(`${ORIGIN}/upload/unityassets`, {
 		method: 'POST',
 		headers: {
-			...(await bearer()),
+			...(await bearer('42', ['betastudio'])),
 			'Content-Type': `multipart/form-data; boundary="${boundary}"`,
 			'Content-Encoding': 'gzip',
 		},
@@ -538,7 +700,7 @@ it('accepts Studio gzip multipart batches with stable content-addressed filename
 	const compressed = request.body!.pipeThrough(new CompressionStream('gzip'))
 	const bytes = await new Response(compressed).arrayBuffer()
 	const headers = {
-		...(await bearer()),
+		...(await bearer('42', ['betastudio'])),
 		'User-Agent': 'RRStudio',
 		'Content-Type': request.headers.get('content-type')!,
 		'Content-Encoding': 'gzip',
@@ -587,7 +749,7 @@ it('accepts Studio gzip multipart batches with stable content-addressed filename
 
 it('rejects malformed and oversized compressed source uploads without an internal error', async () => {
 	const headers = {
-		...(await bearer()),
+		...(await bearer('42', ['betastudio'])),
 		'Content-Encoding': 'gzip',
 		'Content-Type': 'multipart/form-data; boundary=test',
 	}
@@ -824,7 +986,7 @@ it('POST /upload and /upload/unityassets record each stored file on the file tab
 			size: number | null
 			uploaded_at: string | null
 		}>()
-	const dev = await bearer('95', ['developer'])
+	const dev = await bearer('95', ['developer', 'betastudio'])
 
 	const form = new FormData()
 	form.set('FileType', '3')
@@ -860,7 +1022,7 @@ it('POST /upload and /upload/unityassets record each stored file on the file tab
 		return (await r.json<Array<{ Filename: string }>>())[0]!.Filename
 	}
 	const name = await source(dev)
-	expect(await source(await bearer('96'))).toBe(name)
+	expect(await source(await bearer('96', ['betastudio']))).toBe(name)
 	expect(await source(dev)).toBe(name)
 	const { results: uploads } = await env.DB.prepare(
 		'SELECT player_id, kind, filename, size FROM file WHERE key = ?1 ORDER BY file_id'

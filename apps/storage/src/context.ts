@@ -4,6 +4,13 @@ import type { SharedHonoEnv, SharedHonoVariables } from '@repo/hono-helpers/src/
 export type Env = SharedHonoEnv & {
 	/** Maximum accepted binary upload size in bytes. */
 	MAX_UPLOAD_BYTES?: string | number
+	/**
+	 * Maximum accepted Image (FileType 3) size in bytes — the website's picture upload.
+	 * `RECFLARE_MAX_API_UPLOAD_BYTES` in the root `.env`: the knob that bounds the photos the
+	 * game posts to `api`, read here so a picture has one limit whichever worker takes it.
+	 * Never above MAX_UPLOAD_BYTES; unset or invalid, that limit stands.
+	 */
+	MAX_API_UPLOAD_BYTES?: string | number
 	// Shared Secrets Store binding for the HS256 JWT signing key. Resolve the value
 	// with `await env.JWT_SECRET.get()`; all workers bind the same store so tokens
 	// signed by `auth` verify here.
@@ -33,7 +40,7 @@ export type Env = SharedHonoEnv & {
 	/**
 	 * How far a ban reaches beyond the account it was handed to — the operator knob `match`
 	 * and `auth` read (see `banEvasionMatch` in the api worker's bans-db.ts). Unset means
-	 * both linked arms. Read here by an Image upload.
+	 * both linked arms. Read here by every upload.
 	 */
 	BAN_EVASION_MATCH?: string
 }

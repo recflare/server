@@ -256,13 +256,6 @@ async function fetchMyRooms(): Promise<OwnedRoom[]> {
 const FILE_TYPE_ROOM_SAVE = '1'
 
 /**
- * The `UploadFileType` a picture is posted under. `storage` files it under `image/`,
- * which is where the `img` worker resolves an extensionless key — so the name it hands
- * back is exactly what a room's `ImageName` holds, and what the hero draws.
- */
-const FILE_TYPE_IMAGE = '3'
-
-/**
  * The game build this server targets, as `YYYY-MM-DD` — read from the same `GAME_VERSION`
  * the auth token and presence carry rather than written out again here, so upgrading the
  * client moves this line with it instead of leaving a stale date on the upload form.
@@ -364,10 +357,9 @@ const SAVED_IMAGE_TYPE_PROFILE = 4
 
 /**
  * Upload a profile picture the way the game does — `POST /api/images/v4/uploadsaved` on
- * `api`, NOT `storage`'s `/upload` that the room image uses. The two land in different
- * buckets: a room image is a plain object `img` serves by key, while a saved image also
- * gets a row in the `image` table (typed as a profile thumbnail, so it stays out of the
- * photo feed, which lists share-camera shots only). Returns the key `img` serves it by.
+ * `api`, NOT `storage`'s `/upload`, which takes game data. A saved image gets a row in the
+ * `image` table (typed as a profile thumbnail, so it stays out of the photo feed, which
+ * lists share-camera shots only). Returns the key `img` serves it by.
  */
 async function uploadProfileImage(file: File): Promise<string> {
 	const form = new FormData()
@@ -395,6 +387,33 @@ async function setProfileImage(imageName: string): Promise<void> {
 		refusal: 'The accounts worker refused the image.',
 	})
 	if (res.success !== true) throw new Error('The accounts worker refused the image.')
+}
+
+/**
+ * The `SavedImageType` a room's picture is uploaded under. `api` files it under `room/` and,
+ * not being a share-camera shot, it stays out of the photo feeds.
+ */
+const SAVED_IMAGE_TYPE_ROOM = 3
+
+/**
+ * Upload a room's picture through the same `api` route as the avatar — the door the game's
+ * own pictures come in by — rather than `storage`'s `/upload`, which is for game data. That
+ * gives the picture what every other one has: a row in the `image` table (so staff can find
+ * it, hide it and trace it to an account), `api`'s size limit, and its duplicate check — the
+ * same file a second time is refused with a 409. No `roomId` is sent: `api` only keeps one
+ * for a caller standing in that room, and the room names the picture, not the reverse.
+ * Returns the key `img` serves it by, which is what the room's `ImageName` holds.
+ */
+async function uploadRoomImage(file: File): Promise<string> {
+	const form = new FormData()
+	form.set('imgMeta', JSON.stringify({ savedImageType: SAVED_IMAGE_TYPE_ROOM }))
+	form.set('image', file)
+	const { ImageName } = await call<{ ImageName?: string }>(
+		`${where().api}/api/images/v4/uploadsaved`,
+		{ method: 'POST', multipart: form, authed: true }
+	)
+	if (!ImageName) throw new Error('The api worker accepted the picture but returned no name.')
+	return ImageName
 }
 
 /**
@@ -6485,9 +6504,9 @@ function requireImage(file: File): void {
 /**
  * The room's thumbnail, as an {@link ImageUpload}, with the upload's result under it.
  *
- * Same two steps as the scene-data upload, with a different `FileType`: the bytes go to
- * `storage` under the Image type, and the key it hands back is put to the room's
- * `…/image` route as `imageName`. In game the only way to set this is to take a photo in
+ * Two steps, like the avatar: the bytes go to `api` as a saved image typed RoomThumbnail
+ * (see `uploadRoomImage`), and the key it hands back is put to the room's `…/image` route
+ * as `imageName`. In game the only way to set this is to take a photo in
  * the room, so this is how an owner gets a picture they made elsewhere onto the room.
  *
  * There is no submit step because there is no publish step: the image is live the moment
@@ -6516,7 +6535,7 @@ function RoomImageUpload({
 				onFile={(file) =>
 					void run(async () => {
 						requireImage(file)
-						const imageName = await uploadToStorage(file, FILE_TYPE_IMAGE)
+						const imageName = await uploadRoomImage(file)
 						await setRoomImage(roomId, imageName)
 						onImageChange(imageName)
 						return 'Image replaced — it shows in game now.'

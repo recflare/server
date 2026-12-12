@@ -15,8 +15,14 @@ export type Env = SharedHonoEnv & {
 	 * for local dev and tests.
 	 */
 	DOMAIN: string
-	/** Maximum accepted size of each API-owned image upload, in bytes. */
-	RECFLARE_MAX_API_UPLOAD_BYTES?: string
+	/**
+	 * Maximum accepted size of each API-owned image upload, in bytes —
+	 * `RECFLARE_MAX_API_UPLOAD_BYTES` in the root `.env`, which reaches a worker with the
+	 * prefix stripped like every other knob. (It was once read under the prefixed name,
+	 * which only `wrangler.jsonc` ever set: the operator's value arrived and was ignored.)
+	 * `storage` reads the same var for its own Image uploads.
+	 */
+	MAX_API_UPLOAD_BYTES?: string
 	/**
 	 * The client builds `/api/versioncheck/v4` answers "current" for, as a comma-separated
 	 * list of builds (`20230414,20250718`), or `off` for none. Unset means the default

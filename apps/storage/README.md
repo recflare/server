@@ -24,6 +24,19 @@ pnpm turbo deploy
 
 ## Studio uploads
 
+Studio uploads need Studio access: a token carrying `betastudio`, which `auth` stamps
+for an account holding that role or a Discord role named in `RECFLARE_STUDIO_ROLLOUT`.
+That covers `POST /upload/unityassets` and the Studio types on `POST /upload`
+(RoomUnityAsset 9, UnityAsset 10, Avatar 13, AvatarUnityAsset 14); anyone else gets a 403. Staff
+roles do not imply it.
+
+An Image (FileType 3) on `POST /upload` — the website's picture upload — is also held to
+`RECFLARE_MAX_API_UPLOAD_BYTES`, the image limit `api` enforces on game photos, and gets a
+413 above it (never above `RECFLARE_MAX_UPLOAD_BYTES`; staff are exempt, as from that one).
+
+A caller a ban reaches — its own, or by the evasion matching `BAN_EVASION_MATCH` leaves
+on — is refused every upload on both routes with a 403, before the body is read.
+
 `POST /upload/unityassets` accepts authenticated repeated multipart file parts,
 including the gzip-compressed multipart requests sent by Studio. It returns one
 `{ Filename, Hash }` per part in request order. `Hash` is base64 SHA-256;

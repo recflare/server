@@ -5984,8 +5984,8 @@ describe('custom avatar items', () => {
 	})
 
 	test('POST rejects either oversized file before writing anything to R2', async () => {
-		const previous = env.RECFLARE_MAX_API_UPLOAD_BYTES
-		env.RECFLARE_MAX_API_UPLOAD_BYTES = '3'
+		const previous = env.MAX_API_UPLOAD_BYTES
+		env.MAX_API_UPLOAD_BYTES = '3'
 		try {
 			const objectsBefore = (await env.IMAGES.list({ prefix: 'avatar-item/' })).objects.length
 			const upload = async (thumbnail: Uint8Array, design: Uint8Array) => {
@@ -6026,7 +6026,7 @@ describe('custom avatar items', () => {
 				objectsBefore
 			)
 		} finally {
-			env.RECFLARE_MAX_API_UPLOAD_BYTES = previous
+			env.MAX_API_UPLOAD_BYTES = previous
 		}
 	})
 
@@ -8890,8 +8890,8 @@ describe('images', () => {
 	})
 
 	test('POST /api/images/v4/uploadsaved rejects an oversized image before storing it', async () => {
-		const previous = env.RECFLARE_MAX_API_UPLOAD_BYTES
-		env.RECFLARE_MAX_API_UPLOAD_BYTES = '3'
+		const previous = env.MAX_API_UPLOAD_BYTES
+		env.MAX_API_UPLOAD_BYTES = '3'
 		try {
 			const objectsBefore = (await env.IMAGES.list()).objects.length
 			const fd = new FormData()
@@ -8905,7 +8905,7 @@ describe('images', () => {
 			expect(await res.json()).toEqual({ error: 'image exceeds the 3-byte upload limit' })
 			expect((await env.IMAGES.list()).objects).toHaveLength(objectsBefore)
 		} finally {
-			env.RECFLARE_MAX_API_UPLOAD_BYTES = previous
+			env.MAX_API_UPLOAD_BYTES = previous
 		}
 	})
 
