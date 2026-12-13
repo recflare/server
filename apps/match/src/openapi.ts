@@ -59,6 +59,20 @@ export const UNAUTHORIZED_RESPONSE = { description: 'Missing or invalid bearer t
 /** Bearer-JWT security requirement, for the auth-gated routes. */
 export const AUTHED = [{ bearerAuth: [] }]
 
+/** `PUT /player/nowplaying` — the song the player just started, in seconds. */
+export const NowPlayingRequest = z.object({
+	title: z.string(),
+	position: z.number(),
+	duration: z.number(),
+})
+
+/** `GET /player/{accountId}/nowplaying` — a friend's song and how far into it they are. */
+export const NowPlayingDto = z.object({
+	title: z.string(),
+	position: z.number().int(),
+	duration: z.number().int(),
+})
+
 /**
  * RoomInstanceType enum, by value. `Dormroom` instances are private; `Public` are the
  * shared, joinable ones matchmaking reuses.

@@ -6,6 +6,7 @@ import {
 	Accessibility,
 	areFriends,
 	canManageRoom,
+	clearNowPlaying,
 	ClubMembershipType,
 	countOnlinePlayers,
 	createRoomInstance,
@@ -26,6 +27,7 @@ import {
 	getJoinableInstance,
 	getLatestRoomInviteBetween,
 	getMostActiveClubhouses,
+	getNowPlaying,
 	getPlayerDormRoom,
 	getPlayerIdsInRoom,
 	getPlayerRoomFlags,
@@ -60,11 +62,13 @@ import {
 	rolloutGameBuilds,
 	RoomInstanceType,
 	roomRoles,
+	setNowPlaying,
 	setPresence,
 	setRoomInstanceInProgress,
 	setRoomInstanceMatchmakingPolicy,
 	setRoomInstancePrivate,
 	subRoomDataBlob,
+	takeRateLimit,
 	withDatabase,
 	writeAuditLog,
 } from '@repo/domain'
@@ -100,6 +104,7 @@ import {
 	stopEventBroadcast,
 	toEventNotification,
 } from '../../api/src/events-db'
+import { censorSwears, removeUnrenderableText } from '../../api/src/sanitize'
 // Value import of the notify worker's NotificationType enum (its bundle has no runtime
 // deps), so /invite sends a typed MessageReceived frame instead of a magic number.
 import { NotificationType } from '../../notify/src/notification-types'
@@ -129,6 +134,8 @@ import {
 	MatchmakeV2Response,
 	MatchPolicyRequest,
 	NotifyDisconnectRequest,
+	NowPlayingDto,
+	NowPlayingRequest,
 	PlayerDto,
 	QosRegion,
 	RoomInstanceDto,
@@ -425,6 +432,22 @@ function playerPayload(
  */
 async function authedId(c: Context<App>): Promise<number | null> {
 	return validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
+}
+
+const MAX_SONG_TITLE = 100
+const MAX_SONG_SECONDS = 6 * 60 * 60
+const NOW_PLAYING_PER_MINUTE = 30
+
+/**
+ * A shared song title as it is safe to show on someone else's screen: the client renders
+ * rich text, so angle brackets go; control characters and unrenderable ones too; then
+ * length-limited and profanity-masked. It is usually a file name, so anything can be in it.
+ */
+function songTitle(raw: string): string {
+	const plain = removeUnrenderableText(raw)
+		.replace(/[<>\p{Cc}]/gu, '')
+		.trim()
+	return censorSwears([...plain].slice(0, MAX_SONG_TITLE).join(''))
 }
 
 /** Results.Unauthorized() equivalent — 401 with empty body. */
@@ -2721,6 +2744,100 @@ const app = new Hono<App>()
 				}
 			}
 			return c.body(null, 200)
+		}
+	)
+
+	// The song a player is listening to in the patched client's music player. The client
+	// puts it on each new song (or seek) and deletes it on pause, stop, or when the player
+	// turns sharing off; a friend's profile reads it. Never shown to non-friends.
+	.put(
+		'/player/nowplaying',
+		describeRoute({
+			tags: ['Presence'],
+			summary: 'Share the song you are listening to',
+			description: [
+				'Stores the caller’s current song for their friends. `position` and `duration` are in',
+				'seconds. The title is length-limited, stripped of markup and profanity-masked. The',
+				'entry lapses on its own shortly after the song would have ended.',
+			].join(' '),
+			security: AUTHED,
+			requestBody: jsonBody(NowPlayingRequest, 'The song'),
+			responses: {
+				200: EMPTY_OK,
+				400: { description: 'Missing title, or times out of range' },
+				401: UNAUTHORIZED_RESPONSE,
+				429: { description: 'Too many updates' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const body = NowPlayingRequest.safeParse(await c.req.json().catch(() => null))
+			if (!body.success) return c.body(null, 400)
+			const title = songTitle(body.data.title)
+			const duration = Math.floor(body.data.duration)
+			const position = Math.floor(body.data.position)
+			if (!title || duration < 1 || duration > MAX_SONG_SECONDS || position < 0) {
+				return c.body(null, 400)
+			}
+			const limit = await takeRateLimit(c.env.DB, `nowplaying:${id}`, NOW_PLAYING_PER_MINUTE, 60)
+			if (!limit.allowed) {
+				c.header('Retry-After', String(limit.retryAfter))
+				return c.body(null, 429)
+			}
+			await setNowPlaying(c.env.DB, id, {
+				title,
+				duration,
+				position: Math.min(position, duration),
+			})
+			return c.body(null, 200)
+		}
+	)
+	.delete(
+		'/player/nowplaying',
+		describeRoute({
+			tags: ['Presence'],
+			summary: 'Stop sharing your song',
+			security: AUTHED,
+			responses: { 200: EMPTY_OK, 401: UNAUTHORIZED_RESPONSE },
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			await clearNowPlaying(c.env.DB, id)
+			return c.body(null, 200)
+		}
+	)
+	.get(
+		'/player/:accountId{[0-9]+}/nowplaying',
+		describeRoute({
+			tags: ['Presence'],
+			summary: 'What a friend is listening to',
+			description: [
+				'FRIENDS ONLY (or yourself). Answers 204 when there is nothing to show — no song, the',
+				'song is over, the player is offline, or the caller is not their friend — so a',
+				'non-friend learns nothing.',
+			].join(' '),
+			security: AUTHED,
+			responses: {
+				200: json(NowPlayingDto, 'The song and how far into it they are'),
+				204: { description: 'Nothing to show' },
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const targetId = Number(c.req.param('accountId'))
+			if (targetId !== id && !(await areFriends(c.env.DB, id, targetId))) {
+				return c.body(null, 204)
+			}
+			const [presence, song] = await Promise.all([
+				getPresence<RoomInstance>(c.env.DB, targetId),
+				getNowPlaying(c.env.DB, targetId),
+			])
+			if (!presence || !song) return c.body(null, 204)
+			return c.json(song)
 		}
 	)
 
