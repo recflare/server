@@ -23,6 +23,8 @@
 
 import { bindPlaceholders, chunkForBinds } from './d1-binds'
 
+import type { StoredSong } from './now-playing'
+
 /** Presence is kept this long (s) after the last matchmake/heartbeat refresh. */
 export const PRESENCE_TTL_SECONDS = 900
 
@@ -223,6 +225,8 @@ export interface PresenceInput<TRoomInstance = unknown> {
 	 * matchmake supplies one.
 	 */
 	loginLock?: string
+	/** The song the player is sharing with friends, if any. */
+	nowPlaying?: StoredSong
 }
 
 /** A stored presence row — the input plus its absolute expiry (epoch seconds). */

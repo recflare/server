@@ -11,6 +11,7 @@ import {
 	countOnlinePlayers,
 	createRoomInstance,
 	createRoomInvite,
+	currentSong,
 	deleteEmptyRoomInstances,
 	deleteExpiredPresence,
 	deletePresence,
@@ -27,7 +28,6 @@ import {
 	getJoinableInstance,
 	getLatestRoomInviteBetween,
 	getMostActiveClubhouses,
-	getNowPlaying,
 	getPlayerDormRoom,
 	getPlayerIdsInRoom,
 	getPlayerRoomFlags,
@@ -134,7 +134,6 @@ import {
 	MatchmakeV2Response,
 	MatchPolicyRequest,
 	NotifyDisconnectRequest,
-	NowPlayingDto,
 	NowPlayingRequest,
 	PlayerDto,
 	QosRegion,
@@ -150,7 +149,7 @@ import {
 
 import type { Context } from 'hono'
 import type { DescribeRouteOptions } from 'hono-openapi'
-import type { Room, StoredPresence } from '@repo/domain'
+import type { Room, StoredPresence, StoredSong } from '@repo/domain'
 import type { App, Env } from './context'
 
 /**
@@ -404,9 +403,13 @@ const QOS_REGIONS = [
 function playerPayload(
 	playerId: number,
 	presence?: Presence | null,
-	callerVersion?: string | null
+	callerVersion?: string | null,
+	// Friends only: callers pass true when the viewer may see what this player is listening to.
+	withSong = false
 ) {
+	const song = withSong ? currentSong(presence?.nowPlaying) : null
 	return {
+		...(song ? { nowPlaying: song } : {}),
 		// The stored row is authoritative — for the caller it was just synced from their
 		// token. `callerVersion` only covers there being no row at all (the caller isn't in a
 		// room yet, or a batch-looked-up player is offline), where the alternative is
@@ -692,9 +695,12 @@ function presenceUpdateMessage(
 	playerId: number,
 	instance: RoomInstance | null,
 	appVersion?: string | null,
-	statusVisibility = 0
+	statusVisibility = 0,
+	nowPlaying?: StoredSong
 ) {
+	const song = instance ? currentSong(nowPlaying) : null
 	return {
+		...(song ? { nowPlaying: song } : {}),
 		playerId,
 		statusVisibility,
 		deviceClass: 0,
@@ -732,7 +738,8 @@ async function notifyFriendsPresence(env: Env, playerId: number): Promise<void> 
 				playerId,
 				presence?.roomInstance ?? null,
 				presence?.appVersion,
-				presence?.statusVisibility
+				presence?.statusVisibility,
+				presence?.nowPlaying
 			)
 		)
 	} catch (err) {
@@ -762,7 +769,8 @@ async function notifySelfPresence(env: Env, playerId: number): Promise<void> {
 					playerId,
 					instance,
 					presence?.appVersion,
-					presence?.statusVisibility
+					presence?.statusVisibility,
+					presence?.nowPlaying
 				),
 				roomInstance: instance,
 			}
@@ -889,6 +897,7 @@ async function enterRoom(c: Context<App>, id: number, roomInstance: RoomInstance
 		// Carry the session lock recorded at login forward, so matchmake doesn't wipe it
 		// and the heartbeat can keep verifying against it.
 		loginLock: prev?.loginLock,
+		nowPlaying: prev?.nowPlaying,
 	})
 
 	// Count the visit. Every matchmake route funnels through here with the instance the
@@ -1499,9 +1508,14 @@ async function batchPlayers(c: Context<App>) {
 				: []
 		})
 	)
+	// A shared song is for friends only; look them up only when somebody asked about is sharing.
+	const viewer = [...presences.values()].some((p) => p.nowPlaying) ? await authedId(c) : null
+	const friends = new Set(
+		viewer === null ? [] : [viewer, ...(await getFriendIds(c.env.DB, viewer))]
+	)
 	return c.json(
 		ids.map((playerId) => ({
-			...playerPayload(playerId, presences.get(playerId), version),
+			...playerPayload(playerId, presences.get(playerId), version, friends.has(playerId)),
 			...(flags.get(playerId) ?? NO_ROOM_FLAGS),
 		}))
 	)
@@ -2749,16 +2763,18 @@ const app = new Hono<App>()
 
 	// The song a player is listening to in the patched client's music player. The client
 	// puts it on each new song (or seek) and deletes it on pause, stop, or when the player
-	// turns sharing off; a friend's profile reads it. Never shown to non-friends.
+	// turns sharing off. It rides on presence, so friends read it from the presence payload
+	// (`nowPlaying`). Never shown to non-friends.
 	.put(
 		'/player/nowplaying',
 		describeRoute({
 			tags: ['Presence'],
 			summary: 'Share the song you are listening to',
 			description: [
-				'Stores the caller’s current song for their friends. `position` and `duration` are in',
-				'seconds. The title is length-limited, stripped of markup and profanity-masked. The',
-				'entry lapses on its own shortly after the song would have ended.',
+				'Stores the caller’s current song on their presence, where friends see it as',
+				'`nowPlaying`. `position` and `duration` are in seconds. The title is length-limited,',
+				'stripped of markup and profanity-masked. It lapses shortly after the song would have',
+				'ended. No-op when the caller has no live presence.',
 			].join(' '),
 			security: AUTHED,
 			requestBody: jsonBody(NowPlayingRequest, 'The song'),
@@ -2808,39 +2824,6 @@ const app = new Hono<App>()
 			return c.body(null, 200)
 		}
 	)
-	.get(
-		'/player/:accountId{[0-9]+}/nowplaying',
-		describeRoute({
-			tags: ['Presence'],
-			summary: 'What a friend is listening to',
-			description: [
-				'FRIENDS ONLY (or yourself). Answers 204 when there is nothing to show — no song, the',
-				'song is over, the player is offline, or the caller is not their friend — so a',
-				'non-friend learns nothing.',
-			].join(' '),
-			security: AUTHED,
-			responses: {
-				200: json(NowPlayingDto, 'The song and how far into it they are'),
-				204: { description: 'Nothing to show' },
-				401: UNAUTHORIZED_RESPONSE,
-			},
-		}),
-		async (c) => {
-			const id = await authedId(c)
-			if (id === null) return unauthorized(c)
-			const targetId = Number(c.req.param('accountId'))
-			if (targetId !== id && !(await areFriends(c.env.DB, id, targetId))) {
-				return c.body(null, 204)
-			}
-			const [presence, song] = await Promise.all([
-				getPresence<RoomInstance>(c.env.DB, targetId),
-				getNowPlaying(c.env.DB, targetId),
-			])
-			if (!presence || !song) return c.body(null, 204)
-			return c.json(song)
-		}
-	)
-
 	// The caller's "avoid juniors" preference. It's asked of this worker because it's a
 	// matchmaking question, but it isn't matchmaking state: the setting is written by the
 	// client through the `playersettings` worker, so this reads that worker's KV map
