@@ -140,6 +140,16 @@ wrangler secrets-store secret create <store-id> --name META_APP_SECRET --scopes 
 > with `wrangler secrets-store secret update` — no redeploy needed, the worker reads
 > the secret per request.
 
+`auth` also binds `STEAM_WEB_API_KEY`, a Steam Web API key (steamcommunity.com/dev/apikey).
+It asks Steam when a Steam account was made, so a new account can't be created from a
+Steam account younger than 30 days (`RECFLARE_MIN_PLATFORM_ACCOUNT_AGE_DAYS`). Same rule:
+it must exist for `auth` to deploy. Any value that isn't a 32-hex-digit key, such as
+`off`, leaves the Steam half of that check off. The Discord half needs no key.
+
+```bash
+wrangler secrets-store secret create <store-id> --name STEAM_WEB_API_KEY --scopes workers --remote
+```
+
 The `studio` worker binds one more, `CLOUD_BUILD_KEY`: the credential the Rec Room
 Studio cloud-building host ([recflare/cloud-building](https://github.com/recflare/cloud-building),
 its `STUDIO_WORKER_KEY`) presents to claim queued builds. Same rule — it must exist for
@@ -302,17 +312,19 @@ the same `.env` you already created. `.env.example` carries each one commented o
 its built-in default: copy the lines you want to change into your `.env`, uncomment them,
 edit the value, then re-deploy the worker that reads them.
 
-| `.env` variable                         | Read by   | Default    | What it does                                                   |
-| --------------------------------------- | --------- | ---------- | -------------------------------------------------------------- |
-| `RECFLARE_MAX_ACCOUNTS_PER_PLATFORM_ID` | `auth`    | `3`        | Accounts one Steam-verified identity may create. `0` disables. |
-| `RECFLARE_MAX_ACCOUNTS_PER_IP`          | `auth`    | `3`        | Accounts one signup IP may create. `0` disables.               |
-| `RECFLARE_STARTING_TOKENS`              | `econ`    | `10000`    | RecCenterTokens a new player is granted.                       |
-| `RECFLARE_MAX_UPLOAD_BYTES`             | `storage` | `67108864` | Maximum binary upload size; larger files receive HTTP 413.     |
-| `RECFLARE_ROOM_REDIRECTS`               | `match`   | unset      | Rooms to switch out on matchmake, e.g. `2=MyHub`.              |
-| `RECFLARE_PHOTON_REALTIME_APP_ID`       | `match`   | empty      | Your Photon Realtime app id. No app ships with recflare.       |
-| `RECFLARE_PHOTON_VOICE_APP_ID`          | `match`   | empty      | Your Photon Voice app id.                                      |
-| `RECFLARE_PHOTON_CHAT_APP_ID`           | `match`   | empty      | Your Photon Chat app id.                                       |
-| `RECFLARE_PHOTON_REGION`                | `match`   | `us`       | Photon region every session is pinned to.                      |
+| `.env` variable                          | Read by   | Default    | What it does                                                                 |
+| ---------------------------------------- | --------- | ---------- | ---------------------------------------------------------------------------- |
+| `RECFLARE_MAX_ACCOUNTS_PER_PLATFORM_ID`  | `auth`    | `3`        | Accounts one Steam-verified identity may create. `0` disables.               |
+| `RECFLARE_MAX_ACCOUNTS_PER_IP`           | `auth`    | `3`        | Accounts one signup IP may create. `0` disables.                             |
+| `RECFLARE_MIN_PLATFORM_ACCOUNT_AGE_DAYS` | `auth`    | `30`       | Minimum age of the Steam/Discord account behind a new account. `0` disables. |
+| `RECFLARE_STEAM_PRIVATE_PROFILE_SIGNUP`  | `auth`    | `off`      | Whether a private Steam profile (no visible age) may sign up.                |
+| `RECFLARE_STARTING_TOKENS`               | `econ`    | `10000`    | RecCenterTokens a new player is granted.                                     |
+| `RECFLARE_MAX_UPLOAD_BYTES`              | `storage` | `67108864` | Maximum binary upload size; larger files receive HTTP 413.                   |
+| `RECFLARE_ROOM_REDIRECTS`                | `match`   | unset      | Rooms to switch out on matchmake, e.g. `2=MyHub`.                            |
+| `RECFLARE_PHOTON_REALTIME_APP_ID`        | `match`   | empty      | Your Photon Realtime app id. No app ships with recflare.                     |
+| `RECFLARE_PHOTON_VOICE_APP_ID`           | `match`   | empty      | Your Photon Voice app id.                                                    |
+| `RECFLARE_PHOTON_CHAT_APP_ID`            | `match`   | empty      | Your Photon Chat app id.                                                     |
+| `RECFLARE_PHOTON_REGION`                 | `match`   | `us`       | Photon region every session is pinned to.                                    |
 
 Then deploy just the worker that reads it:
 

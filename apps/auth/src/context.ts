@@ -20,6 +20,27 @@ export type Env = SharedHonoEnv & {
 	// logins with a 500 rather than silently trusting the client's platform_id.
 	META_APP_SECRET: SecretsStoreSecret
 	/**
+	 * A Steam Web API key (steamcommunity.com/dev/apikey), from the same Secrets Store. Read
+	 * only by the account-age gate on Steam sign-ups (platform-age.ts), which asks
+	 * `GetPlayerSummaries` when the Steam account was made. The binding has to resolve for
+	 * the deploy, but anything that isn't a 32-hex-digit key (a placeholder) just leaves
+	 * the Steam half of that gate off.
+	 */
+	STEAM_WEB_API_KEY: SecretsStoreSecret
+	/**
+	 * How old, in days, the Steam or Discord account behind a NEW account has to be
+	 * (platform-age.ts). Unset is DEFAULT_MIN_PLATFORM_ACCOUNT_AGE_DAYS (30); 0 turns the
+	 * gate off. Sign-ins to existing accounts are never affected. Read through `intVar`.
+	 */
+	MIN_PLATFORM_ACCOUNT_AGE_DAYS?: string | number
+	/**
+	 * Whether a Steam sign-up is allowed when the profile is private (Steam then withholds
+	 * its creation date, so the age gate can't tell). Unset or `off` refuses it and tells
+	 * the player to make their profile public; `on` lets it through. Only a NEW account is
+	 * checked, so a player may go private again once theirs exists. Read through `flagVar`.
+	 */
+	STEAM_PRIVATE_PROFILE_SIGNUP?: string | number | boolean
+	/**
 	 * Cloudflare Email Sending (`send_email` in wrangler.jsonc). The one thing this worker
 	 * mails is the password-recovery code (`POST /account/recoverpassword`); `accounts` binds
 	 * the same for its email-change confirmation. The `from` address is `EMAIL_FROM` below
