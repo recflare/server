@@ -3294,6 +3294,18 @@ describe('identity_assertion grant', () => {
 		).resolves.toBe(1)
 	})
 
+	// The minimum-age gate (platform-age.ts): a Discord user made yesterday makes nothing.
+	test('refuses to create an account for a Discord user younger than 30 days', async () => {
+		const yesterday = BigInt(Date.now() - 86_400_000) - 1420070400000n
+		const discordId = ((yesterday << 22n) | 9405n).toString()
+		const res = await redeem(await assertionFor(discordId))
+		expect(res.status).toBe(400)
+		expect(res.json.error_description).toBe('Discord account is too new to create an account')
+		await expect(
+			countAccountsForPlatformIdentity(env.DB, PlatformType.Discord, discordId)
+		).resolves.toBe(0)
+	})
+
 	// The stretch of the feature: a Discord-made account has no password, and a password is
 	// what signs it into the game (a sideloaded Quest has no Meta nonce to offer). The
 	// website's password form posts with an EMPTY old password the first time.

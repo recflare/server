@@ -44,6 +44,14 @@
 			"binding": "META_APP_SECRET",
 			"store_id": "local",
 			"secret_name": "META_APP_SECRET"
+		},
+		// A Steam Web API key, for the account-age gate on Steam sign-ups (src/platform-age.ts).
+		// Must EXIST like the two above; a placeholder value leaves the Steam half of the gate
+		// off (Discord's is offline and needs nothing). See DEPLOYING.md.
+		{
+			"binding": "STEAM_WEB_API_KEY",
+			"store_id": "local",
+			"secret_name": "STEAM_WEB_API_KEY"
 		}
 	],
 	// Cloudflare Email Sending, for the password-recovery code (POST /account/recoverpassword).
