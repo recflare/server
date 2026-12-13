@@ -19,6 +19,7 @@ import {
 	getStoredRoomInstance,
 	modifySubRoom,
 	PRESENCE_SCHEMA_DDL,
+	RATE_LIMIT_SCHEMA_DDL,
 	recordRoomVisit,
 	ROOM_INSTANCE_SCHEMA_DDL,
 	ROOM_INVITE_SCHEMA_DDL,
@@ -5086,6 +5087,7 @@ describe('auth-gated endpoints', () => {
 			)
 		)
 		expect([...documented].sort()).toEqual([
+			'DELETE /player/nowplaying',
 			'GET /clubhousesearch/mostactivenow',
 			'GET /player',
 			'GET /player/avoidjuniors',
@@ -5122,6 +5124,7 @@ describe('auth-gated endpoints', () => {
 			'POST /tachyon/broadcast',
 			'PUT /player/avoidjuniors',
 			'PUT /player/gameserverregionpings',
+			'PUT /player/nowplaying',
 			'PUT /player/photonregionpings',
 			'PUT /player/statusvisibility',
 			'PUT /player/vrmovementmode',
@@ -5665,5 +5668,76 @@ describe('POST /room/:roomId/instances/clear', () => {
 		const res = await clear(CLEAR_UNPUBLISHED, await bearer('9799', undefined, ['developer']))
 		const body = (await res.json()) as { players: Array<{ playerId: number; errorCode?: number }> }
 		expect(body.players).toEqual([{ playerId: 9720, errorCode: 25 }])
+	})
+})
+
+describe('now playing', () => {
+	const me = 9700
+	const friend = 9701
+	const stranger = 9703 // only a pending request, so not a friend
+	const url = `${ORIGIN}/player/nowplaying`
+	const of = (id: number) => `${ORIGIN}/player?id=${id}`
+
+	beforeAll(async () => {
+		for (const stmt of RATE_LIMIT_SCHEMA_DDL) {
+			await env.DB.prepare(stmt).run()
+		}
+		await setPresence(env.DB, {
+			accountId: me,
+			roomInstance: null,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 0,
+			appVersion: GAME_VERSION,
+			platform: 0,
+		})
+	})
+
+	const share = async (body: unknown) =>
+		exports.default.fetch(url, {
+			method: 'PUT',
+			headers: { ...(await bearer(String(me))), 'Content-Type': 'application/json' },
+			body: JSON.stringify(body),
+		})
+	// What `as` sees of the sharer in the presence lookup.
+	const read = async (as: number) => {
+		const res = await exports.default.fetch(of(me), { headers: await bearer(String(as)) })
+		const [player] =
+			await res.json<[{ nowPlaying?: { title: string; position: number; duration: number } }]>()
+		return player.nowPlaying
+	}
+
+	test('a friend sees the song, a stranger does not', async () => {
+		expect(
+			(await share({ title: ' <b>Sport Funk</b> ', position: 72, duration: 165 })).status
+		).toBe(200)
+		const song = await read(friend)
+		expect(song?.title).toBe('bSport Funk/b')
+		expect(song?.duration).toBe(165)
+		expect(song?.position).toBeGreaterThanOrEqual(72)
+		expect(await read(stranger)).toBeUndefined()
+		const anonymous = await exports.default.fetch(of(me))
+		expect(await anonymous.text()).not.toContain('nowPlaying')
+	})
+
+	test('profanity is masked', async () => {
+		await share({ title: 'shit song', position: 0, duration: 100 })
+		expect((await read(friend))?.title).toBe('**** song')
+	})
+
+	test('bad input is refused', async () => {
+		expect((await share({ title: '', position: 0, duration: 100 })).status).toBe(400)
+		expect((await share({ title: 'x', position: 0, duration: 0 })).status).toBe(400)
+		expect((await share({ title: 'x' })).status).toBe(400)
+	})
+
+	test('deleting clears it', async () => {
+		await share({ title: 'x', position: 0, duration: 100 })
+		const res = await exports.default.fetch(url, {
+			method: 'DELETE',
+			headers: await bearer(String(me)),
+		})
+		expect(res.status).toBe(200)
+		expect(await read(friend)).toBeUndefined()
 	})
 })

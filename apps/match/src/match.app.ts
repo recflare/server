@@ -6,10 +6,12 @@ import {
 	Accessibility,
 	areFriends,
 	canManageRoom,
+	clearNowPlaying,
 	ClubMembershipType,
 	countOnlinePlayers,
 	createRoomInstance,
 	createRoomInvite,
+	currentSong,
 	deleteEmptyRoomInstances,
 	deleteExpiredPresence,
 	deletePresence,
@@ -60,11 +62,13 @@ import {
 	rolloutGameBuilds,
 	RoomInstanceType,
 	roomRoles,
+	setNowPlaying,
 	setPresence,
 	setRoomInstanceInProgress,
 	setRoomInstanceMatchmakingPolicy,
 	setRoomInstancePrivate,
 	subRoomDataBlob,
+	takeRateLimit,
 	withDatabase,
 	writeAuditLog,
 } from '@repo/domain'
@@ -100,6 +104,7 @@ import {
 	stopEventBroadcast,
 	toEventNotification,
 } from '../../api/src/events-db'
+import { censorSwears, removeUnrenderableText } from '../../api/src/sanitize'
 // Value import of the notify worker's NotificationType enum (its bundle has no runtime
 // deps), so /invite sends a typed MessageReceived frame instead of a magic number.
 import { NotificationType } from '../../notify/src/notification-types'
@@ -129,6 +134,7 @@ import {
 	MatchmakeV2Response,
 	MatchPolicyRequest,
 	NotifyDisconnectRequest,
+	NowPlayingRequest,
 	PlayerDto,
 	QosRegion,
 	RoomInstanceDto,
@@ -143,7 +149,7 @@ import {
 
 import type { Context } from 'hono'
 import type { DescribeRouteOptions } from 'hono-openapi'
-import type { Room, StoredPresence } from '@repo/domain'
+import type { Room, StoredPresence, StoredSong } from '@repo/domain'
 import type { App, Env } from './context'
 
 /**
@@ -397,9 +403,13 @@ const QOS_REGIONS = [
 function playerPayload(
 	playerId: number,
 	presence?: Presence | null,
-	callerVersion?: string | null
+	callerVersion?: string | null,
+	// Friends only: callers pass true when the viewer may see what this player is listening to.
+	withSong = false
 ) {
+	const song = withSong ? currentSong(presence?.nowPlaying) : null
 	return {
+		...(song ? { nowPlaying: song } : {}),
 		// The stored row is authoritative — for the caller it was just synced from their
 		// token. `callerVersion` only covers there being no row at all (the caller isn't in a
 		// room yet, or a batch-looked-up player is offline), where the alternative is
@@ -425,6 +435,22 @@ function playerPayload(
  */
 async function authedId(c: Context<App>): Promise<number | null> {
 	return validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
+}
+
+const MAX_SONG_TITLE = 100
+const MAX_SONG_SECONDS = 6 * 60 * 60
+const NOW_PLAYING_PER_MINUTE = 30
+
+/**
+ * A shared song title as it is safe to show on someone else's screen: the client renders
+ * rich text, so angle brackets go; control characters and unrenderable ones too; then
+ * length-limited and profanity-masked. It is usually a file name, so anything can be in it.
+ */
+function songTitle(raw: string): string {
+	const plain = removeUnrenderableText(raw)
+		.replace(/[<>\p{Cc}]/gu, '')
+		.trim()
+	return censorSwears([...plain].slice(0, MAX_SONG_TITLE).join(''))
 }
 
 /** Results.Unauthorized() equivalent — 401 with empty body. */
@@ -669,9 +695,12 @@ function presenceUpdateMessage(
 	playerId: number,
 	instance: RoomInstance | null,
 	appVersion?: string | null,
-	statusVisibility = 0
+	statusVisibility = 0,
+	nowPlaying?: StoredSong
 ) {
+	const song = instance ? currentSong(nowPlaying) : null
 	return {
+		...(song ? { nowPlaying: song } : {}),
 		playerId,
 		statusVisibility,
 		deviceClass: 0,
@@ -709,7 +738,8 @@ async function notifyFriendsPresence(env: Env, playerId: number): Promise<void> 
 				playerId,
 				presence?.roomInstance ?? null,
 				presence?.appVersion,
-				presence?.statusVisibility
+				presence?.statusVisibility,
+				presence?.nowPlaying
 			)
 		)
 	} catch (err) {
@@ -739,7 +769,8 @@ async function notifySelfPresence(env: Env, playerId: number): Promise<void> {
 					playerId,
 					instance,
 					presence?.appVersion,
-					presence?.statusVisibility
+					presence?.statusVisibility,
+					presence?.nowPlaying
 				),
 				roomInstance: instance,
 			}
@@ -866,6 +897,7 @@ async function enterRoom(c: Context<App>, id: number, roomInstance: RoomInstance
 		// Carry the session lock recorded at login forward, so matchmake doesn't wipe it
 		// and the heartbeat can keep verifying against it.
 		loginLock: prev?.loginLock,
+		nowPlaying: prev?.nowPlaying,
 	})
 
 	// Count the visit. Every matchmake route funnels through here with the instance the
@@ -1476,9 +1508,14 @@ async function batchPlayers(c: Context<App>) {
 				: []
 		})
 	)
+	// A shared song is for friends only; look them up only when somebody asked about is sharing.
+	const viewer = [...presences.values()].some((p) => p.nowPlaying) ? await authedId(c) : null
+	const friends = new Set(
+		viewer === null ? [] : [viewer, ...(await getFriendIds(c.env.DB, viewer))]
+	)
 	return c.json(
 		ids.map((playerId) => ({
-			...playerPayload(playerId, presences.get(playerId), version),
+			...playerPayload(playerId, presences.get(playerId), version, friends.has(playerId)),
 			...(flags.get(playerId) ?? NO_ROOM_FLAGS),
 		}))
 	)
@@ -2724,6 +2761,69 @@ const app = new Hono<App>()
 		}
 	)
 
+	// The song a player is listening to in the patched client's music player. The client
+	// puts it on each new song (or seek) and deletes it on pause, stop, or when the player
+	// turns sharing off. It rides on presence, so friends read it from the presence payload
+	// (`nowPlaying`). Never shown to non-friends.
+	.put(
+		'/player/nowplaying',
+		describeRoute({
+			tags: ['Presence'],
+			summary: 'Share the song you are listening to',
+			description: [
+				'Stores the caller’s current song on their presence, where friends see it as',
+				'`nowPlaying`. `position` and `duration` are in seconds. The title is length-limited,',
+				'stripped of markup and profanity-masked. It lapses shortly after the song would have',
+				'ended. No-op when the caller has no live presence.',
+			].join(' '),
+			security: AUTHED,
+			requestBody: jsonBody(NowPlayingRequest, 'The song'),
+			responses: {
+				200: EMPTY_OK,
+				400: { description: 'Missing title, or times out of range' },
+				401: UNAUTHORIZED_RESPONSE,
+				429: { description: 'Too many updates' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const body = NowPlayingRequest.safeParse(await c.req.json().catch(() => null))
+			if (!body.success) return c.body(null, 400)
+			const title = songTitle(body.data.title)
+			const duration = Math.floor(body.data.duration)
+			const position = Math.floor(body.data.position)
+			if (!title || duration < 1 || duration > MAX_SONG_SECONDS || position < 0) {
+				return c.body(null, 400)
+			}
+			const limit = await takeRateLimit(c.env.DB, `nowplaying:${id}`, NOW_PLAYING_PER_MINUTE, 60)
+			if (!limit.allowed) {
+				c.header('Retry-After', String(limit.retryAfter))
+				return c.body(null, 429)
+			}
+			await setNowPlaying(c.env.DB, id, {
+				title,
+				duration,
+				position: Math.min(position, duration),
+			})
+			return c.body(null, 200)
+		}
+	)
+	.delete(
+		'/player/nowplaying',
+		describeRoute({
+			tags: ['Presence'],
+			summary: 'Stop sharing your song',
+			security: AUTHED,
+			responses: { 200: EMPTY_OK, 401: UNAUTHORIZED_RESPONSE },
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			await clearNowPlaying(c.env.DB, id)
+			return c.body(null, 200)
+		}
+	)
 	// The caller's "avoid juniors" preference. It's asked of this worker because it's a
 	// matchmaking question, but it isn't matchmaking state: the setting is written by the
 	// client through the `playersettings` worker, so this reads that worker's KV map
