@@ -107,7 +107,7 @@ import {
 	grantDiscordRoleGifts,
 	parseRoleTokens,
 } from '../../discord-role-gift'
-import { scheduled } from '../../econ.app'
+import { DISCORD_ROLE_GIFT_CRON, scheduled } from '../../econ.app'
 import { EQUIPMENT_SCHEMA_DDL, grantEquipment } from '../../equipment-db'
 import {
 	grantCustomAvatarItem,
@@ -10682,10 +10682,33 @@ describe('discord role gift', () => {
 	test('runs from the scheduled handler and stays off without the var', async () => {
 		await onlyDiscordLinks([[9301, '900000000000000301', [ROLE_A]]])
 		const ctx = createExecutionContext()
-		await scheduled(createScheduledController(), env, ctx)
+		await scheduled(createScheduledController({ cron: DISCORD_ROLE_GIFT_CRON }), env, ctx)
 		await waitOnExecutionContext(ctx)
 		expect(await tokens(9301)).toBe(DEFAULT_STARTING_TOKENS)
 		expect(await getPendingGifts(env.DB, 9301)).toEqual([])
+	})
+
+	// The handler runs for EVERY trigger in wrangler.jsonc, and the gift keeps no ledger, so it
+	// must pay only on its own cron. An every-minute trigger added for something else once paid
+	// every supporter seven times in seven minutes.
+	test('pays only when its own cron fires, never on another trigger', async () => {
+		await onlyDiscordLinks([[9302, '900000000000000302', [ROLE_A]]])
+		await drainFrames()
+		const mapped = { ...env, DISCORD_ROLE_TOKENS: MAP }
+		const fire = async (cron: string) => {
+			const ctx = createExecutionContext()
+			await scheduled(createScheduledController({ cron }), mapped, ctx)
+			await waitOnExecutionContext(ctx)
+		}
+
+		for (const other of ['* * * * *', '0 5 * * *', '']) await fire(other)
+		expect(await tokens(9302)).toBe(DEFAULT_STARTING_TOKENS)
+		expect(await getPendingGifts(env.DB, 9302)).toEqual([])
+		expect(await drainFrames()).toEqual([])
+
+		await fire(DISCORD_ROLE_GIFT_CRON)
+		expect(await tokens(9302)).toBe(DEFAULT_STARTING_TOKENS + 2500)
+		expect(await getPendingGifts(env.DB, 9302)).toHaveLength(1)
 	})
 
 	test('boxes each holder of a mapped role its best role’s tokens, one box per account', async () => {

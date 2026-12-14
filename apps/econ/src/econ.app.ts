@@ -9428,12 +9428,34 @@ app.get(
 
 export { app }
 
-// The cron (wrangler.jsonc `triggers`, which sets how often): box every Discord supporter
-// the tokens their role is mapped to in DISCORD_ROLE_TOKENS. A no-op, logged once, until the
-// operator maps a role — see discord-role-gift.ts. The signup grant is seeded before the credit,
-// as every other faucet here does, so it reads the same knob.
-export const scheduled: ExportedHandlerScheduledHandler<Env> = (_controller, env, ctx) => {
-	ctx.waitUntil(grantDiscordRoleGifts(env, intVar(env.STARTING_TOKENS, DEFAULT_STARTING_TOKENS)))
+/**
+ * The cron that pays the Discord supporter gift. `triggers.crons` in wrangler.jsonc must list
+ * this EXACT string: changing the cadence means changing both.
+ *
+ * Cloudflare runs ONE `scheduled` handler for every trigger and passes the one that fired as
+ * `controller.cron`. The gift keeps no ledger (each run pays everyone again), so this handler
+ * must check which cron fired. It used not to, and on 2026-12-14 an every-minute trigger
+ * added for something else paid every supporter seven times in seven minutes.
+ */
+export const DISCORD_ROLE_GIFT_CRON = '0 5 * * 1'
+
+// Runs the job for the cron that fired: box every Discord supporter the tokens their role is
+// mapped to in DISCORD_ROLE_TOKENS (a no-op, logged once, until the operator maps a role — see
+// discord-role-gift.ts). The signup grant is seeded before the credit, as every other faucet
+// here does, so it reads the same knob. Any other cron is logged and ignored, never treated as
+// the gift's. Logs via `console`: a cron has no request for the tagged logger to tag.
+export const scheduled: ExportedHandlerScheduledHandler<Env> = (controller, env, ctx) => {
+	switch (controller.cron) {
+		case DISCORD_ROLE_GIFT_CRON:
+			ctx.waitUntil(
+				grantDiscordRoleGifts(env, intVar(env.STARTING_TOKENS, DEFAULT_STARTING_TOKENS))
+			)
+			return
+		default:
+			console.error(
+				`scheduled: no job for cron "${controller.cron}"; ignored. Add a case for it in econ.app.ts.`
+			)
+	}
 }
 
 // A Worker only runs `scheduled` when it's on the default export, so econ takes the object
