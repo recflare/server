@@ -10,6 +10,8 @@ import { beforeAll, describe, expect, test } from 'vitest'
 
 import {
 	ACCOUNT_IP_SCHEMA_DDL,
+	addWebScreenAccount,
+	addWebSite,
 	AUDIT_LOG_SCHEMA_DDL,
 	countPlayersInInstance,
 	createRoomInstance,
@@ -17,17 +19,22 @@ import {
 	GAME_VERSION,
 	getRoomInstance,
 	getStoredRoomInstance,
+	listWebScreenFlags,
 	modifySubRoom,
 	PRESENCE_SCHEMA_DDL,
 	RATE_LIMIT_SCHEMA_DDL,
 	recordRoomVisit,
+	removeWebSite,
+	ROLE_SCHEMA_DDL,
 	ROOM_INSTANCE_SCHEMA_DDL,
 	ROOM_INVITE_SCHEMA_DDL,
 	ROOM_SCHEMA_DDL,
 	seedRoomWithSubRooms,
 	setPresence,
+	setRole,
 	STAT_SCHEMA_DDL,
 	SUBROOM_SCHEMA_DDL,
+	WEB_SCREEN_SCHEMA_DDL,
 } from '@repo/domain'
 
 import { SCHEMA_DDL as CUSTOM_AVATAR_ITEM_SCHEMA_DDL } from '../../../../api/src/custom-avatar-items-db'
@@ -181,6 +188,8 @@ beforeAll(async () => {
 	for (const stmt of ROOM_INSTANCE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Presence table (owned by the rooms worker) — written/read by matchmake + heartbeat.
 	for (const stmt of PRESENCE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of WEB_SCREEN_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of ROLE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Room invites (owned by this worker) — POST /invite mints a row per invite.
 	for (const stmt of ROOM_INVITE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Stats (owned by this worker) — the presence cron samples the online count into it.
@@ -1418,7 +1427,10 @@ describe('public endpoints', () => {
 			eventId: 12,
 			canBroadcast: false,
 		})
-		expect(await tachyonEvent(`instance=${instance}`)).toEqual({ eventId: 12, canBroadcast: false })
+		expect(await tachyonEvent(`instance=${instance}`)).toEqual({
+			eventId: 12,
+			canBroadcast: false,
+		})
 		// Event 9 is single-instance and long over: its instance still names it.
 		expect(await tachyonEvent(`instance=${ended.roomInstance.roomInstanceId}&account=300`)).toEqual(
 			{ eventId: 9, canBroadcast: false }
@@ -1706,7 +1718,9 @@ describe('public endpoints', () => {
 	})
 
 	test('PUT /player/photonregionpings returns 200', async () => {
-		const res = await exports.default.fetch(`${ORIGIN}/player/photonregionpings`, { method: 'PUT' })
+		const res = await exports.default.fetch(`${ORIGIN}/player/photonregionpings`, {
+			method: 'PUT',
+		})
 		expect(res.status).toBe(200)
 	})
 
@@ -4286,7 +4300,10 @@ describe('auth-gated endpoints', () => {
 					headers: { ...(await bearer(sub)), 'Content-Type': 'application/json' },
 					body: JSON.stringify({ JoinMode: 0 }),
 				})
-			).json()) as { ErrorCode: number; RoomInstance: { RoomId: number; SubRoomId: number } | null }
+			).json()) as {
+				ErrorCode: number
+				RoomInstance: { RoomId: number; SubRoomId: number } | null
+			}
 
 		await env.DB.prepare(
 			`INSERT INTO room_invite (from_player_id, to_player_id, room_id, created_at)
@@ -5098,6 +5115,7 @@ describe('auth-gated endpoints', () => {
 			'GET /rooms/requiring/rrplus',
 			'GET /tachyon',
 			'GET /tachyon/event',
+			'GET /webscreen/{id}',
 			'POST /invite',
 			'POST /matchmake/club/{clubId}',
 			'POST /matchmake/dorm',
@@ -5122,6 +5140,7 @@ describe('auth-gated endpoints', () => {
 			'POST /roominstance/{id}/markprivate',
 			'POST /roominstance/{id}/reportjoinresult',
 			'POST /tachyon/broadcast',
+			'POST /webscreen',
 			'PUT /player/avoidjuniors',
 			'PUT /player/gameserverregionpings',
 			'PUT /player/nowplaying',
@@ -5294,7 +5313,9 @@ describe('account bans', () => {
 	// Filing the report doesn't touch the reporter, so they still play.
 	test('the reporter is not banned by the report they filed', async () => {
 		await banAccount(6006)
-		const body = (await (await matchmake('/matchmake/room/2', '1')).json()) as { errorCode: number }
+		const body = (await (await matchmake('/matchmake/room/2', '1')).json()) as {
+			errorCode: number
+		}
 		expect(body.errorCode).toBe(0)
 	})
 
@@ -5739,5 +5760,77 @@ describe('now playing', () => {
 		})
 		expect(res.status).toBe(200)
 		expect(await read(friend)).toBeUndefined()
+	})
+})
+
+describe('in-game Browser', () => {
+	const dev = 9800
+	const viewer = 9801
+	const unlisted = 9802 // a developer who is not on the Browser account list
+	const player = 9803 // on the list, but not a developer
+	const url = `${ORIGIN}/webscreen`
+	const inRoom = (accountId: number, roomId: number) =>
+		setPresence(env.DB, {
+			accountId,
+			roomInstance: { roomId },
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 0,
+			appVersion: GAME_VERSION,
+			platform: 0,
+		})
+	const register = async (as: number, page: string) =>
+		exports.default.fetch(url, {
+			method: 'POST',
+			headers: { ...(await bearer(String(as))), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ url: page }),
+		})
+	const view = async (as: number, id: string) =>
+		exports.default.fetch(`${url}/${id}`, { headers: await bearer(String(as)) })
+
+	beforeAll(async () => {
+		for (const stmt of RATE_LIMIT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+		await setRole(env.DB, dev, 'developer', true)
+		await setRole(env.DB, unlisted, 'developer', true)
+		await addWebScreenAccount(env.DB, dev, dev)
+		await addWebScreenAccount(env.DB, player, dev)
+		await addWebSite(env.DB, 'example.com', dev)
+		for (const id of [dev, viewer, unlisted, player]) await inRoom(id, 55)
+	})
+
+	test('only a listed developer can register, and refusals are flagged', async () => {
+		// A token claiming the role is not enough: the role table and the list decide.
+		for (const id of [viewer, unlisted, player]) {
+			expect((await register(id, 'https://example.com/')).status).toBe(403)
+		}
+		const flagged = (await listWebScreenFlags(env.DB)).map((f) => f.accountId).sort()
+		expect(flagged).toEqual([viewer, unlisted, player].sort())
+	})
+
+	test('only listed public sites', async () => {
+		for (const page of ['https://other.com/', 'https://example.com.evil.net/']) {
+			expect((await register(dev, page)).status).toBe(403)
+		}
+		for (const page of ['file:///c:/x', 'http://127.0.0.1/', 'http://localhost/']) {
+			expect((await register(dev, page)).status).toBe(400)
+		}
+	})
+
+	test('players in the room see it, until the role, site or room no longer match', async () => {
+		const res = await register(dev, 'www.example.com/page')
+		expect(res.status).toBe(200)
+		const { id } = await res.json<{ id: string }>()
+		expect(await (await view(viewer, id)).json()).toEqual({
+			url: 'https://www.example.com/page',
+			sites: ['example.com'],
+		})
+		await inRoom(viewer, 56)
+		expect((await view(viewer, id)).status).toBe(404)
+		await inRoom(viewer, 55)
+		await removeWebSite(env.DB, 'example.com')
+		expect((await view(viewer, id)).status).toBe(404)
+		await addWebSite(env.DB, 'example.com', dev)
+		await setRole(env.DB, dev, 'developer', false)
+		expect((await view(viewer, id)).status).toBe(404)
 	})
 })
