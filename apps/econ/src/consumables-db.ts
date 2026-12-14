@@ -11,8 +11,10 @@
  * its one id and created_at; the grouping stays for safety).
  *
  * This worker (`econ`) owns the table and its migration — see apps/econ/migrations/
- * 0005_consumable.sql and 0034_consumable_one_row.sql.
+ * 0005_consumable.sql, 0034_consumable_one_row.sql and 0036_consumable_unit_counts.sql.
  */
+
+import consumableDefinitions from '../static/consumables.json'
 
 /** Schema DDL (mirror of migrations 0005 and 0034) — also builds the table in tests. */
 export const CONSUMABLE_SCHEMA_DDL: string[] = [
@@ -47,17 +49,38 @@ export interface UnlockedConsumable {
 }
 
 /**
- * Grant `count` of a consumable to a player: added to the row they already hold for it, or
- * a new row if they hold none. One statement, so two grants racing cannot split the stack.
- * Returns the row's id — the consumable mapping id the client keys on, the same one every
- * grant of this item lands on — and its resulting count.
+ * How much ONE unit of a consumable puts in its row: the definition's `Count` in
+ * static/consumables.json (what `/api/consumables/v1/all` serves), in the item's own unit.
+ * Seconds for anything timed: a potion is 120 or 300, a TLA effect 30–600, a hair dye 259200
+ * (3 days). Film is 3 shots and a KO item 100. Food, grenades and a Room Boost are 1, which is
+ * also the answer for a desc the catalog doesn't list.
+ *
+ * The client METERS a running consumable out of this count. A ConsumableManager coroutine posts
+ * `consume { DeltaCount: 60 }` once a minute while it is active, and ends it (`Count is 0`) once
+ * the count is spent. So a potion granted 1 instead of 120 lasted one second.
+ */
+const UNIT_COUNT = new Map(
+	(consumableDefinitions as Array<{ ConsumableItemDesc: string; Count?: number }>)
+		.filter((d) => typeof d.Count === 'number' && d.Count > 1)
+		.map((d) => [d.ConsumableItemDesc, d.Count as number])
+)
+export const consumableUnitCount = (consumableItemDesc: string): number =>
+	UNIT_COUNT.get(consumableItemDesc) ?? 1
+
+/**
+ * Grant `units` of a consumable to a player: `units` × {@link consumableUnitCount} added to the
+ * row they already hold for it, or a new row if they hold none. One statement, so two grants
+ * racing cannot split the stack. Returns the row's id — the consumable mapping id the client
+ * keys on, the same one every grant of this item lands on — its resulting count, and how much
+ * this grant `added` to it (so the count before is `total - added`).
  */
 export async function grantConsumable(
 	db: D1Database,
 	accountId: number,
 	consumableItemDesc: string,
-	count: number
-): Promise<{ id: number; total: number }> {
+	units: number
+): Promise<{ id: number; total: number; added: number }> {
+	const added = units * consumableUnitCount(consumableItemDesc)
 	const row = await db
 		.prepare(
 			`INSERT INTO consumable (account_id, consumable_item_desc, count, created_at)
@@ -65,9 +88,9 @@ export async function grantConsumable(
 			 ON CONFLICT (account_id, consumable_item_desc) DO UPDATE SET count = count + excluded.count
 			 RETURNING id, count`
 		)
-		.bind(accountId, consumableItemDesc, count, new Date().toISOString())
+		.bind(accountId, consumableItemDesc, added, new Date().toISOString())
 		.first<{ id: number; count: number }>()
-	return { id: row?.id ?? 0, total: row?.count ?? 0 }
+	return { id: row?.id ?? 0, total: row?.count ?? 0, added }
 }
 
 /** The current count of one consumable row the account owns, or 0 when it is gone. */

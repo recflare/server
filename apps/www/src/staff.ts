@@ -79,7 +79,7 @@ import {
 	getCatalogItemById,
 	toCatalogSkin,
 } from '../../econ/src/catalog-db'
-import { grantConsumable } from '../../econ/src/consumables-db'
+import { consumableUnitCount, grantConsumable } from '../../econ/src/consumables-db'
 import { grantDiscordRoleGifts } from '../../econ/src/discord-role-gift'
 import { getEquipment, grantEquipment } from '../../econ/src/equipment-db'
 import { grantCustomAvatarItem, ownedCustomAvatarItemIds } from '../../econ/src/inventory-custom-db'
@@ -1774,7 +1774,8 @@ async function giftSkin(c: Context<App>, playerId: number, row: CatalogRow, mess
 async function giftConsumable(c: Context<App>, playerId: number, row: CatalogRow, message: string) {
 	const granted = await grantConsumable(c.env.DB, playerId, row.item_key, CONSUMABLE_GIFT_COUNT)
 	const mappingId = granted.id
-	const preExisting = granted.total - CONSUMABLE_GIFT_COUNT
+	// `added` is in the item's own unit (a potion's seconds), not CONSUMABLE_GIFT_COUNT units.
+	const preExisting = granted.total - granted.added
 	const content = staffGiftContent({
 		GiftContext: GIFT_CONTEXT_PURCHASED_GIFT_A,
 		ConsumableItemDesc: row.item_key,
@@ -1807,7 +1808,9 @@ async function giftConsumable(c: Context<App>, playerId: number, row: CatalogRow
 		consumableItemDesc: row.item_key,
 		name: row.friendly_name,
 		count: CONSUMABLE_GIFT_COUNT,
-		owned: preExisting + CONSUMABLE_GIFT_COUNT,
+		// Whole units held: the row is in the item's own unit (a potion's seconds), and a part
+		// used one still counts as one.
+		owned: Math.ceil(granted.total / consumableUnitCount(row.item_key)),
 		giftId: gift.id,
 	})
 }

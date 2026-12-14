@@ -30,4 +30,15 @@
   this call. That is read from the flag, NOT confirmed against a live client. Never `{}` or
   `[]`: `{}` deserializes to null on this build and throws Malformed Response. The route is
   a stub that always answers `null`.
+
+- A consumable row's `count` is in the ITEM'S OWN UNIT, never "purchases". One unit is the
+  definition's `Count` in `static/consumables.json` (`consumableUnitCount`): seconds for
+  anything timed (potion 120/300, TLA effect 30–600, 3-day hair dye 259200), 3 for film,
+  100 for a KO item, 1 for food, grenades and a Room Boost. The 2026 client METERS a running
+  consumable out of it: a `ConsumableManager` coroutine posts `consume { DeltaCount: 60 }` a
+  minute and ends the effect with `Count is 0` when it is spent. So every grant goes through
+  `grantConsumable` (units × that Count), and a pre-existing count is `total - added`.
+  Granting 1 per purchase made every potion last one second. There is NO server-side timer;
+  the `consume` that empties the row (delete + `ConsumableMappingRemoved`) is the potion's
+  correct end. Permanent hair dyes are avatar items (`AvatarItemDesc`), not consumables.
 </client-contract-notes>

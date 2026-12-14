@@ -85,6 +85,7 @@ import { claimChallengeGift, getChallengeStatuses, recordChallengeProgress } fro
 import { buildRotation, rotationMapId, withWeeklyGift } from './challenge-rotation'
 import {
 	consumableRowCount,
+	consumableUnitCount,
 	consumeConsumable,
 	getConsumables,
 	getOwnedConsumableDesc,
@@ -2186,7 +2187,8 @@ async function grantGiftDrop(
 		)
 		consumableMappingId = granted.id
 		consumableTotal = granted.total
-		consumablePreExisting = granted.total - consumableCount
+		// `added` is in the item's own unit (a potion's seconds), not `consumableCount` units.
+		consumablePreExisting = granted.total - granted.added
 	}
 	if (options.skipGiftBox === true) {
 		// No box means nothing will ever be opened to announce the consumable, so announce it
@@ -7311,11 +7313,13 @@ const app = new Hono<App>({ strict: false })
 				const drop = drops[index]!
 				const content = toGiftContent(drop, message, 1, 0, 0, id, 1300)
 				const createdAt = new Date().toISOString()
+				// One unit, in the item's own unit (a potion's seconds) — see consumableUnitCount.
+				const amount = consumableUnitCount(drop.ConsumableItemDesc)
 				statements.push(
 					c.env.DB.prepare(
-						`INSERT INTO consumable(account_id,consumable_item_desc,count,created_at) VALUES(?1,?2,1,?3)
-						 ON CONFLICT(account_id,consumable_item_desc) DO UPDATE SET count=count+1`
-					).bind(recipient, drop.ConsumableItemDesc, createdAt)
+						`INSERT INTO consumable(account_id,consumable_item_desc,count,created_at) VALUES(?1,?2,?4,?3)
+						 ON CONFLICT(account_id,consumable_item_desc) DO UPDATE SET count=count+excluded.count`
+					).bind(recipient, drop.ConsumableItemDesc, createdAt, amount)
 				)
 				// The mapping id is the recipient's one row for the item, looked up rather than
 				// `last_insert_rowid()`: an upsert that ADDED to an existing row inserted nothing.
@@ -7323,8 +7327,8 @@ const app = new Hono<App>({ strict: false })
 					c.env.DB.prepare(
 						`INSERT INTO received_gift(account_id,data,created_at)
 					 SELECT ?1,json_set(?2,'$.ConsumableMappingId',(SELECT id FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4),
-					 '$.ConsumablePreExistingCount',(SELECT COALESCE(SUM(count),0)-1 FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4)),?3 RETURNING id`
-					).bind(recipient, JSON.stringify(content), createdAt, drop.ConsumableItemDesc)
+					 '$.ConsumablePreExistingCount',(SELECT COALESCE(SUM(count),0)-?5 FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4)),?3 RETURNING id`
+					).bind(recipient, JSON.stringify(content), createdAt, drop.ConsumableItemDesc, amount)
 				)
 			}
 			let results: Array<D1Result<{ id: number }>>

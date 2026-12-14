@@ -100,7 +100,7 @@ import { CHALLENGE_GIFT_SCHEMA_DDL, CHALLENGE_STATUS_SCHEMA_DDL } from '../../ch
 // tests exercise whatever this week actually holds instead of ids from a rotation that has
 // since rolled over.
 import { buildRotation, rotationIndex, withWeeklyGift } from '../../challenge-rotation'
-import { CONSUMABLE_SCHEMA_DDL, grantConsumable } from '../../consumables-db'
+import { CONSUMABLE_SCHEMA_DDL, consumableUnitCount, grantConsumable } from '../../consumables-db'
 import {
 	DISCORD_ROLE_GIFT_MESSAGE,
 	grantDiscordRoleGift,
@@ -5915,12 +5915,47 @@ describe('econ endpoints', () => {
 		expect(after.results).toEqual(before.results)
 	})
 
+	// A consumable's count is in its own unit: a potion's is the SECONDS of effect, which the
+	// client meters out of it (`consume { DeltaCount: 60 }` a minute) and ends at zero. One unit
+	// is the catalog's `Count`; granting 1 instead of 120 made a potion last one second.
+	test('a grant adds units × the catalog Count, and a potion is metered down to its end', async () => {
+		const EGO_POTION = 'Tpxqe_lycUelySRHM8B0Vw' // consumables.json Count 120 (two minutes)
+		const ROOM_BOOST = 'wH7shWdU0E6xpw0d60ZdtA' // Count 1: spent one boost at a time
+		expect(consumableUnitCount(EGO_POTION)).toBe(120)
+		expect(consumableUnitCount(ROOM_BOOST)).toBe(1)
+		expect(consumableUnitCount('not-in-the-catalog')).toBe(1)
+
+		const first = await grantConsumable(env.DB, 7301, EGO_POTION, 1)
+		expect(first).toMatchObject({ total: 120, added: 120 })
+		const second = await grantConsumable(env.DB, 7301, EGO_POTION, 2)
+		expect(second).toEqual({ id: first.id, total: 360, added: 240 })
+
+		const meter = async () =>
+			exports.default.fetch(`${ORIGIN}/api/consumables/v1/consume`, {
+				method: 'POST',
+				headers: { ...(await bearer('7301')), 'Content-Type': 'application/json' },
+				body: JSON.stringify({ Id: first.id, DeltaCount: 60 }),
+			})
+		const count = async () =>
+			(
+				await env.DB.prepare('SELECT count FROM consumable WHERE id = ?1')
+					.bind(first.id)
+					.first<{ count: number }>()
+			)?.count ?? 0
+		// Six minutes of potion: five metered minutes leave one, the sixth spends it.
+		for (let i = 0; i < 5; i++) await meter()
+		expect(await count()).toBe(60)
+		await meter()
+		expect(await count()).toBe(0)
+	})
+
 	test('POST /api/consumables/v1/consume reduces the count and deletes the row at zero', async () => {
 		// Seed account 313 with Supreme Pizza twice (3, then 1): ONE row, the second grant
 		// added to the first — same id, count 4.
 		const seeded = await grantConsumable(env.DB, 313, 'Supreme Pizza', 3)
 		const added = await grantConsumable(env.DB, 313, 'Supreme Pizza', 1)
-		expect(added).toEqual({ id: seeded.id, total: 4 })
+		// Not in the catalog, so one unit is 1.
+		expect(added).toEqual({ id: seeded.id, total: 4, added: 1 })
 
 		type Group = { ConsumableItemDesc: string; Ids: number[]; Count: number }
 		const pizza = async (sub = '313'): Promise<Group | undefined> => {
@@ -11047,7 +11082,8 @@ describe('Friend-o-tron', () => {
 			).toEqual({
 				account_id: accountId,
 				consumable_item_desc: gift.ConsumableItemDesc,
-				count: 1,
+				// One unit in the item's own unit: an Ego Potion's is 120 seconds.
+				count: consumableUnitCount(gift.ConsumableItemDesc),
 			})
 			expect(frames.find((f) => f.accountId === accountId)).toMatchObject({
 				notificationType: NotificationType.GiftPackageReceivedImmediate,

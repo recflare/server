@@ -3422,9 +3422,11 @@ it('gifts a player a consumable in a gift box, and again', async () => {
 	}
 	expect(first).toMatchObject({ kind: 'consumable', name: 'Supreme Pizza', count: 1, owned: 1 })
 
+	// The row is in the item's own unit: this desc is a 120-second potion in consumables.json, so
+	// one gifted unit is 120 (the client meters a running potion out of it).
 	let owned = await getConsumables(env.DB, 8430)
 	expect(owned).toHaveLength(1)
-	expect(owned[0]).toMatchObject({ ConsumableItemDesc: '0DsHcPhR_Eybn53UxKJhJw', Count: 1 })
+	expect(owned[0]).toMatchObject({ ConsumableItemDesc: '0DsHcPhR_Eybn53UxKJhJw', Count: 120 })
 	let gifts = await getPendingGifts(env.DB, 8430)
 	expect(gifts).toHaveLength(1)
 	expect(gifts[0]).toMatchObject({
@@ -3467,12 +3469,14 @@ it('gifts a player a consumable in a gift box, and again', async () => {
 	expect(await res.json()).toMatchObject({ kind: 'consumable', owned: 2 })
 	owned = await getConsumables(env.DB, 8430)
 	expect(owned).toHaveLength(1)
-	expect(owned[0]).toMatchObject({ Count: 2 })
+	expect(owned[0]).toMatchObject({ Count: 240 })
 	expect(owned[0].Ids).toHaveLength(1)
 	gifts = await getPendingGifts(env.DB, 8430)
 	expect(new Set(gifts.map((g) => g.ConsumableMappingId))).toEqual(new Set(owned[0].Ids))
 	expect(gifts).toHaveLength(2)
-	expect(gifts.map((g) => g.ConsumablePreExistingCount ?? -1).sort((a, b) => a - b)).toEqual([0, 1])
+	expect(gifts.map((g) => g.ConsumablePreExistingCount ?? -1).sort((a, b) => a - b)).toEqual([
+		0, 120,
+	])
 	expect(gifts.map((g) => g.Message).sort()).toEqual(['A gift from the staff!', 'Seconds?'])
 
 	expect((await giftItem(8430, '0DsHcPhR_Eybn53UxKJhJw', 'x'.repeat(257))).status).toBe(400)
