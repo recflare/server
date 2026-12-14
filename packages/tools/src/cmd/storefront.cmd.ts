@@ -10,6 +10,8 @@ import {
 	isGoldSkin,
 	LEGACY_CLIENT_BUILD,
 	listingKind,
+	ROOM_BOOST_PRICES,
+	subscriberPriceFor,
 	UNLISTED_SKIN_ID_BASE,
 	UNLISTED_SKIN_RARITY,
 	unlistedSkinListing,
@@ -59,6 +61,8 @@ import type { StoreListing } from '../../../../apps/econ/src/catalog-load'
  *              PNG per item that this server does not have.
  *   gold       a skin whose name carries `(Gold)` sells at `GOLD_SKIN_PRICE`, 5,000,000 tokens,
  *              subscriber price the same: no discount, no sale.
+ *   boosts     the room boost bundles, which the dump lists unpriced, sell at the game's
+ *              announced token prices, `ROOM_BOOST_PRICES`, with the usual subscriber discount.
  *   context    a drop's `Context` is the dump's, untouched — including the -1 it carries on
  *              exactly 46 listings, the 22 permanent hair dyes and the 24 dice skins (the
  *              things the live game sells from a surface of its own rather than the store
@@ -136,6 +140,18 @@ const build = new Command('build')
 			item.SubscriberPrices = [priced]
 		}
 
+		// Room boost bundles at their announced prices — the dump lists them with none.
+		let boosts = 0
+		for (const item of items) {
+			const price = ROOM_BOOST_PRICES[item.PurchasableItemId]
+			if (price === undefined) continue
+			boosts++
+			item.Prices = [{ CurrencyType: 2, Price: price, StorefrontSaleData: null }]
+			item.SubscriberPrices = [
+				{ CurrencyType: 2, Price: subscriberPriceFor(price), StorefrontSaleData: null },
+			]
+		}
+
 		writeFileSync(
 			STOREFRONT_FILE,
 			`${JSON.stringify({ ...dump, StoreItems: items, NextUpdate: NEXT_UPDATE }, null, '\t')}\n`
@@ -158,7 +174,8 @@ const build = new Command('build')
 				`✓ ${STOREFRONT_FILE}: ${items.length} listings from ${STORE_DUMP} ` +
 					`(${repeats} repeated listing(s) dropped, ${sales} sale(s) removed) ` +
 					`+ ${added} skin(s) from ${SKINS} at rarity ${UNLISTED_SKIN_RARITY}, ` +
-					`${blanked} skin/consumable thumbnail(s) blanked, ${gold} gold skin(s) at ${GOLD_SKIN_PRICE}`
+					`${blanked} skin/consumable thumbnail(s) blanked, ${gold} gold skin(s) at ${GOLD_SKIN_PRICE}, ` +
+					`${boosts} room boost bundle(s) priced`
 			)
 		)
 		console.log(
@@ -182,7 +199,8 @@ sf3-2025.json is the real 2025 store — ${STORE_DUMP} — with its captured
 sale removed, repeated listings collapsed and a far-future NextUpdate, plus the equipment skins
 the store never listed (${SKINS}) as rarity-${UNLISTED_SKIN_RARITY} listings numbered from
 ${UNLISTED_SKIN_ID_BASE}; every skin's and consumable's ThumbnailImageName is ""; a "(Gold)"
-skin sells at ${GOLD_SKIN_PRICE} tokens with no discount. Ids, items and list prices are
+skin sells at ${GOLD_SKIN_PRICE} tokens with no discount; the room boost bundles sell at their
+announced token prices. Ids, items and list prices are
 otherwise the dump's. \`runx catalog
 load\` reads the file this writes and nothing else, so a listing's PurchasableItemId is its
 catalog_id.

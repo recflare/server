@@ -3461,15 +3461,16 @@ it('gifts a player a consumable in a gift box, and again', async () => {
 		},
 	])
 
-	// Again, by the store's id this time: a second instance, and the box knows they had one.
+	// Again, by the store's id this time: added to the same row, and the box knows they had one.
 	res = await giftItem(8430, '91010', 'Seconds?')
 	expect(res.status).toBe(200)
 	expect(await res.json()).toMatchObject({ kind: 'consumable', owned: 2 })
 	owned = await getConsumables(env.DB, 8430)
 	expect(owned).toHaveLength(1)
 	expect(owned[0]).toMatchObject({ Count: 2 })
-	expect(owned[0].Ids).toHaveLength(2)
+	expect(owned[0].Ids).toHaveLength(1)
 	gifts = await getPendingGifts(env.DB, 8430)
+	expect(new Set(gifts.map((g) => g.ConsumableMappingId))).toEqual(new Set(owned[0].Ids))
 	expect(gifts).toHaveLength(2)
 	expect(gifts.map((g) => g.ConsumablePreExistingCount ?? -1).sort((a, b) => a - b)).toEqual([0, 1])
 	expect(gifts.map((g) => g.Message).sort()).toEqual(['A gift from the staff!', 'Seconds?'])

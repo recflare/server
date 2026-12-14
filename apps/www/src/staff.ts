@@ -79,7 +79,7 @@ import {
 	getCatalogItemById,
 	toCatalogSkin,
 } from '../../econ/src/catalog-db'
-import { countConsumable, grantConsumable } from '../../econ/src/consumables-db'
+import { grantConsumable } from '../../econ/src/consumables-db'
 import { grantDiscordRoleGifts } from '../../econ/src/discord-role-gift'
 import { getEquipment, grantEquipment } from '../../econ/src/equipment-db'
 import { grantCustomAvatarItem, ownedCustomAvatarItemIds } from '../../econ/src/inventory-custom-db'
@@ -1765,15 +1765,16 @@ async function giftSkin(c: Context<App>, playerId: number, row: CatalogRow, mess
 }
 
 /**
- * One of a consumable: a fresh `consumable` row (they stack, so there is no "already owns"
- * refusal — a second gift is a second one), and a box naming it by `ConsumableItemDesc` with
+ * One of a consumable: added to the player's one `consumable` row for the item (they stack,
+ * so there is no "already owns" refusal — a second gift makes it two), and a box naming it by `ConsumableItemDesc` with
  * `AvatarItemType` NULL, as a skin's is. The box also carries the granted row's id and the
  * player's count BEFORE this one, which is what lets opening it fire an accurate
  * `ConsumableMappingAdded`.
  */
 async function giftConsumable(c: Context<App>, playerId: number, row: CatalogRow, message: string) {
-	const preExisting = await countConsumable(c.env.DB, playerId, row.item_key)
-	const mappingId = await grantConsumable(c.env.DB, playerId, row.item_key, CONSUMABLE_GIFT_COUNT)
+	const granted = await grantConsumable(c.env.DB, playerId, row.item_key, CONSUMABLE_GIFT_COUNT)
+	const mappingId = granted.id
+	const preExisting = granted.total - CONSUMABLE_GIFT_COUNT
 	const content = staffGiftContent({
 		GiftContext: GIFT_CONTEXT_PURCHASED_GIFT_A,
 		ConsumableItemDesc: row.item_key,

@@ -89,6 +89,8 @@ import {
 	collapseRepeatedListings,
 	GOLD_SKIN_PRICE,
 	isGoldSkin,
+	ROOM_BOOST_PRICES,
+	subscriberPriceFor,
 	UNLISTED_SKIN_ID_BASE,
 	UNLISTED_SKIN_RARITY,
 	unlistedSkinListing,
@@ -5362,6 +5364,84 @@ describe('econ endpoints', () => {
 		expect(((await legacy.json()) as { Success: boolean }).Success).toBe(false)
 	})
 
+	test('bulkpurchase of a consumable pack grants its ItemCount per copy', async () => {
+		// "Three Room Boost Bundle" is one listing whose drop holds 3 boosts (`ItemCount: 3`). Two
+		// of them in one line are six boosts, not two — it used to grant one per copy.
+		const bundle = storeListings.find((i) => i.PurchasableItemId === 32322)!
+		expect(bundle.GiftDrop.ItemCount).toBe(3)
+		const res = await exports.default.fetch(`${ORIGIN}/api/items/bulkpurchase`, {
+			method: 'POST',
+			headers: {
+				...((await bearer('4890', undefined, '20250718.01')) as Record<string, string>),
+				'Content-Type': 'application/json',
+			},
+			body: JSON.stringify({
+				PurchaseItemRequests: [
+					{
+						ItemPurchaseMethodId: { Type: 0, NumberId: 32322, Guid: null },
+						RequestedPrice: ROOM_BOOST_PRICES[32322],
+						Gift: null,
+						CouponConsumablePlayerMappingId: null,
+						DuplicateItemCount: 2,
+					},
+				],
+				StorefrontType: 3,
+				CurrencyType: 2,
+				BypassGiftPackages: false,
+				AllowPartialSuccess: true,
+				ShoppingBagId: null,
+			}),
+		})
+		const body = (await res.json()) as { Success: boolean; Value: { Balance: number } | null }
+		expect(body.Success).toBe(true)
+		expect(body.Value!.Balance).toBe(DEFAULT_STARTING_TOKENS - 2 * ROOM_BOOST_PRICES[32322]!)
+
+		const boosts = async () => {
+			const unlocked = await exports.default.fetch(`${ORIGIN}/api/consumables/v2/getUnlocked`, {
+				headers: await bearer('4890', undefined, '20250718.01'),
+			})
+			const owned = (await unlocked.json()) as Array<{
+				ConsumableItemDesc: string
+				Ids: number[]
+				Count: number
+			}>
+			return owned.filter((c) => c.ConsumableItemDesc === bundle.GiftDrop.ConsumableItemDesc)
+		}
+		const first = await boosts()
+		expect(first).toHaveLength(1)
+		expect(first[0]!.Count).toBe(6)
+		expect(first[0]!.Ids).toHaveLength(1)
+
+		// A second purchase adds to the SAME row: one id, nine boosts — not a second row.
+		const again = await exports.default.fetch(`${ORIGIN}/api/items/bulkpurchase`, {
+			method: 'POST',
+			headers: {
+				...((await bearer('4890', undefined, '20250718.01')) as Record<string, string>),
+				'Content-Type': 'application/json',
+			},
+			body: JSON.stringify({
+				PurchaseItemRequests: [
+					{
+						ItemPurchaseMethodId: { Type: 0, NumberId: 32322, Guid: null },
+						RequestedPrice: ROOM_BOOST_PRICES[32322],
+						DuplicateItemCount: 1,
+					},
+				],
+				StorefrontType: 3,
+				CurrencyType: 2,
+				AllowPartialSuccess: true,
+			}),
+		})
+		expect(((await again.json()) as { Success: boolean }).Success).toBe(true)
+		expect(await boosts()).toEqual([{ ...first[0]!, Count: 9, InitialCount: 9 }])
+		const rows = await env.DB.prepare(
+			'SELECT COUNT(*) AS n FROM consumable WHERE account_id = 4890 AND consumable_item_desc = ?1'
+		)
+			.bind(bundle.GiftDrop.ConsumableItemDesc)
+			.first<{ n: number }>()
+		expect(rows?.n).toBe(1)
+	})
+
 	test('bulkpurchase of a numbered listing whose drop is a custom item names it on the box', async () => {
 		// 26805, Run The Block Velcro Sneakers: an ordinary sf3-2025 listing whose drop names a
 		// first-party custom avatar item by guid, with `AvatarItemDesc` empty. The item was always
@@ -5836,9 +5916,11 @@ describe('econ endpoints', () => {
 	})
 
 	test('POST /api/consumables/v1/consume reduces the count and deletes the row at zero', async () => {
-		// Seed account 313 with two Supreme Pizza instances (counts 3 and 1).
-		await grantConsumable(env.DB, 313, 'Supreme Pizza', 3)
-		await grantConsumable(env.DB, 313, 'Supreme Pizza', 1)
+		// Seed account 313 with Supreme Pizza twice (3, then 1): ONE row, the second grant
+		// added to the first — same id, count 4.
+		const seeded = await grantConsumable(env.DB, 313, 'Supreme Pizza', 3)
+		const added = await grantConsumable(env.DB, 313, 'Supreme Pizza', 1)
+		expect(added).toEqual({ id: seeded.id, total: 4 })
 
 		type Group = { ConsumableItemDesc: string; Ids: number[]; Count: number }
 		const pizza = async (sub = '313'): Promise<Group | undefined> => {
@@ -5858,7 +5940,8 @@ describe('econ endpoints', () => {
 
 		const before = (await pizza())!
 		expect(before.Count).toBe(4)
-		const [firstId, secondId] = before.Ids // firstId: count 3, secondId: count 1
+		expect(before.Ids).toEqual([seeded.id])
+		const firstId = seeded.id
 
 		// No token → 401.
 		expect(
@@ -5871,17 +5954,13 @@ describe('econ endpoints', () => {
 			).status
 		).toBe(401)
 
-		// Consume 1 from the count-3 instance → it drops to 2, still present.
+		// Consume 1 → the row drops to 3, still present; again → 2.
 		expect((await consume(firstId, 1)).status).toBe(200)
 		expect((await pizza())!.Count).toBe(3)
+		await consume(firstId, 1)
+		expect((await pizza())!).toMatchObject({ Ids: [firstId], Count: 2 })
 
-		// Consume the whole count-1 instance → its row is deleted.
-		await consume(secondId, 1)
-		const afterSecond = (await pizza())!
-		expect(afterSecond.Ids).not.toContain(secondId)
-		expect(afterSecond.Count).toBe(2)
-
-		// Over-consume the remaining instance (delta > count) → row deleted, group gone.
+		// Over-consume the row (delta > count) → row deleted, group gone.
 		await consume(firstId, 5)
 		expect(await pizza()).toBeUndefined()
 
@@ -6112,9 +6191,28 @@ describe('econ endpoints', () => {
 			// no end date), and the client posts the sale price it computes — which this server,
 			// which knows only list prices, would refuse as "Price has changed". The `Price` beside
 			// it is the list price and stands.
+			// The room boost bundles are the exception: the dump lists them unpriced, and they sell
+			// at the game's announced token prices.
+			const boost = ROOM_BOOST_PRICES[listing.PurchasableItemId]
+			if (boost !== undefined) {
+				expect(listing.Prices).toEqual([])
+				expect(served.Prices).toEqual([{ CurrencyType: 2, Price: boost, StorefrontSaleData: null }])
+				expect(served.SubscriberPrices).toEqual([
+					{ CurrencyType: 2, Price: subscriberPriceFor(boost), StorefrontSaleData: null },
+				])
+				continue
+			}
 			expect(served.Prices).toEqual(stripSale(listing.Prices))
 			expect(served.SubscriberPrices).toEqual(stripSale(listing.SubscriberPrices))
 		}
+		expect(
+			sf32025.StoreItems.filter((i) => ROOM_BOOST_PRICES[i.PurchasableItemId] !== undefined).map(
+				(i) => [i.GiftDrop.FriendlyName, i.Prices[0]?.Price]
+			)
+		).toEqual([
+			['Three Room Boost Bundle', 1500],
+			['Ten Room Boost Bundle', 4500],
+		])
 		expect(sf32025.SubscriberDiscountPercent).toBe(storeDump.SubscriberDiscountPercent)
 
 		// After the dump's listings: the equipment skins the game's own store never sold, from
@@ -6370,14 +6468,14 @@ describe('econ endpoints', () => {
 		const list = (await items.json()) as Array<{ friendlyName: string }>
 		expect(list.every((i) => i.friendlyName !== 'Supreme Pizza')).toBe(true)
 
-		// Buying it again stacks: a second instance, count summed to 2.
+		// Buying it again stacks onto the SAME row: one instance, the same id, count 2.
 		expect((await buy()).status).toBe(200)
 		const second = await unlocked()
 		expect(second).toHaveLength(1)
 		expect(second[0].Count).toBe(2)
 		expect(second[0].InitialCount).toBe(2)
-		expect(second[0].Ids).toHaveLength(2)
-		expect(second[0].CreatedAts).toHaveLength(2)
+		expect(second[0].Ids).toEqual(first[0].Ids)
+		expect(second[0].CreatedAts).toEqual(first[0].CreatedAts)
 	})
 
 	// The equipment-purchase test that lived here is gone: skins are awarded from weekly
@@ -10844,7 +10942,7 @@ describe('room boosts', () => {
 		const first = '6f1d7a52-2c55-4b0e-9a8e-4f6a1c3b2d10'
 		const second = '0b9e3c4d-7a1f-4e2b-8c5d-1a2b3c4d5e6f'
 
-		const id = await grantConsumable(env.DB, 701, ROOM_BOOST_DESC, 10)
+		const { id } = await grantConsumable(env.DB, 701, ROOM_BOOST_DESC, 10)
 		expect(
 			(await consume({ Id: id, DeltaCount: 1, IsRRO: true, RequestId: first, RoomId: 2511 })).status
 		).toBe(200)
@@ -10863,7 +10961,7 @@ describe('room boosts', () => {
 		expect(await getRoomBoostCount(env.DB, 2511)).toBe(10)
 
 		// A boost with no existing room would be lost: it is not spent at all.
-		const kept = await grantConsumable(env.DB, 701, ROOM_BOOST_DESC, 2)
+		const { id: kept } = await grantConsumable(env.DB, 701, ROOM_BOOST_DESC, 2)
 		await consume({ Id: kept, DeltaCount: 1, RequestId: crypto.randomUUID(), RoomId: 99999999 })
 		await consume({ Id: kept, DeltaCount: 1, RequestId: crypto.randomUUID(), RoomId: null })
 		await consume({ Id: kept, DeltaCount: 1 })
@@ -10871,7 +10969,7 @@ describe('room boosts', () => {
 		expect(await boosts()).toHaveLength(2)
 
 		// Any other consumable ignores RequestId and RoomId, as before.
-		const pizza = await grantConsumable(env.DB, 701, 'Supreme Pizza', 2)
+		const { id: pizza } = await grantConsumable(env.DB, 701, 'Supreme Pizza', 2)
 		await consume({ Id: pizza, DeltaCount: 1, RequestId: crypto.randomUUID(), RoomId: 2511 })
 		expect(await owned(pizza)).toBe(1)
 		expect(await boosts()).toHaveLength(2)

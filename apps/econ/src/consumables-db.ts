@@ -1,20 +1,20 @@
 /**
  * Owned consumables on the shared `recflare` D1 database — the consumable items a
- * player has bought from a storefront (e.g. a "Supreme Pizza"). One row per granted
- * instance: unlike avatar items (own-once, keyed by their desc), consumables stack, so
- * each purchase inserts a fresh row carrying its own id, count and created_at.
+ * player has bought from a storefront (e.g. a "Supreme Pizza"). ONE row per (account, item):
+ * consumables stack, so a purchase adds its count to the row the player already holds (or
+ * creates it), and the row's id — the mapping id the client keys on — stays the same. It
+ * used to insert a row per purchase; migration 0034 folded those together.
  *
  * Granted at purchase time (`POST /api/storefronts/v2/buyItem`, when the gift-drop
  * carries a `ConsumableItemDesc`) and read back by `GET /api/consumables/v2/getUnlocked`,
- * which groups a player's rows by `consumable_item_desc` into the client's unlocked-
- * consumable DTO — its `Ids`/`CreatedAts` are these per-instance columns and `Count`
- * their sum.
+ * which serves each row as the client's unlocked-consumable DTO (`Ids`/`CreatedAts` hold
+ * its one id and created_at; the grouping stays for safety).
  *
  * This worker (`econ`) owns the table and its migration — see apps/econ/migrations/
- * 0005_consumable.sql.
+ * 0005_consumable.sql and 0034_consumable_one_row.sql.
  */
 
-/** Schema DDL (mirror of migrations 0005_consumable.sql) — also builds the table in tests. */
+/** Schema DDL (mirror of migrations 0005 and 0034) — also builds the table in tests. */
 export const CONSUMABLE_SCHEMA_DDL: string[] = [
 	`CREATE TABLE IF NOT EXISTS consumable (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -24,6 +24,8 @@ export const CONSUMABLE_SCHEMA_DDL: string[] = [
 		created_at TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_consumable_account ON consumable (account_id)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_consumable_account_item
+		ON consumable (account_id, consumable_item_desc)`,
 ]
 
 /**
@@ -45,23 +47,40 @@ export interface UnlockedConsumable {
 }
 
 /**
- * Grant `count` of a consumable to a player as a new owned instance (they stack).
- * Returns the new row's id — the consumable mapping id the client keys on.
+ * Grant `count` of a consumable to a player: added to the row they already hold for it, or
+ * a new row if they hold none. One statement, so two grants racing cannot split the stack.
+ * Returns the row's id — the consumable mapping id the client keys on, the same one every
+ * grant of this item lands on — and its resulting count.
  */
 export async function grantConsumable(
 	db: D1Database,
 	accountId: number,
 	consumableItemDesc: string,
 	count: number
-): Promise<number> {
+): Promise<{ id: number; total: number }> {
 	const row = await db
 		.prepare(
 			`INSERT INTO consumable (account_id, consumable_item_desc, count, created_at)
-			 VALUES (?1, ?2, ?3, ?4) RETURNING id`
+			 VALUES (?1, ?2, ?3, ?4)
+			 ON CONFLICT (account_id, consumable_item_desc) DO UPDATE SET count = count + excluded.count
+			 RETURNING id, count`
 		)
 		.bind(accountId, consumableItemDesc, count, new Date().toISOString())
-		.first<{ id: number }>()
-	return row?.id ?? 0
+		.first<{ id: number; count: number }>()
+	return { id: row?.id ?? 0, total: row?.count ?? 0 }
+}
+
+/** The current count of one consumable row the account owns, or 0 when it is gone. */
+export async function consumableRowCount(
+	db: D1Database,
+	accountId: number,
+	id: number
+): Promise<number> {
+	const row = await db
+		.prepare('SELECT count FROM consumable WHERE id = ?1 AND account_id = ?2')
+		.bind(id, accountId)
+		.first<{ count: number }>()
+	return row?.count ?? 0
 }
 
 /** A player's total owned count of a consumable, summed across its stacked instances. */

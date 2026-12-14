@@ -84,8 +84,8 @@ import { CatalogKind, LEGACY_CLIENT_BUILD } from './catalog-load'
 import { claimChallengeGift, getChallengeStatuses, recordChallengeProgress } from './challenge-db'
 import { buildRotation, rotationMapId, withWeeklyGift } from './challenge-rotation'
 import {
+	consumableRowCount,
 	consumeConsumable,
-	countConsumable,
 	getConsumables,
 	getOwnedConsumableDesc,
 	grantConsumable,
@@ -891,17 +891,26 @@ async function pushConsumableAdded(
 	accountId: number,
 	gift: StoredGift
 ): Promise<void> {
+	const mappingId = gift.ConsumableMappingId ?? 0
+	// The row's count as of OPENING, not the box's: the row is shared with every other grant
+	// of the item, so other boxes and uses since this one was minted have moved it. A row
+	// already used up (and deleted) has nothing to announce.
+	const count = await consumableRowCount(c.env.DB, accountId, mappingId)
+	if (count === 0) return
 	await pushConsumableMappingAdded(c, accountId, {
-		mappingId: gift.ConsumableMappingId ?? 0,
+		mappingId,
 		consumableItemDesc: gift.ConsumableItemDesc,
-		count: gift.ConsumableCount,
+		count,
 		preExistingCount: gift.ConsumablePreExistingCount ?? 0,
 	})
 }
 
 /**
- * The `ConsumableMappingAdded` frame itself — one granted consumable instance (its row id,
- * how many it holds, and the player's count before it). Sent when a box carrying it is
+ * The `ConsumableMappingAdded` frame itself — one consumable instance (its row id, how many
+ * it holds NOW, and the player's count before the grant). A player holds one row per item,
+ * so a second purchase names an id the client already has: `Count` is that row's resulting
+ * total, never the amount just added, so the frame SETS the instance (like a balance frame)
+ * rather than stacking a phantom copy on it. Sent when a box carrying it is
  * opened ({@link pushConsumableAdded}) or, when there IS no box, at grant time: a purchase
  * under `BypassGiftPackages` is never opened, and without this the consumable didn't show
  * until the client refetched its inventory. Never both for one grant — a second frame for
@@ -1212,6 +1221,11 @@ interface StoreGiftDrop {
 	CurrencyType: number
 	Currency: number
 	Context: number
+	/**
+	 * How many of the item one drop holds — a consumable PACK's size: 3 for "Three Room Boost
+	 * Bundle", 6 for "Mystery Heart 6-Pack". 1 on a single item; absent on some captures.
+	 */
+	ItemCount?: number | null
 	/** The set the item belongs to; null on 92 captured entries. */
 	ItemSetId?: number | null
 	ItemSetFriendlyName?: string
@@ -1535,8 +1549,14 @@ function toEquipment(giftDrop: StoreGiftDrop): Equipment {
 /** The storefront Friend-o-tron draws its free gifts from: the food and drink store. */
 const FREE_GIFT_STOREFRONT_TYPE = 300
 
-/** Quantity of a consumable granted per purchase — our storefront catalogs don't specify one. */
-const CONSUMABLE_GRANT_COUNT = 1
+/**
+ * How many of a consumable one drop grants: its `ItemCount`, the pack size the store lists
+ * ("Three Room Boost Bundle" is 3), or 1 where the drop names none or a nonsense one.
+ */
+const consumablePackSize = (drop: StoreGiftDrop): number =>
+	Number.isInteger(drop.ItemCount) && (drop.ItemCount as number) > 0
+		? (drop.ItemCount as number)
+		: 1
 
 /** The "Coach" system account — the sender a self-buy or anonymous gift is attributed to. */
 const COACH_ACCOUNT_ID = 1
@@ -2147,19 +2167,26 @@ async function grantGiftDrop(
 	}
 	const isConsumable =
 		typeof giftDrop.ConsumableItemDesc === 'string' && giftDrop.ConsumableItemDesc !== ''
-	const consumableCount = isConsumable ? CONSUMABLE_GRANT_COUNT * (options.copies ?? 1) : 0
+	// A pack (`ItemCount`) times the bag's `DuplicateItemCount`: two Three Room Boost Bundles
+	// are six boosts.
+	const consumableCount = isConsumable ? consumablePackSize(giftDrop) * (options.copies ?? 1) : 0
 	// Capture the granted consumable's row id and the player's pre-existing count so the
 	// gift box can carry them — gift-consume fires ConsumableMappingAdded from these.
+	// The grant adds to the player's one row for the item, so its id is the same on every
+	// purchase and what was there before is the resulting total less this grant.
 	let consumableMappingId = 0
 	let consumablePreExisting = 0
+	let consumableTotal = 0
 	if (isConsumable) {
-		consumablePreExisting = await countConsumable(db, accountId, giftDrop.ConsumableItemDesc)
-		consumableMappingId = await grantConsumable(
+		const granted = await grantConsumable(
 			db,
 			accountId,
 			giftDrop.ConsumableItemDesc,
 			consumableCount
 		)
+		consumableMappingId = granted.id
+		consumableTotal = granted.total
+		consumablePreExisting = granted.total - consumableCount
 	}
 	if (options.skipGiftBox === true) {
 		// No box means nothing will ever be opened to announce the consumable, so announce it
@@ -2168,7 +2195,7 @@ async function grantGiftDrop(
 			await pushConsumableMappingAdded(c, accountId, {
 				mappingId: consumableMappingId,
 				consumableItemDesc: giftDrop.ConsumableItemDesc,
-				count: consumableCount,
+				count: consumableTotal,
 				preExistingCount: consumablePreExisting,
 			})
 		}
@@ -7286,13 +7313,16 @@ const app = new Hono<App>({ strict: false })
 				const createdAt = new Date().toISOString()
 				statements.push(
 					c.env.DB.prepare(
-						'INSERT INTO consumable(account_id,consumable_item_desc,count,created_at) VALUES(?1,?2,1,?3)'
+						`INSERT INTO consumable(account_id,consumable_item_desc,count,created_at) VALUES(?1,?2,1,?3)
+						 ON CONFLICT(account_id,consumable_item_desc) DO UPDATE SET count=count+1`
 					).bind(recipient, drop.ConsumableItemDesc, createdAt)
 				)
+				// The mapping id is the recipient's one row for the item, looked up rather than
+				// `last_insert_rowid()`: an upsert that ADDED to an existing row inserted nothing.
 				statements.push(
 					c.env.DB.prepare(
 						`INSERT INTO received_gift(account_id,data,created_at)
-					 SELECT ?1,json_set(?2,'$.ConsumableMappingId',last_insert_rowid(),
+					 SELECT ?1,json_set(?2,'$.ConsumableMappingId',(SELECT id FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4),
 					 '$.ConsumablePreExistingCount',(SELECT COALESCE(SUM(count),0)-1 FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4)),?3 RETURNING id`
 					).bind(recipient, JSON.stringify(content), createdAt, drop.ConsumableItemDesc)
 				)
