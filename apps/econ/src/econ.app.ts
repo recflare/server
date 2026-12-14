@@ -84,12 +84,13 @@ import { CatalogKind, LEGACY_CLIENT_BUILD } from './catalog-load'
 import { claimChallengeGift, getChallengeStatuses, recordChallengeProgress } from './challenge-db'
 import { buildRotation, rotationMapId, withWeeklyGift } from './challenge-rotation'
 import {
-	consumableRowCount,
+	consumableRowsFrom,
 	consumableUnitCount,
 	consumeConsumable,
 	getConsumables,
 	getOwnedConsumableDesc,
 	grantConsumable,
+	grantConsumableStatements,
 } from './consumables-db'
 import { grantDiscordRoleGifts } from './discord-role-gift'
 import { getEquipment, grantEquipment, setEquipmentFavorited } from './equipment-db'
@@ -892,18 +893,40 @@ async function pushConsumableAdded(
 	accountId: number,
 	gift: StoredGift
 ): Promise<void> {
-	const mappingId = gift.ConsumableMappingId ?? 0
-	// The row's count as of OPENING, not the box's: the row is shared with every other grant
-	// of the item, so other boxes and uses since this one was minted have moved it. A row
-	// already used up (and deleted) has nothing to announce.
-	const count = await consumableRowCount(c.env.DB, accountId, mappingId)
-	if (count === 0) return
-	await pushConsumableMappingAdded(c, accountId, {
-		mappingId,
-		consumableItemDesc: gift.ConsumableItemDesc,
-		count,
-		preExistingCount: gift.ConsumablePreExistingCount ?? 0,
-	})
+	await announceConsumableRows(
+		c,
+		accountId,
+		gift.ConsumableItemDesc,
+		gift.ConsumableMappingId ?? 0,
+		gift.ConsumablePreExistingCount ?? 0
+	)
+}
+
+/**
+ * One `ConsumableMappingAdded` per row of the item from `fromId` on — every instance a grant
+ * whose first row was `fromId` created. A stacked item has the one row; a metered item (a
+ * potion) a row per unit, and the client counts those instances, so announcing only the
+ * first would show a three-pack as one until the next refetch. Each carries the row's count
+ * as of NOW, not the grant's: a stacked row is shared with every other grant of the item,
+ * and a row already used up (and deleted) has nothing to announce.
+ */
+async function announceConsumableRows(
+	c: Context<App>,
+	accountId: number,
+	consumableItemDesc: string,
+	fromId: number,
+	preExistingCount: number
+): Promise<void> {
+	if (fromId === 0) return
+	const rows = await consumableRowsFrom(c.env.DB, accountId, consumableItemDesc, fromId)
+	for (const row of rows) {
+		await pushConsumableMappingAdded(c, accountId, {
+			mappingId: row.id,
+			consumableItemDesc,
+			count: row.count,
+			preExistingCount,
+		})
+	}
 }
 
 /**
@@ -2173,11 +2196,11 @@ async function grantGiftDrop(
 	const consumableCount = isConsumable ? consumablePackSize(giftDrop) * (options.copies ?? 1) : 0
 	// Capture the granted consumable's row id and the player's pre-existing count so the
 	// gift box can carry them — gift-consume fires ConsumableMappingAdded from these.
-	// The grant adds to the player's one row for the item, so its id is the same on every
-	// purchase and what was there before is the resulting total less this grant.
+	// The mapping id is the grant's FIRST row: a stacked item's one row (the same on every
+	// purchase), or the first of a metered item's new row-per-unit. What was there before is
+	// the resulting total less this grant.
 	let consumableMappingId = 0
 	let consumablePreExisting = 0
-	let consumableTotal = 0
 	if (isConsumable) {
 		const granted = await grantConsumable(
 			db,
@@ -2186,7 +2209,6 @@ async function grantGiftDrop(
 			consumableCount
 		)
 		consumableMappingId = granted.id
-		consumableTotal = granted.total
 		// `added` is in the item's own unit (a potion's seconds), not `consumableCount` units.
 		consumablePreExisting = granted.total - granted.added
 	}
@@ -2194,12 +2216,13 @@ async function grantGiftDrop(
 		// No box means nothing will ever be opened to announce the consumable, so announce it
 		// now — otherwise a bag bought with `BypassGiftPackages` doesn't show it until a refetch.
 		if (isConsumable) {
-			await pushConsumableMappingAdded(c, accountId, {
-				mappingId: consumableMappingId,
-				consumableItemDesc: giftDrop.ConsumableItemDesc,
-				count: consumableTotal,
-				preExistingCount: consumablePreExisting,
-			})
+			await announceConsumableRows(
+				c,
+				accountId,
+				giftDrop.ConsumableItemDesc,
+				consumableMappingId,
+				consumablePreExisting
+			)
 		}
 		return { id: 0, drop: giftDrop }
 	}
@@ -7309,6 +7332,9 @@ const app = new Hono<App>({ strict: false })
 				)
 			}
 			const statements: D1PreparedStatement[] = []
+			// Where each recipient's box insert sits in the batch: a grant is one statement or
+			// two (stacked) or one per unit (metered), so it can't be computed from the index.
+			const giftStatementAt: number[] = []
 			for (const [index, recipient] of recipients.entries()) {
 				const drop = drops[index]!
 				const content = toGiftContent(drop, message, 1, 0, 0, id, 1300)
@@ -7316,17 +7342,17 @@ const app = new Hono<App>({ strict: false })
 				// One unit, in the item's own unit (a potion's seconds) — see consumableUnitCount.
 				const amount = consumableUnitCount(drop.ConsumableItemDesc)
 				statements.push(
-					c.env.DB.prepare(
-						`INSERT INTO consumable(account_id,consumable_item_desc,count,created_at) VALUES(?1,?2,?4,?3)
-						 ON CONFLICT(account_id,consumable_item_desc) DO UPDATE SET count=count+excluded.count`
-					).bind(recipient, drop.ConsumableItemDesc, createdAt, amount)
+					...grantConsumableStatements(c.env.DB, recipient, drop.ConsumableItemDesc, 1, createdAt)
 				)
-				// The mapping id is the recipient's one row for the item, looked up rather than
-				// `last_insert_rowid()`: an upsert that ADDED to an existing row inserted nothing.
+				// The mapping id is the recipient's NEWEST row of the item, looked up rather than
+				// `last_insert_rowid()`: a stacked grant that added to an existing row inserted
+				// nothing. That newest row is the stacked item's one row, or the metered row just
+				// inserted.
+				giftStatementAt.push(statements.length)
 				statements.push(
 					c.env.DB.prepare(
 						`INSERT INTO received_gift(account_id,data,created_at)
-					 SELECT ?1,json_set(?2,'$.ConsumableMappingId',(SELECT id FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4),
+					 SELECT ?1,json_set(?2,'$.ConsumableMappingId',(SELECT MAX(id) FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4),
 					 '$.ConsumablePreExistingCount',(SELECT COALESCE(SUM(count),0)-?5 FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4)),?3 RETURNING id`
 					).bind(recipient, JSON.stringify(content), createdAt, drop.ConsumableItemDesc, amount)
 				)
@@ -7339,7 +7365,7 @@ const app = new Hono<App>({ strict: false })
 				throw error
 			}
 			for (const [index, recipient] of recipients.entries()) {
-				const giftId = results[1 + index * 2]!.results[0]!.id
+				const giftId = results[giftStatementAt[index]!]!.results[0]!.id
 				await pushGiftReceived(c, recipient, { id: giftId, drop: drops[index]! }, message, id, 1300)
 			}
 			return c.json({ Success: true, Error: null, error_id: null })

@@ -3463,14 +3463,16 @@ it('gifts a player a consumable in a gift box, and again', async () => {
 		},
 	])
 
-	// Again, by the store's id this time: added to the same row, and the box knows they had one.
+	// Again, by the store's id this time. A potion is METERED, one row per unit (the client
+	// counts instances), so this is a second instance of 120 and a box naming that new row,
+	// which knows they had one potion's 120 already.
 	res = await giftItem(8430, '91010', 'Seconds?')
 	expect(res.status).toBe(200)
 	expect(await res.json()).toMatchObject({ kind: 'consumable', owned: 2 })
 	owned = await getConsumables(env.DB, 8430)
 	expect(owned).toHaveLength(1)
-	expect(owned[0]).toMatchObject({ Count: 240 })
-	expect(owned[0].Ids).toHaveLength(1)
+	expect(owned[0]).toMatchObject({ Count: 120 })
+	expect(owned[0].Ids).toHaveLength(2)
 	gifts = await getPendingGifts(env.DB, 8430)
 	expect(new Set(gifts.map((g) => g.ConsumableMappingId))).toEqual(new Set(owned[0].Ids))
 	expect(gifts).toHaveLength(2)

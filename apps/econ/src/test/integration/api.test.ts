@@ -5918,9 +5918,12 @@ describe('econ endpoints', () => {
 	// A consumable's count is in its own unit: a potion's is the SECONDS of effect, which the
 	// client meters out of it (`consume { DeltaCount: 60 }` a minute) and ends at zero. One unit
 	// is the catalog's `Count`; granting 1 instead of 120 made a potion last one second.
-	test('a grant adds units × the catalog Count, and a potion is metered down to its end', async () => {
+	// A METERED item (unit above 1) is one row PER UNIT: the client shows it as its number of
+	// instances and applies a getUnlocked entry's Count to every id in it, so one row of 360
+	// showed three potions as "1x".
+	test('a metered grant is one row per unit, served per instance and metered by id', async () => {
 		const EGO_POTION = 'Tpxqe_lycUelySRHM8B0Vw' // consumables.json Count 120 (two minutes)
-		const ROOM_BOOST = 'wH7shWdU0E6xpw0d60ZdtA' // Count 1: spent one boost at a time
+		const ROOM_BOOST = 'wH7shWdU0E6xpw0d60ZdtA' // Count 1: stacked, spent one boost at a time
 		expect(consumableUnitCount(EGO_POTION)).toBe(120)
 		expect(consumableUnitCount(ROOM_BOOST)).toBe(1)
 		expect(consumableUnitCount('not-in-the-catalog')).toBe(1)
@@ -5928,7 +5931,33 @@ describe('econ endpoints', () => {
 		const first = await grantConsumable(env.DB, 7301, EGO_POTION, 1)
 		expect(first).toMatchObject({ total: 120, added: 120 })
 		const second = await grantConsumable(env.DB, 7301, EGO_POTION, 2)
-		expect(second).toEqual({ id: first.id, total: 360, added: 240 })
+		expect(second).toMatchObject({ total: 360, added: 240 })
+		expect(second.id).toBeGreaterThan(first.id)
+		// A stacked item still lands on its one row.
+		const boost = await grantConsumable(env.DB, 7301, ROOM_BOOST, 2)
+		expect(await grantConsumable(env.DB, 7301, ROOM_BOOST, 3)).toEqual({
+			id: boost.id,
+			total: 5,
+			added: 3,
+		})
+
+		const unlocked = async () => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/consumables/v2/getUnlocked`, {
+				headers: await bearer('7301'),
+			})
+			return (await res.json()) as Array<{
+				ConsumableItemDesc: string
+				Ids: number[]
+				Count: number
+			}>
+		}
+		let entries = await unlocked()
+		expect(entries.filter((e) => e.ConsumableItemDesc === EGO_POTION)).toEqual([
+			expect.objectContaining({ Ids: [first.id, second.id, second.id + 1], Count: 120 }),
+		])
+		expect(entries.filter((e) => e.ConsumableItemDesc === ROOM_BOOST)).toEqual([
+			expect.objectContaining({ Ids: [boost.id], Count: 5 }),
+		])
 
 		const meter = async () =>
 			exports.default.fetch(`${ORIGIN}/api/consumables/v1/consume`, {
@@ -5936,17 +5965,20 @@ describe('econ endpoints', () => {
 				headers: { ...(await bearer('7301')), 'Content-Type': 'application/json' },
 				body: JSON.stringify({ Id: first.id, DeltaCount: 60 }),
 			})
-		const count = async () =>
-			(
-				await env.DB.prepare('SELECT count FROM consumable WHERE id = ?1')
-					.bind(first.id)
-					.first<{ count: number }>()
-			)?.count ?? 0
-		// Six minutes of potion: five metered minutes leave one, the sixth spends it.
-		for (let i = 0; i < 5; i++) await meter()
-		expect(await count()).toBe(60)
+		// One metered minute: the running instance gets an entry of its own, since its count
+		// now differs from the full ones'.
 		await meter()
-		expect(await count()).toBe(0)
+		entries = (await unlocked()).filter((e) => e.ConsumableItemDesc === EGO_POTION)
+		expect(entries).toEqual([
+			expect.objectContaining({ Ids: [first.id], Count: 60 }),
+			expect.objectContaining({ Ids: [second.id, second.id + 1], Count: 120 }),
+		])
+		// The second minute spends that one potion, and only it.
+		await meter()
+		entries = (await unlocked()).filter((e) => e.ConsumableItemDesc === EGO_POTION)
+		expect(entries).toEqual([
+			expect.objectContaining({ Ids: [second.id, second.id + 1], Count: 120 }),
+		])
 	})
 
 	test('POST /api/consumables/v1/consume reduces the count and deletes the row at zero', async () => {
