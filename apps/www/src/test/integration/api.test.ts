@@ -1296,6 +1296,7 @@ it('refuses every staff endpoint without a token, and without a staff role', asy
 	]
 	writes.push(
 		'/api/staff/rooms/1/gift-tokens',
+		'/api/staff/rooms/1/gift-consumable',
 		'/api/staff/online/gift-tokens',
 		'/api/staff/discord-roles/1/gift-tokens',
 		'/api/staff/discord-roles/sync',
@@ -3484,6 +3485,65 @@ it('gifts a player a consumable in a gift box, and again', async () => {
 	expect((await giftItem(8430, '0DsHcPhR_Eybn53UxKJhJw', 'x'.repeat(257))).status).toBe(400)
 	expect((await giftItem(8393, '0DsHcPhR_Eybn53UxKJhJw')).status).toBe(404)
 	expect(await getConsumables(env.DB, 8430)).toEqual(owned)
+})
+
+// One of a consumable to everyone in a room, every instance of it, each with their own box;
+// the boxes announced together. Only a consumable is taken: a skin would need an
+// "already owns" sweep the room gift doesn't do.
+it('gifts a consumable to everyone in a room', async () => {
+	await clearHub()
+	const inRoom = async (accountId: number, roomId: number, roomInstanceId: number) =>
+		setPresence(env.DB, {
+			accountId,
+			roomInstance: { roomId, roomInstanceId },
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 0,
+			platform: 4,
+			appVersion: 'test',
+		})
+	await inRoom(8490, 7740, 77401)
+	await inRoom(8491, 7740, 77402)
+	await inRoom(8492, 7741, 77403)
+	await seedCatalogRow('RoomGiftPizza', 91090, 'consumable', 'Room Pizza')
+	await seedCatalogRow('RoomGiftSkin', 91091, 'skin', 'Room Skin', 'Prefab')
+
+	const res = await devPost('/api/staff/rooms/7740/gift-consumable', 8110, {
+		itemId: 'RoomGiftPizza',
+		message: 'Pizza party',
+	})
+	expect(res.status).toBe(200)
+	expect(await res.json()).toEqual({
+		roomId: 7740,
+		consumableItemDesc: 'RoomGiftPizza',
+		name: 'Room Pizza',
+		paid: [8490, 8491],
+	})
+	for (const playerId of [8490, 8491]) {
+		expect(await getConsumables(env.DB, playerId)).toHaveLength(1)
+		const gifts = await getPendingGifts(env.DB, playerId)
+		expect(gifts).toHaveLength(1)
+		expect(gifts[0]).toMatchObject({
+			ConsumableItemDesc: 'RoomGiftPizza',
+			ConsumableCount: 1,
+			AvatarItemType: null,
+			Message: 'Pizza party',
+		})
+	}
+	expect(await getPendingGifts(env.DB, 8492)).toEqual([])
+	expect((await hubFrames()).map((f) => [f.playerId, f.notificationType])).toEqual([
+		[8490, 31],
+		[8491, 31],
+	])
+
+	expect(
+		(await devPost('/api/staff/rooms/7740/gift-consumable', 8110, { itemId: 'RoomGiftSkin' }))
+			.status
+	).toBe(400)
+	expect(
+		(await devPost('/api/staff/rooms/7799/gift-consumable', 8110, { itemId: 'RoomGiftPizza' }))
+			.status
+	).toBe(404)
 })
 
 // One id field, so the id decides the kind — and a UUID could be anything, so BOTH tables are

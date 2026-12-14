@@ -5676,8 +5676,10 @@ function StaffRoomTools({
  */
 function StaffRoomTokens({ room }: { room: OwnedRoom }) {
 	const [tokens, setTokens] = useState('')
+	const [itemId, setItemId] = useState('')
 	const [message, setMessage] = useState('')
 	const { pending, error, done, run } = useAction()
+	const consumable = useAction()
 
 	return (
 		<section className="card">
@@ -5722,6 +5724,48 @@ function StaffRoomTokens({ room }: { room: OwnedRoom }) {
 						{MAX_TOKEN_DROP.toLocaleString()} each, either way.
 					</span>
 				</label>
+				{error && <p className="error">{error}</p>}
+				{done && <p className="ok">{done}</p>}
+			</form>
+			<form
+				onSubmit={(e) => {
+					e.preventDefault()
+					void consumable.run(async () => {
+						const res = await call<{ name: string; paid: number[] }>(
+							`/api/staff/rooms/${room.RoomId}/gift-consumable`,
+							{ authed: true, json: { itemId: itemId.trim(), message: message.trim() } }
+						)
+						setItemId('')
+						setMessage('')
+						const n = res.paid.length
+						return `Sent one “${res.name}” to ${n} player${n === 1 ? '' : 's'} in ^${room.Name}.`
+					})
+				}}
+			>
+				<label>
+					Gift consumable to everyone here
+					<span className="staff-gift">
+						<input
+							type="text"
+							value={itemId}
+							placeholder="Consumable id"
+							spellCheck={false}
+							required
+							onChange={(e) => setItemId(e.target.value)}
+						/>
+						<button type="submit" disabled={consumable.pending}>
+							{consumable.pending ? 'Sending…' : 'Send'}
+						</button>
+					</span>
+					<span className="hint">
+						One each, as a gift box, to everyone in the room right now. A consumable&apos;s item
+						desc or store id; consumables stack, so send again for another.
+					</span>
+				</label>
+				{consumable.error && <p className="error">{consumable.error}</p>}
+				{consumable.done && <p className="ok">{consumable.done}</p>}
+			</form>
+			<form onSubmit={(e) => e.preventDefault()}>
 				<label>
 					Gift box message
 					<input
@@ -5731,10 +5775,8 @@ function StaffRoomTokens({ room }: { room: OwnedRoom }) {
 						placeholder="A gift from the staff!"
 						onChange={(e) => setMessage(e.target.value)}
 					/>
-					<span className="hint">Optional. Blank sends the default.</span>
+					<span className="hint">Optional, for either gift above. Blank sends the default.</span>
 				</label>
-				{error && <p className="error">{error}</p>}
-				{done && <p className="ok">{done}</p>}
 			</form>
 		</section>
 	)

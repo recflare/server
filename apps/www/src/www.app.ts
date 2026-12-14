@@ -64,7 +64,6 @@ import {
 	bansInForceHandler,
 	clearDormHandler,
 	clearIpsHandler,
-	markImagesInvisibleHandler,
 	clearPasswordHandler,
 	deleteReportHandler,
 	featuredRoomsHandler,
@@ -73,6 +72,7 @@ import {
 	giftItemHandler,
 	giftOnlineTokensHandler,
 	giftRoleTokensHandler,
+	giftRoomConsumableHandler,
 	giftRoomTokensHandler,
 	giftTokensHandler,
 	giftXpHandler,
@@ -81,6 +81,7 @@ import {
 	listAccountFlagsHandler,
 	listCuratedRowsHandler,
 	listStaffRolesHandler,
+	markImagesInvisibleHandler,
 	playerHistoryHandler,
 	requirePermission,
 	requireStaff,
@@ -988,6 +989,12 @@ const app = new Hono<App>()
 		'/api/staff/rooms/:roomId/gift-tokens',
 		requirePermission(PERMISSIONS.GIFTS_SEND),
 		giftRoomTokensHandler
+	)
+	// Its sibling: one of a consumable to the same audience.
+	.post(
+		'/api/staff/rooms/:roomId/gift-consumable',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftRoomConsumableHandler
 	)
 	// The admin page's token drop: the same gift to everyone online at once.
 	.post(
