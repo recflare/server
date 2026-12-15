@@ -6,7 +6,7 @@ import {
 	waitOnExecutionContext,
 } from 'cloudflare:test'
 import { exports } from 'cloudflare:workers'
-import { beforeAll, describe, expect, test } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, test } from 'vitest'
 
 import {
 	getAccount,
@@ -19,6 +19,7 @@ import {
 	OUTFIT_SCHEMA_DDL,
 	PRESENCE_SCHEMA_DDL,
 	PROGRESSION_SCHEMA_DDL,
+	RATE_LIMIT_SCHEMA_DDL,
 	RECEIVED_GIFT_SCHEMA_DDL,
 	revokeRole,
 	ROOM_BOOST_DESC,
@@ -56,6 +57,7 @@ import questRewards from '../../../static/quest-rewards.json'
 import sf32025 from '../../../static/storefronts/sf3-2025.json'
 import sf3 from '../../../static/storefronts/sf3.json'
 import sf101 from '../../../static/storefronts/sf101.json'
+import sf300 from '../../../static/storefronts/sf300.json'
 import { SCHEMA_DDL } from '../../avatar-db'
 import {
 	BALANCE_SCHEMA_DDL,
@@ -87,6 +89,8 @@ import {
 	collapseRepeatedListings,
 	GOLD_SKIN_PRICE,
 	isGoldSkin,
+	ROOM_BOOST_PRICES,
+	subscriberPriceFor,
 	UNLISTED_SKIN_ID_BASE,
 	UNLISTED_SKIN_RARITY,
 	unlistedSkinListing,
@@ -96,14 +100,14 @@ import { CHALLENGE_GIFT_SCHEMA_DDL, CHALLENGE_STATUS_SCHEMA_DDL } from '../../ch
 // tests exercise whatever this week actually holds instead of ids from a rotation that has
 // since rolled over.
 import { buildRotation, rotationIndex, withWeeklyGift } from '../../challenge-rotation'
-import { CONSUMABLE_SCHEMA_DDL, grantConsumable } from '../../consumables-db'
+import { CONSUMABLE_SCHEMA_DDL, consumableUnitCount, grantConsumable } from '../../consumables-db'
 import {
 	DISCORD_ROLE_GIFT_MESSAGE,
 	grantDiscordRoleGift,
 	grantDiscordRoleGifts,
 	parseRoleTokens,
 } from '../../discord-role-gift'
-import { scheduled } from '../../econ.app'
+import { DISCORD_ROLE_GIFT_CRON, scheduled } from '../../econ.app'
 import { EQUIPMENT_SCHEMA_DDL, grantEquipment } from '../../equipment-db'
 import {
 	grantCustomAvatarItem,
@@ -237,6 +241,7 @@ beforeAll(async () => {
 	for (const stmt of CONSUMABLE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of EQUIPMENT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of RECEIVED_GIFT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of RATE_LIMIT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of INVENTORY_INVENTION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of INVENTION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of CUSTOM_AVATAR_ITEM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -5359,6 +5364,84 @@ describe('econ endpoints', () => {
 		expect(((await legacy.json()) as { Success: boolean }).Success).toBe(false)
 	})
 
+	test('bulkpurchase of a consumable pack grants its ItemCount per copy', async () => {
+		// "Three Room Boost Bundle" is one listing whose drop holds 3 boosts (`ItemCount: 3`). Two
+		// of them in one line are six boosts, not two — it used to grant one per copy.
+		const bundle = storeListings.find((i) => i.PurchasableItemId === 32322)!
+		expect(bundle.GiftDrop.ItemCount).toBe(3)
+		const res = await exports.default.fetch(`${ORIGIN}/api/items/bulkpurchase`, {
+			method: 'POST',
+			headers: {
+				...((await bearer('4890', undefined, '20250718.01')) as Record<string, string>),
+				'Content-Type': 'application/json',
+			},
+			body: JSON.stringify({
+				PurchaseItemRequests: [
+					{
+						ItemPurchaseMethodId: { Type: 0, NumberId: 32322, Guid: null },
+						RequestedPrice: ROOM_BOOST_PRICES[32322],
+						Gift: null,
+						CouponConsumablePlayerMappingId: null,
+						DuplicateItemCount: 2,
+					},
+				],
+				StorefrontType: 3,
+				CurrencyType: 2,
+				BypassGiftPackages: false,
+				AllowPartialSuccess: true,
+				ShoppingBagId: null,
+			}),
+		})
+		const body = (await res.json()) as { Success: boolean; Value: { Balance: number } | null }
+		expect(body.Success).toBe(true)
+		expect(body.Value!.Balance).toBe(DEFAULT_STARTING_TOKENS - 2 * ROOM_BOOST_PRICES[32322]!)
+
+		const boosts = async () => {
+			const unlocked = await exports.default.fetch(`${ORIGIN}/api/consumables/v2/getUnlocked`, {
+				headers: await bearer('4890', undefined, '20250718.01'),
+			})
+			const owned = (await unlocked.json()) as Array<{
+				ConsumableItemDesc: string
+				Ids: number[]
+				Count: number
+			}>
+			return owned.filter((c) => c.ConsumableItemDesc === bundle.GiftDrop.ConsumableItemDesc)
+		}
+		const first = await boosts()
+		expect(first).toHaveLength(1)
+		expect(first[0]!.Count).toBe(6)
+		expect(first[0]!.Ids).toHaveLength(1)
+
+		// A second purchase adds to the SAME row: one id, nine boosts — not a second row.
+		const again = await exports.default.fetch(`${ORIGIN}/api/items/bulkpurchase`, {
+			method: 'POST',
+			headers: {
+				...((await bearer('4890', undefined, '20250718.01')) as Record<string, string>),
+				'Content-Type': 'application/json',
+			},
+			body: JSON.stringify({
+				PurchaseItemRequests: [
+					{
+						ItemPurchaseMethodId: { Type: 0, NumberId: 32322, Guid: null },
+						RequestedPrice: ROOM_BOOST_PRICES[32322],
+						DuplicateItemCount: 1,
+					},
+				],
+				StorefrontType: 3,
+				CurrencyType: 2,
+				AllowPartialSuccess: true,
+			}),
+		})
+		expect(((await again.json()) as { Success: boolean }).Success).toBe(true)
+		expect(await boosts()).toEqual([{ ...first[0]!, Count: 9, InitialCount: 9 }])
+		const rows = await env.DB.prepare(
+			'SELECT COUNT(*) AS n FROM consumable WHERE account_id = 4890 AND consumable_item_desc = ?1'
+		)
+			.bind(bundle.GiftDrop.ConsumableItemDesc)
+			.first<{ n: number }>()
+		expect(rows?.n).toBe(1)
+	})
+
 	test('bulkpurchase of a numbered listing whose drop is a custom item names it on the box', async () => {
 		// 26805, Run The Block Velcro Sneakers: an ordinary sf3-2025 listing whose drop names a
 		// first-party custom avatar item by guid, with `AvatarItemDesc` empty. The item was always
@@ -5832,10 +5915,79 @@ describe('econ endpoints', () => {
 		expect(after.results).toEqual(before.results)
 	})
 
+	// A consumable's count is in its own unit: a potion's is the SECONDS of effect, which the
+	// client meters out of it (`consume { DeltaCount: 60 }` a minute) and ends at zero. One unit
+	// is the catalog's `Count`; granting 1 instead of 120 made a potion last one second.
+	// A METERED item (unit above 1) is one row PER UNIT: the client shows it as its number of
+	// instances and applies a getUnlocked entry's Count to every id in it, so one row of 360
+	// showed three potions as "1x".
+	test('a metered grant is one row per unit, served per instance and metered by id', async () => {
+		const EGO_POTION = 'Tpxqe_lycUelySRHM8B0Vw' // consumables.json Count 120 (two minutes)
+		const ROOM_BOOST = 'wH7shWdU0E6xpw0d60ZdtA' // Count 1: stacked, spent one boost at a time
+		expect(consumableUnitCount(EGO_POTION)).toBe(120)
+		expect(consumableUnitCount(ROOM_BOOST)).toBe(1)
+		expect(consumableUnitCount('not-in-the-catalog')).toBe(1)
+
+		const first = await grantConsumable(env.DB, 7301, EGO_POTION, 1)
+		expect(first).toMatchObject({ total: 120, added: 120 })
+		const second = await grantConsumable(env.DB, 7301, EGO_POTION, 2)
+		expect(second).toMatchObject({ total: 360, added: 240 })
+		expect(second.id).toBeGreaterThan(first.id)
+		// A stacked item still lands on its one row.
+		const boost = await grantConsumable(env.DB, 7301, ROOM_BOOST, 2)
+		expect(await grantConsumable(env.DB, 7301, ROOM_BOOST, 3)).toEqual({
+			id: boost.id,
+			total: 5,
+			added: 3,
+		})
+
+		const unlocked = async () => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/consumables/v2/getUnlocked`, {
+				headers: await bearer('7301'),
+			})
+			return (await res.json()) as Array<{
+				ConsumableItemDesc: string
+				Ids: number[]
+				Count: number
+			}>
+		}
+		let entries = await unlocked()
+		expect(entries.filter((e) => e.ConsumableItemDesc === EGO_POTION)).toEqual([
+			expect.objectContaining({ Ids: [first.id, second.id, second.id + 1], Count: 120 }),
+		])
+		expect(entries.filter((e) => e.ConsumableItemDesc === ROOM_BOOST)).toEqual([
+			expect.objectContaining({ Ids: [boost.id], Count: 5 }),
+		])
+
+		const meter = async () =>
+			exports.default.fetch(`${ORIGIN}/api/consumables/v1/consume`, {
+				method: 'POST',
+				headers: { ...(await bearer('7301')), 'Content-Type': 'application/json' },
+				body: JSON.stringify({ Id: first.id, DeltaCount: 60 }),
+			})
+		// One metered minute: the running instance gets an entry of its own, since its count
+		// now differs from the full ones'.
+		await meter()
+		entries = (await unlocked()).filter((e) => e.ConsumableItemDesc === EGO_POTION)
+		expect(entries).toEqual([
+			expect.objectContaining({ Ids: [first.id], Count: 60 }),
+			expect.objectContaining({ Ids: [second.id, second.id + 1], Count: 120 }),
+		])
+		// The second minute spends that one potion, and only it.
+		await meter()
+		entries = (await unlocked()).filter((e) => e.ConsumableItemDesc === EGO_POTION)
+		expect(entries).toEqual([
+			expect.objectContaining({ Ids: [second.id, second.id + 1], Count: 120 }),
+		])
+	})
+
 	test('POST /api/consumables/v1/consume reduces the count and deletes the row at zero', async () => {
-		// Seed account 313 with two Supreme Pizza instances (counts 3 and 1).
-		await grantConsumable(env.DB, 313, 'Supreme Pizza', 3)
-		await grantConsumable(env.DB, 313, 'Supreme Pizza', 1)
+		// Seed account 313 with Supreme Pizza twice (3, then 1): ONE row, the second grant
+		// added to the first — same id, count 4.
+		const seeded = await grantConsumable(env.DB, 313, 'Supreme Pizza', 3)
+		const added = await grantConsumable(env.DB, 313, 'Supreme Pizza', 1)
+		// Not in the catalog, so one unit is 1.
+		expect(added).toEqual({ id: seeded.id, total: 4, added: 1 })
 
 		type Group = { ConsumableItemDesc: string; Ids: number[]; Count: number }
 		const pizza = async (sub = '313'): Promise<Group | undefined> => {
@@ -5855,7 +6007,8 @@ describe('econ endpoints', () => {
 
 		const before = (await pizza())!
 		expect(before.Count).toBe(4)
-		const [firstId, secondId] = before.Ids // firstId: count 3, secondId: count 1
+		expect(before.Ids).toEqual([seeded.id])
+		const firstId = seeded.id
 
 		// No token → 401.
 		expect(
@@ -5868,17 +6021,13 @@ describe('econ endpoints', () => {
 			).status
 		).toBe(401)
 
-		// Consume 1 from the count-3 instance → it drops to 2, still present.
+		// Consume 1 → the row drops to 3, still present; again → 2.
 		expect((await consume(firstId, 1)).status).toBe(200)
 		expect((await pizza())!.Count).toBe(3)
+		await consume(firstId, 1)
+		expect((await pizza())!).toMatchObject({ Ids: [firstId], Count: 2 })
 
-		// Consume the whole count-1 instance → its row is deleted.
-		await consume(secondId, 1)
-		const afterSecond = (await pizza())!
-		expect(afterSecond.Ids).not.toContain(secondId)
-		expect(afterSecond.Count).toBe(2)
-
-		// Over-consume the remaining instance (delta > count) → row deleted, group gone.
+		// Over-consume the row (delta > count) → row deleted, group gone.
 		await consume(firstId, 5)
 		expect(await pizza()).toBeUndefined()
 
@@ -6109,9 +6258,28 @@ describe('econ endpoints', () => {
 			// no end date), and the client posts the sale price it computes — which this server,
 			// which knows only list prices, would refuse as "Price has changed". The `Price` beside
 			// it is the list price and stands.
+			// The room boost bundles are the exception: the dump lists them unpriced, and they sell
+			// at the game's announced token prices.
+			const boost = ROOM_BOOST_PRICES[listing.PurchasableItemId]
+			if (boost !== undefined) {
+				expect(listing.Prices).toEqual([])
+				expect(served.Prices).toEqual([{ CurrencyType: 2, Price: boost, StorefrontSaleData: null }])
+				expect(served.SubscriberPrices).toEqual([
+					{ CurrencyType: 2, Price: subscriberPriceFor(boost), StorefrontSaleData: null },
+				])
+				continue
+			}
 			expect(served.Prices).toEqual(stripSale(listing.Prices))
 			expect(served.SubscriberPrices).toEqual(stripSale(listing.SubscriberPrices))
 		}
+		expect(
+			sf32025.StoreItems.filter((i) => ROOM_BOOST_PRICES[i.PurchasableItemId] !== undefined).map(
+				(i) => [i.GiftDrop.FriendlyName, i.Prices[0]?.Price]
+			)
+		).toEqual([
+			['Three Room Boost Bundle', 1500],
+			['Ten Room Boost Bundle', 4500],
+		])
 		expect(sf32025.SubscriberDiscountPercent).toBe(storeDump.SubscriberDiscountPercent)
 
 		// After the dump's listings: the equipment skins the game's own store never sold, from
@@ -6367,14 +6535,14 @@ describe('econ endpoints', () => {
 		const list = (await items.json()) as Array<{ friendlyName: string }>
 		expect(list.every((i) => i.friendlyName !== 'Supreme Pizza')).toBe(true)
 
-		// Buying it again stacks: a second instance, count summed to 2.
+		// Buying it again stacks onto the SAME row: one instance, the same id, count 2.
 		expect((await buy()).status).toBe(200)
 		const second = await unlocked()
 		expect(second).toHaveLength(1)
 		expect(second[0].Count).toBe(2)
 		expect(second[0].InitialCount).toBe(2)
-		expect(second[0].Ids).toHaveLength(2)
-		expect(second[0].CreatedAts).toHaveLength(2)
+		expect(second[0].Ids).toEqual(first[0].Ids)
+		expect(second[0].CreatedAts).toEqual(first[0].CreatedAts)
 	})
 
 	// The equipment-purchase test that lived here is gone: skins are awarded from weekly
@@ -9704,6 +9872,7 @@ describe('econ endpoints', () => {
 			'POST /api/consumables/v1/updateActive',
 			'POST /api/distanceMovedRewardTracks/distance',
 			'POST /api/equipment/v1/update',
+			'POST /api/freegifts/v1/sendmultiple',
 			'POST /api/gamerewards/v1/request',
 			'POST /api/influencerpartnerprogram/remove',
 			'POST /api/influencerpartnerprogram/support',
@@ -10513,10 +10682,33 @@ describe('discord role gift', () => {
 	test('runs from the scheduled handler and stays off without the var', async () => {
 		await onlyDiscordLinks([[9301, '900000000000000301', [ROLE_A]]])
 		const ctx = createExecutionContext()
-		await scheduled(createScheduledController(), env, ctx)
+		await scheduled(createScheduledController({ cron: DISCORD_ROLE_GIFT_CRON }), env, ctx)
 		await waitOnExecutionContext(ctx)
 		expect(await tokens(9301)).toBe(DEFAULT_STARTING_TOKENS)
 		expect(await getPendingGifts(env.DB, 9301)).toEqual([])
+	})
+
+	// The handler runs for EVERY trigger in wrangler.jsonc, and the gift keeps no ledger, so it
+	// must pay only on its own cron. An every-minute trigger added for something else once paid
+	// every supporter seven times in seven minutes.
+	test('pays only when its own cron fires, never on another trigger', async () => {
+		await onlyDiscordLinks([[9302, '900000000000000302', [ROLE_A]]])
+		await drainFrames()
+		const mapped = { ...env, DISCORD_ROLE_TOKENS: MAP }
+		const fire = async (cron: string) => {
+			const ctx = createExecutionContext()
+			await scheduled(createScheduledController({ cron }), mapped, ctx)
+			await waitOnExecutionContext(ctx)
+		}
+
+		for (const other of ['* * * * *', '0 5 * * *', '']) await fire(other)
+		expect(await tokens(9302)).toBe(DEFAULT_STARTING_TOKENS)
+		expect(await getPendingGifts(env.DB, 9302)).toEqual([])
+		expect(await drainFrames()).toEqual([])
+
+		await fire(DISCORD_ROLE_GIFT_CRON)
+		expect(await tokens(9302)).toBe(DEFAULT_STARTING_TOKENS + 2500)
+		expect(await getPendingGifts(env.DB, 9302)).toHaveLength(1)
 	})
 
 	test('boxes each holder of a mapped role its best role’s tokens, one box per account', async () => {
@@ -10840,7 +11032,7 @@ describe('room boosts', () => {
 		const first = '6f1d7a52-2c55-4b0e-9a8e-4f6a1c3b2d10'
 		const second = '0b9e3c4d-7a1f-4e2b-8c5d-1a2b3c4d5e6f'
 
-		const id = await grantConsumable(env.DB, 701, ROOM_BOOST_DESC, 10)
+		const { id } = await grantConsumable(env.DB, 701, ROOM_BOOST_DESC, 10)
 		expect(
 			(await consume({ Id: id, DeltaCount: 1, IsRRO: true, RequestId: first, RoomId: 2511 })).status
 		).toBe(200)
@@ -10859,7 +11051,7 @@ describe('room boosts', () => {
 		expect(await getRoomBoostCount(env.DB, 2511)).toBe(10)
 
 		// A boost with no existing room would be lost: it is not spent at all.
-		const kept = await grantConsumable(env.DB, 701, ROOM_BOOST_DESC, 2)
+		const { id: kept } = await grantConsumable(env.DB, 701, ROOM_BOOST_DESC, 2)
 		await consume({ Id: kept, DeltaCount: 1, RequestId: crypto.randomUUID(), RoomId: 99999999 })
 		await consume({ Id: kept, DeltaCount: 1, RequestId: crypto.randomUUID(), RoomId: null })
 		await consume({ Id: kept, DeltaCount: 1 })
@@ -10867,11 +11059,178 @@ describe('room boosts', () => {
 		expect(await boosts()).toHaveLength(2)
 
 		// Any other consumable ignores RequestId and RoomId, as before.
-		const pizza = await grantConsumable(env.DB, 701, 'Supreme Pizza', 2)
+		const { id: pizza } = await grantConsumable(env.DB, 701, 'Supreme Pizza', 2)
 		await consume({ Id: pizza, DeltaCount: 1, RequestId: crypto.randomUUID(), RoomId: 2511 })
 		expect(await owned(pizza)).toBe(1)
 		expect(await boosts()).toHaveLength(2)
 
 		await env.DB.prepare('DELETE FROM room_boost WHERE room_id = 2511').run()
+	})
+})
+
+const cooldownRow = (accountId: number) =>
+	env.DB.prepare('SELECT window_started_at, count FROM rate_limit WHERE key=?1')
+		.bind(`free-gift:${accountId}`)
+		.first<{ window_started_at: number; count: number }>()
+
+const FREE_GIFT_DESCS = sf300.StoreItems.map((item) => item.GiftDrop.ConsumableItemDesc)
+
+describe('Friend-o-tron', () => {
+	beforeEach(async () => {
+		await env.DB.prepare(`DELETE FROM rate_limit WHERE key LIKE 'free-gift:%'`).run()
+	})
+	const send = async (body: unknown, authenticated = true) =>
+		exports.default.fetch(`${ORIGIN}/api/freegifts/v1/sendmultiple`, {
+			method: 'POST',
+			headers: { ...(authenticated ? await bearer() : {}), 'Content-Type': 'application/json' },
+			body: JSON.stringify(body),
+		})
+	test('requires authentication and validates recipients before granting gifts', async () => {
+		expect((await send({ ToPlayerIds: [42] }, false)).status).toBe(401)
+		expect((await send({ ToPlayerIds: [] })).status).toBe(400)
+		expect((await send({ ToPlayerIds: [9999999] })).status).toBe(404)
+		expect((await send({ ToPlayerIds: [42], Message: 'a'.repeat(251) })).status).toBe(400)
+		expect(await cooldownRow(42)).toBeNull()
+	})
+	test('cooldown is per sender and invalid requests do not start it', async () => {
+		const before = (await getPendingGifts(env.DB, 42)).length
+		expect((await send({ ToPlayerIds: [42, 9999999] })).status).toBe(404)
+		expect(await cooldownRow(42)).toBeNull()
+		expect((await getPendingGifts(env.DB, 42)).length).toBe(before)
+		await env.DB.prepare(
+			`INSERT OR IGNORE INTO account(data) VALUES ('{"accountId":99042,"username":"FriendotronRecipient","displayName":"Recipient"}')`
+		).run()
+		expect((await send({ ToPlayerIds: [99042] })).status).toBe(200)
+		const other = await exports.default.fetch(`${ORIGIN}/api/freegifts/v1/sendmultiple`, {
+			method: 'POST',
+			headers: { ...(await bearer('99042')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ ToPlayerIds: [42] }),
+		})
+		expect(other.status).toBe(200)
+		expect((await send({ ToPlayerIds: [42] })).status).toBe(429)
+	})
+	test('stores both recipients and announces their matching boxes', async () => {
+		await env.DB.prepare(
+			`INSERT OR IGNORE INTO account(data) VALUES ('{"accountId":99042,"username":"FriendotronRecipient","displayName":"Recipient"}')`
+		).run()
+		const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName('global') as unknown as {
+			drainFrames(): Promise<
+				Array<{ accountId: number; notificationType: number; payload: Record<string, unknown> }>
+			>
+		}
+		await hub.drainFrames()
+		const response = await send({ ToPlayerIds: [42, 99042], Message: 'Enjoy!', GiftContext: 1300 })
+		expect(response.status).toBe(200)
+		const frames = await hub.drainFrames()
+		expect(frames).toHaveLength(2)
+		for (const accountId of [42, 99042]) {
+			const gift = (await getPendingGifts(env.DB, accountId)).at(-1)!
+			expect(gift).toMatchObject({ Message: 'Enjoy!', FromPlayerId: 42, GiftContext: 1300 })
+			// Each box holds its own draw from the food store, and the row it points at is that item.
+			expect(FREE_GIFT_DESCS).toContain(gift.ConsumableItemDesc)
+			expect(
+				await env.DB.prepare(
+					'SELECT account_id,consumable_item_desc,count FROM consumable WHERE id=?1'
+				)
+					.bind(gift.ConsumableMappingId)
+					.first()
+			).toEqual({
+				account_id: accountId,
+				consumable_item_desc: gift.ConsumableItemDesc,
+				// One unit in the item's own unit: an Ego Potion's is 120 seconds.
+				count: consumableUnitCount(gift.ConsumableItemDesc),
+			})
+			expect(frames.find((f) => f.accountId === accountId)).toMatchObject({
+				notificationType: NotificationType.GiftPackageReceivedImmediate,
+				payload: {
+					Id: gift.Id,
+					FromPlayerId: 42,
+					GiftContext: 1300,
+					AvatarItemType: null,
+					ConsumableItemDesc: gift.ConsumableItemDesc,
+				},
+			})
+		}
+	})
+	test('delivers one real box per distinct recipient and limits further sends for 24 hours', async () => {
+		const before = (await getPendingGifts(env.DB, 42)).length
+		const response = await send({ ToPlayerIds: [42, 42], Message: null, GiftContext: 1300 })
+		expect(response.status).toBe(200)
+		expect(await response.json()).toEqual({ Success: true, Error: null, error_id: null })
+		const gifts = await getPendingGifts(env.DB, 42)
+		expect(gifts.length).toBe(before + 1)
+		expect(gifts.at(-1)).toMatchObject({
+			Message: '',
+			FromPlayerId: 42,
+			AvatarItemType: null,
+		})
+		expect(FREE_GIFT_DESCS).toContain(gifts.at(-1)!.ConsumableItemDesc)
+		const rejected = await send({ ToPlayerIds: [42] })
+		expect(rejected.status).toBe(429)
+		expect(Number(rejected.headers.get('Retry-After'))).toBeGreaterThan(86390)
+		expect(await rejected.json()).toMatchObject({ Success: false, error_id: 'FreeGiftRateLimited' })
+		expect((await getPendingGifts(env.DB, 42)).length).toBe(gifts.length)
+		// Rejected sends don't push the window out: an hour from its end is still an hour.
+		const hourLeft = Math.floor(Date.now() / 1000) - 23 * 60 * 60
+		await env.DB.prepare(`UPDATE rate_limit SET window_started_at=?1 WHERE key='free-gift:42'`)
+			.bind(hourLeft)
+			.run()
+		const later = await send({ ToPlayerIds: [42] })
+		expect(later.status).toBe(429)
+		expect(Number(later.headers.get('Retry-After'))).toBeLessThanOrEqual(3600)
+		expect((await cooldownRow(42))?.window_started_at).toBe(hourLeft)
+		await env.DB.prepare(`UPDATE rate_limit SET window_started_at=?1 WHERE key='free-gift:42'`)
+			.bind(hourLeft - 60 * 60)
+			.run()
+		expect((await send({ ToPlayerIds: [42] })).status).toBe(200)
+		expect((await getPendingGifts(env.DB, 42)).length).toBe(gifts.length + 1)
+	})
+})
+
+describe('Friend-o-tron atomic delivery', () => {
+	beforeEach(async () => {
+		await env.DB.prepare(`DELETE FROM rate_limit WHERE key LIKE 'free-gift:%'`).run()
+	})
+	const send = async () =>
+		exports.default.fetch(`${ORIGIN}/api/freegifts/v1/sendmultiple`, {
+			method: 'POST',
+			headers: { ...(await bearer()), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ ToPlayerIds: [42], Message: null, GiftContext: 1300 }),
+		})
+	test('a failed box insert rolls back the consumable, allowing a retry', async () => {
+		const before = await env.DB.prepare(
+			'SELECT COUNT(*) n FROM consumable WHERE account_id=42'
+		).first()
+		await env.DB.prepare(
+			`CREATE TRIGGER fail_free_gift BEFORE INSERT ON received_gift
+			WHEN NEW.account_id=42 AND json_extract(NEW.data,'$.GiftContext')=1300
+			BEGIN SELECT RAISE(ABORT,'test gift storage failure'); END`
+		).run()
+		try {
+			expect((await send()).status).toBe(500)
+			expect(await cooldownRow(42)).toBeNull()
+			expect(
+				await env.DB.prepare('SELECT COUNT(*) n FROM consumable WHERE account_id=42').first()
+			).toEqual(before)
+		} finally {
+			await env.DB.prepare('DROP TRIGGER fail_free_gift').run()
+		}
+		expect(await (await send()).json()).toMatchObject({ Success: true })
+	})
+	test('concurrent requests cannot bypass the cooldown', async () => {
+		const before = (await getPendingGifts(env.DB, 42)).length
+		const replies = await Promise.all([send(), send()])
+		const bodies = await Promise.all(
+			replies.map((r: Response) => r.json() as Promise<{ Success: boolean }>)
+		)
+		expect(bodies.filter((b: { Success: boolean }) => b.Success)).toHaveLength(1)
+		expect((await getPendingGifts(env.DB, 42)).length).toBe(before + 1)
+		const gift = (await getPendingGifts(env.DB, 42)).at(-1)!
+		expect(gift.ConsumableMappingId).toBeGreaterThan(0)
+		expect(
+			await env.DB.prepare('SELECT account_id,consumable_item_desc FROM consumable WHERE id=?1')
+				.bind(gift.ConsumableMappingId)
+				.first()
+		).toEqual({ account_id: 42, consumable_item_desc: gift.ConsumableItemDesc })
 	})
 })

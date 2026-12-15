@@ -1,6 +1,7 @@
 import {
 	addUsernameChange,
 	addXp,
+	clearAccountIps,
 	clearDormSaveBlob,
 	clearPasswordHash,
 	createGift,
@@ -24,6 +25,7 @@ import {
 	listAccountIpsFor,
 	listRoleAccounts,
 	listSandboxAccounts,
+	markPlayerImagesDeleted,
 	movePlayerToDorm,
 	setListItems,
 	setRole,
@@ -77,7 +79,7 @@ import {
 	getCatalogItemById,
 	toCatalogSkin,
 } from '../../econ/src/catalog-db'
-import { countConsumable, grantConsumable } from '../../econ/src/consumables-db'
+import { consumableUnitCount, grantConsumable } from '../../econ/src/consumables-db'
 import { grantDiscordRoleGifts } from '../../econ/src/discord-role-gift'
 import { getEquipment, grantEquipment } from '../../econ/src/equipment-db'
 import { grantCustomAvatarItem, ownedCustomAvatarItemIds } from '../../econ/src/inventory-custom-db'
@@ -530,7 +532,8 @@ async function withReportTargets(db: D1Database, reports: ReportRow[]) {
 		...new Set(reports.flatMap((r) => (r.chat_message_id == null ? [] : [r.chat_message_id]))),
 	]
 	const [images, messages] = await Promise.all([
-		Promise.all(imageIds.map((id) => getImageById(db, id))),
+		// A photo made invisible is evidence all the same, so its name is still given.
+		Promise.all(imageIds.map((id) => getImageById(db, id, { includeDeleted: true }))),
 		Promise.all(messageIds.map((id) => getMessage(db, id))),
 	])
 	const names = new Map(imageIds.map((id, i) => [id, images[i]?.ImageName ?? null]))
@@ -1762,25 +1765,130 @@ async function giftSkin(c: Context<App>, playerId: number, row: CatalogRow, mess
 }
 
 /**
- * One of a consumable: a fresh `consumable` row (they stack, so there is no "already owns"
- * refusal — a second gift is a second one), and a box naming it by `ConsumableItemDesc` with
+ * Grant one of a consumable and store the box that names it, unannounced — the half of
+ * {@link giftConsumable} the room gift repeats per player before announcing the lot at once.
+ */
+async function bankConsumableGift(
+	db: D1Database,
+	playerId: number,
+	row: CatalogRow,
+	message: string
+): Promise<{
+	granted: { id: number; total: number; added: number }
+	gift: { id: number }
+	content: GiftContent
+}> {
+	const granted = await grantConsumable(db, playerId, row.item_key, CONSUMABLE_GIFT_COUNT)
+	// `added` is in the item's own unit (a potion's seconds), not CONSUMABLE_GIFT_COUNT units.
+	const preExisting = granted.total - granted.added
+	const content = staffGiftContent({
+		GiftContext: GIFT_CONTEXT_PURCHASED_GIFT_A,
+		ConsumableItemDesc: row.item_key,
+		ConsumableCount: CONSUMABLE_GIFT_COUNT,
+		ConsumableMappingId: granted.id,
+		ConsumablePreExistingCount: preExisting,
+		GiftRarity: row.rarity,
+		Message: message,
+	})
+	const gift = await createGift(db, playerId, content)
+	return { granted, gift, content }
+}
+
+/**
+ * One of a consumable to EVERYONE standing in a room right now, every instance of it — the
+ * consumable sibling of {@link giftRoomTokensHandler}, with the same live audience. Each
+ * player gets exactly the one-player gift's grant and box; the boxes are announced in ONE hub
+ * RPC. Only a consumable's id is taken (its `ConsumableItemDesc` or store id): skins and
+ * custom items are one-per-player and would need an "already owns" sweep this doesn't do.
+ */
+export async function giftRoomConsumableHandler(c: Context<App>) {
+	const roomId = Number(c.req.param('roomId'))
+	if (!Number.isInteger(roomId) || roomId <= 0) {
+		return c.json({ error: 'A numeric room id is required' }, 400)
+	}
+
+	const body = (await c.req.json().catch(() => ({}))) as { itemId?: unknown; message?: unknown }
+	const requested = typeof body.itemId === 'string' ? body.itemId.trim() : ''
+	if (requested === '') return c.json({ error: 'Enter a consumable id' }, 400)
+	const message = giftMessage(body)
+	if (message === undefined) return c.json({ error: GIFT_MESSAGE_TOO_LONG }, 400)
+
+	const found = await findGiftableItem(c.env.DB, requested)
+	if (found === null) return c.json({ error: 'No such item' }, 404)
+	if (found.kind !== 'consumable') {
+		return c.json(
+			{ error: 'That is not a consumable; only consumables can be gifted to a room' },
+			400
+		)
+	}
+	const row = found.row
+
+	const playerIds = await getPlayerIdsInRoom(c.env.DB, roomId)
+	if (playerIds.length === 0) {
+		return c.json({ error: 'Nobody is in that room right now' }, 404)
+	}
+
+	// A few at a time: each player is two D1 round trips, and a full room is a lot of them.
+	const frames: PlayerNotification[] = []
+	const giftIds: number[] = []
+	for (let i = 0; i < playerIds.length; i += ROOM_GIFT_CONCURRENCY) {
+		const chunk = playerIds.slice(i, i + ROOM_GIFT_CONCURRENCY)
+		const banked = await Promise.all(
+			chunk.map((playerId) => bankConsumableGift(c.env.DB, playerId, row, message))
+		)
+		banked.forEach(({ gift, content }, j) => {
+			giftIds.push(gift.id)
+			frames.push({
+				playerId: chunk[j],
+				notificationType: NotificationType.GiftPackageReceivedImmediate,
+				data: { ...giftFrame(gift.id, content) },
+			})
+		})
+	}
+	try {
+		await c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayers(frames)
+	} catch (err) {
+		logger.error('failed to announce a room consumable gift', {
+			roomId,
+			paidCount: playerIds.length,
+			error: err instanceof Error ? err.message : String(err),
+		})
+	}
+
+	await recordPlayerAudit(c, 'gift_consumable_room', {
+		roomId,
+		consumableItemDesc: row.item_key,
+		name: row.friendly_name,
+		count: CONSUMABLE_GIFT_COUNT,
+		message,
+		paid: playerIds,
+		giftIds,
+	})
+	logger.info('staff gifted a consumable to a room', {
+		moderatorId: staffId(c),
+		roomId,
+		consumableItemDesc: row.item_key,
+		paidCount: playerIds.length,
+	})
+	return c.json({
+		roomId,
+		consumableItemDesc: row.item_key,
+		name: row.friendly_name,
+		paid: playerIds,
+	})
+}
+
+const ROOM_GIFT_CONCURRENCY = 10
+
+/**
+ * One of a consumable: added to the player's one `consumable` row for the item (they stack,
+ * so there is no "already owns" refusal — a second gift makes it two), and a box naming it by `ConsumableItemDesc` with
  * `AvatarItemType` NULL, as a skin's is. The box also carries the granted row's id and the
  * player's count BEFORE this one, which is what lets opening it fire an accurate
  * `ConsumableMappingAdded`.
  */
 async function giftConsumable(c: Context<App>, playerId: number, row: CatalogRow, message: string) {
-	const preExisting = await countConsumable(c.env.DB, playerId, row.item_key)
-	const mappingId = await grantConsumable(c.env.DB, playerId, row.item_key, CONSUMABLE_GIFT_COUNT)
-	const content = staffGiftContent({
-		GiftContext: GIFT_CONTEXT_PURCHASED_GIFT_A,
-		ConsumableItemDesc: row.item_key,
-		ConsumableCount: CONSUMABLE_GIFT_COUNT,
-		ConsumableMappingId: mappingId,
-		ConsumablePreExistingCount: preExisting,
-		GiftRarity: row.rarity,
-		Message: message,
-	})
-	const gift = await createGift(c.env.DB, playerId, content)
+	const { granted, gift, content } = await bankConsumableGift(c.env.DB, playerId, row, message)
 
 	await recordPlayerAudit(c, 'gift_consumable', {
 		playerId,
@@ -1803,7 +1911,9 @@ async function giftConsumable(c: Context<App>, playerId: number, row: CatalogRow
 		consumableItemDesc: row.item_key,
 		name: row.friendly_name,
 		count: CONSUMABLE_GIFT_COUNT,
-		owned: preExisting + CONSUMABLE_GIFT_COUNT,
+		// Whole units held: the row is in the item's own unit (a potion's seconds), and a part
+		// used one still counts as one.
+		owned: Math.ceil(granted.total / consumableUnitCount(row.item_key)),
 		giftId: gift.id,
 	})
 }
@@ -1862,6 +1972,56 @@ export async function clearDormHandler(c: Context<App>) {
 	await recordPlayerAudit(c, 'clear_dorm', { playerId, ...cleared })
 	logger.info('staff cleared a dorm', { moderatorId: staffId(c), playerId, ...cleared })
 	return c.json({ playerId, ...cleared })
+}
+
+/**
+ * Delete a player's `account_ip` history — every address they have been seen from — for an
+ * account the ban-evasion IP arm keeps tying to somebody else's ban (a shared network, a
+ * VPN exit). `cleared` is how many addresses went; clearing an empty history succeeds, and
+ * is still logged. The account's `signupIp` and `lastLoginIp` stay, so those two still
+ * match, and the next token grant records the player's current address again.
+ */
+export async function clearIpsHandler(c: Context<App>) {
+	const playerId = playerIdParam(c)
+	if (playerId === null) return c.json({ error: 'A numeric player id is required' }, 400)
+
+	if ((await getAccount(c.env.DB, playerId)) === null) {
+		return c.json({ error: 'No such player' }, 404)
+	}
+	const cleared = await clearAccountIps(c.env.DB, playerId)
+
+	await recordPlayerAudit(c, 'clear_ips', { playerId, cleared })
+	logger.info('staff cleared an ip history', { moderatorId: staffId(c), playerId, cleared })
+	return c.json({ playerId, cleared })
+}
+
+/**
+ * Make every image a player has uploaded invisible — the griefing tool for an account whose
+ * pictures have to come down NOW, all of them. Each image is flagged deleted, made private
+ * and accessibility-locked (`markPlayerImagesDeleted`): it leaves every list and lookup
+ * `api` serves, the owner's own included, the player cannot make it public again, and
+ * `img` serves the default picture in its place. Nothing is removed from the table or the
+ * bucket, so the evidence stays.
+ *
+ * `marked` is how many images changed; running it again marks only what was uploaded
+ * since, succeeds with 0 when there is nothing, and is still logged.
+ */
+export async function markImagesInvisibleHandler(c: Context<App>) {
+	const playerId = playerIdParam(c)
+	if (playerId === null) return c.json({ error: 'A numeric player id is required' }, 400)
+
+	if ((await getAccount(c.env.DB, playerId)) === null) {
+		return c.json({ error: 'No such player' }, 404)
+	}
+	const marked = await markPlayerImagesDeleted(c.env.DB, playerId)
+
+	await recordPlayerAudit(c, 'mark_images_invisible', { playerId, marked })
+	logger.info('staff marked a player’s images invisible', {
+		moderatorId: staffId(c),
+		playerId,
+		marked,
+	})
+	return c.json({ playerId, marked })
 }
 
 /**
@@ -2262,6 +2422,29 @@ export async function getCuratedRowHandler(c: Context<App>) {
 	return c.json({
 		...(await curatedRowView(c.env.DB, list?.ItemIds ?? [])),
 		style: display?.style ?? 'standard',
+	})
+}
+
+/**
+ * `GET /api/featured-rooms` — the `staffpicks` row ("Featured This Week") for the homepage,
+ * in row order. PUBLIC, unlike everything else in this module: it is the same row `lists`
+ * serves the game for `/algorithmiclists/staffpicks`, resolved here because the browser has
+ * no `lists` host and would otherwise need a second call to `rooms` for the names. Only
+ * Public rooms are served — staff can pick a room that is later made private or deleted,
+ * and the homepage must not name it.
+ */
+export async function featuredRoomsHandler(c: Context<App>) {
+	const key = curatedRowKey('staffpicks')
+	const list = await getPlayerList(c.env.DB, key.creatorAccountId, key.type, key.name)
+	const { rooms } = await curatedRowView(c.env.DB, list?.ItemIds ?? [])
+	// The row changes when staff save it, so a minute of cache keeps a busy homepage from
+	// costing two reads a visitor.
+	c.header('cache-control', 'public, max-age=60')
+	return c.json({
+		title: CURATED_ROWS.staffpicks.title,
+		rooms: rooms
+			.filter((room) => !room.missing && room.accessibility === 1)
+			.map(({ roomId, name, imageName }) => ({ roomId, name, imageName })),
 	})
 }
 

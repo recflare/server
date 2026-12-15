@@ -17,9 +17,10 @@
  * move the blob's `lastLoginIp`, which stays what its name says; it only lands here. One
  * UPSERT per grant, so the cost is the same as the `lastLoginIp` write it sits beside.
  *
- * Rows are never deleted — not on account deletion either: the point of recording the
- * address is that it outlives the account it was recorded on, which is exactly what a
- * deleted-then-recreated evader relies on it not doing.
+ * Rows are never deleted by the system — not on account deletion either: the point of
+ * recording the address is that it outlives the account it was recorded on, which is exactly
+ * what a deleted-then-recreated evader relies on it not doing. The one exception is a staff
+ * member clearing an account's history by hand ({@link clearAccountIps}).
  *
  * An IP is personal data and a coarse identity (households and carrier networks share one),
  * so this is a moderation record, read by staff and by the evasion arm, and nothing on the
@@ -156,4 +157,18 @@ export async function listAccountIpsFor(
 		}
 	}
 	return byAccount
+}
+
+/**
+ * Forget every address `accountId` has been seen from, answering how many rows went — the
+ * staff panel's "Clear IPs", for an account an IP match keeps wrongly tying to someone
+ * else's ban. Only this table: the blob's `signupIp` and `lastLoginIp` are untouched, and
+ * the account's next token grant records its current address again.
+ */
+export async function clearAccountIps(db: D1Database, accountId: number): Promise<number> {
+	const result = await db
+		.prepare('DELETE FROM account_ip WHERE account_id = ?1')
+		.bind(accountId)
+		.run()
+	return result.meta.changes
 }

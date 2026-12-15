@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 
 import { COACH_ACCOUNT_ID } from '../../../api/src/custom-avatar-items-load'
-import { call, isStaff, useAction, usernamesFor, where } from './api'
+import { call, isStaff, tokenAccountId, useAction, usernamesFor, where } from './api'
 
 import type { CustomAvatarItem } from '../../../api/src/custom-avatar-items-db'
 import type { SavedInvention } from '../../../api/src/inventions-db'
@@ -281,6 +281,12 @@ export function ItemPage({
 				</dl>
 			</section>
 
+			{/* The creator's own player-made item: publish or unpublish it here. `api` checks it
+			    is theirs. A first-party item has no creator to offer it to. */}
+			{!firstParty && tokenAccountId() === item.CreatorAccountId && (
+				<PublishToggle item={item} onChange={setItem} />
+			)}
+
 			{/* Staff only, and cosmetic: `api` checks the token's role on the delete itself.
 			    Not offered on a first-party (Coach) item, which `api` refuses to delete. */}
 			{isStaff() && item.CreatorAccountId !== COACH_ACCOUNT_ID && (
@@ -293,6 +299,61 @@ export function ItemPage({
 				/>
 			)}
 		</main>
+	)
+}
+
+/**
+ * Publish or unpublish the creator's own item, through `api`'s
+ * `PUT /api/customAvatarItems/v1/:id`: the game's edit, which takes every field and leaves
+ * the null ones alone, so only `Accessibility` changes. 1 is what published shirts carry.
+ */
+function PublishToggle({
+	item,
+	onChange,
+}: {
+	item: CustomAvatarItem
+	onChange: (item: CustomAvatarItem) => void
+}) {
+	const { pending, error, done, run } = useAction()
+	const published = item.Accessibility !== 0
+	return (
+		<section className="card">
+			<h2>{published ? 'Published' : 'Not published yet'}</h2>
+			<p className="muted">
+				{published
+					? 'Anyone can find this item in the store. Unpublish it to take it out of the store. Players who already have it keep it.'
+					: 'Only you can see this item. Publish it to put it in the store.'}
+			</p>
+			<button
+				type="button"
+				className={published ? '' : 'primary'}
+				disabled={pending}
+				onClick={() =>
+					void run(async () => {
+						const res = await call<{ Value: CustomAvatarItem | null; Error: string | null }>(
+							`${where().api}/api/customAvatarItems/v1/${item.CustomAvatarItemId}`,
+							{
+								method: 'PUT',
+								authed: true,
+								json: {
+									Name: null,
+									Description: null,
+									Price: null,
+									Accessibility: published ? 0 : 1,
+								},
+							}
+						)
+						if (!res.Value) throw new Error(res.Error ?? 'That didn’t work. Try again.')
+						onChange(res.Value)
+						return res.Value.Accessibility !== 0 ? 'Published.' : 'Unpublished.'
+					})
+				}
+			>
+				{pending ? 'Saving…' : published ? 'Unpublish' : 'Publish'}
+			</button>
+			{error && <p className="error">{error}</p>}
+			{done && <p className="ok">{done}</p>}
+		</section>
 	)
 }
 
@@ -314,26 +375,22 @@ export function inventionIdFromPath(path: string): number | null {
 }
 
 /**
- * The invention, or null when there's no PUBLISHED invention with that id.
- *
- * Read through `api`'s `GET /api/inventions/v2/batch?id=<id>` WITHOUT the session token,
- * deliberately: auth there only widens the answer to the caller's own unpublished
- * inventions, and this page is a public link, so it shows what anyone could see. Not
- * `GET /api/inventions/v1`, which serves an unpublished invention to anyone.
+ * Published inventions for visitors; staff also see unpublished ones so a report's
+ * link still opens the invention and its deletion controls after it is unpublished.
+ * The API verifies staff access. Ordinary visitors read anonymously, including creators.
  */
-async function fetchPublishedInvention(inventionId: number): Promise<SavedInvention | null> {
+async function fetchInvention(inventionId: number, staff: boolean): Promise<SavedInvention | null> {
 	const found = await call<SavedInvention[]>(
-		`${where().api}/api/inventions/v2/batch?id=${inventionId}`
+		`${where().api}/api/inventions/v2/batch?id=${inventionId}`,
+		{ authed: staff }
 	)
 	if (!Array.isArray(found)) return null
-	// The route already drops unpublished inventions for an anonymous caller; checked again
-	// so this page can't show one if that ever changes.
-	return found.find((i) => i.InventionId === inventionId && i.IsPublished) ?? null
+	return found.find((i) => i.InventionId === inventionId && (i.IsPublished || staff)) ?? null
 }
 
 /**
- * A published invention's page, at `/d/store/invention/<id>` — the store share link's
- * shape, like the custom avatar item page above. Public: no sign-in needed.
+ * An invention's store share page. Public for published inventions; staff may also
+ * inspect and delete unpublished inventions.
  */
 export function InventionPage({
 	inventionId,
@@ -341,11 +398,12 @@ export function InventionPage({
 	navigate,
 }: {
 	inventionId: number
-	/** Whether `/api/config` has landed — `where()` has no hostnames before it. */
+	/** Whether the worker hosts and the session have resolved. */
 	ready: boolean
 	navigate: (to: string) => void
 }) {
-	// undefined = not fetched yet; null = no published invention with this id.
+	const staff = isStaff()
+	// undefined = not fetched yet; null = no visible invention with this id.
 	const [invention, setInvention] = useState<SavedInvention | null | undefined>(undefined)
 	const [creator, setCreator] = useState<PublicAccount | null>(null)
 	const [error, setError] = useState('')
@@ -357,16 +415,23 @@ export function InventionPage({
 		setCreator(null)
 		setError('')
 		if (!ready) return
-		void fetchPublishedInvention(inventionId)
+		let cancelled = false
+		void fetchInvention(inventionId, staff)
 			.then((found) => {
+				if (cancelled) return
 				setInvention(found)
 				if (found)
-					void usernamesFor([found.CreatorPlayerId]).then((names) =>
-						setCreator(names.get(found.CreatorPlayerId) ?? null)
-					)
+					void usernamesFor([found.CreatorPlayerId]).then((names) => {
+						if (!cancelled) setCreator(names.get(found.CreatorPlayerId) ?? null)
+					})
 			})
-			.catch((e) => setError(e instanceof Error ? e.message : String(e)))
-	}, [inventionId, ready])
+			.catch((e) => {
+				if (!cancelled) setError(e instanceof Error ? e.message : String(e))
+			})
+		return () => {
+			cancelled = true
+		}
+	}, [inventionId, ready, staff])
 
 	if (error) {
 		return (
@@ -442,6 +507,7 @@ export function InventionPage({
 
 			<section className="card">
 				<h2>About this invention</h2>
+				{!invention.IsPublished && <p className="muted">Unpublished · Visible to staff only.</p>}
 				<dl className="facts">
 					<dt>Price</dt>
 					<dd>{price}</dd>
@@ -454,7 +520,11 @@ export function InventionPage({
 						{invention.Tags?.length ? invention.Tags.map((t) => `#${t.Tag}`).join(' ') : 'None'}
 					</dd>
 					<dt>Published</dt>
-					<dd>{formatDate(invention.FirstPublishedAt ?? invention.CreatedAt)}</dd>
+					<dd>
+						{invention.FirstPublishedAt || invention.IsPublished
+							? formatDate(invention.FirstPublishedAt ?? invention.CreatedAt)
+							: 'Never'}
+					</dd>
 					<dt>Updated</dt>
 					<dd>{formatDate(invention.ModifiedAt)}</dd>
 					<dt>Invention id</dt>

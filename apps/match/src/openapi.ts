@@ -59,6 +59,13 @@ export const UNAUTHORIZED_RESPONSE = { description: 'Missing or invalid bearer t
 /** Bearer-JWT security requirement, for the auth-gated routes. */
 export const AUTHED = [{ bearerAuth: [] }]
 
+/** `PUT /player/nowplaying` — the song the player just started, in seconds. */
+export const NowPlayingRequest = z.object({
+	title: z.string(),
+	position: z.number(),
+	duration: z.number(),
+})
+
 /**
  * RoomInstanceType enum, by value. `Dormroom` instances are private; `Public` are the
  * shared, joinable ones matchmaking reuses.
@@ -137,6 +144,29 @@ export const PlayerDto = z.object({
 	voiceConnectionInfo: z.null(),
 	voiceServerId: z.null(),
 	experiments: z.null(),
+})
+
+/** The song a friend is sharing, inside their presence, and how far into it they are. */
+const NowPlayingDto = z.object({
+	title: z.string(),
+	position: z.number().int(),
+	duration: z.number().int(),
+})
+
+/**
+ * A player as the batch lookup (`/player`) serves them: their presence plus what the room
+ * they are standing in means for them. Both flags are false for a player in no room.
+ */
+export const BatchPlayerDto = PlayerDto.extend({
+	nowPlaying: NowPlayingDto.optional().describe(
+		'The song the player is sharing. Only present for the caller themselves and their friends'
+	),
+	hasAntiCheat: z
+		.boolean()
+		.describe('The room the player is in has anticheat switched on (its owner’s setting)'),
+	hasMakerPen: z
+		.boolean()
+		.describe('The player holds `CAN_USE_MAKER_PEN` in the subroom they are standing in'),
 })
 
 /**

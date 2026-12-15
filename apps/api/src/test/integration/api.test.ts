@@ -11,10 +11,12 @@ import {
 	GAME_VERSION,
 	getImageByName,
 	grantInvention,
+	isImageNameDeleted,
 	IMAGE_SCHEMA_DDL,
 	INVENTORY_INVENTION_SCHEMA_DDL,
 	LEVEL_REQUIRED_XP,
 	LEVEL_REWARDS,
+	markPlayerImagesDeleted,
 	MAX_LEVEL,
 	MessageType,
 	NOTIFICATION_SCHEMA_DDL,
@@ -107,6 +109,8 @@ const ORIGIN = 'https://example.com'
 
 /** The PNG signature — the least an upload route accepts as an image. */
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+/** A PNG no other upload shares: uploadsaved refuses bytes it has already stored. */
+const freshPng = () => new Uint8Array([...PNG_BYTES, ...crypto.getRandomValues(new Uint8Array(16))])
 
 // `/api/rooms/v1/verifyRole` reads room roles from the shared recflare D1. Set
 // up the schema (matching the rooms worker's migration) + a couple of rooms.
@@ -4376,7 +4380,7 @@ describe('public endpoints', () => {
 		const commaSeparated = await batch(`id=${first.InventionId},999999`)
 		expect(commaSeparated.map((i) => i.InventionId)).toEqual([first.InventionId])
 
-		// The draft is hidden from everyone but its creator.
+		// The draft is hidden from ordinary visitors; its creator can still read it.
 		expect((await batch(`id=${draft.InventionId}`)).map((i) => i.InventionId)).toEqual([])
 		expect((await batch(`id=${draft.InventionId}`, '9999')).map((i) => i.InventionId)).toEqual([])
 		expect((await batch(`id=${draft.InventionId}`, '5566')).map((i) => i.InventionId)).toEqual([
@@ -4385,6 +4389,80 @@ describe('public endpoints', () => {
 
 		// No ids at all → an empty list, not an error.
 		expect(await batch('')).toEqual([])
+	})
+
+	test('invention batches let staff inspect unpublished inventions for moderation', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v6/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5568')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'Reported Invention', inventionDataFilename: 'reported.inv' }),
+		})
+		const { Invention } = (await save.json()) as InventionSaveResult
+		const id = Invention.InventionId
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v3/publish?inventionId=${id}`, {
+			headers: await bearer('5568'),
+		})
+		const report = await createReport(env.DB, {
+			reporterPlayerId: 5569,
+			reportedPlayerId: 5568,
+			inventionId: id,
+		})
+		const unpublished = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/unpublish`, {
+			method: 'POST',
+			headers: { ...(await bearer('5568')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id }),
+		})
+		expect(await unpublished.json()).toMatchObject({ Success: true })
+
+		// Both batch transports apply the same verified permission, including inherited roles.
+		for (const method of ['GET', 'POST'] as const) {
+			for (const role of [null, 'gameClient', 'artteam', 'moderator', 'developer', 'admin']) {
+				const headers = role === null ? {} : await bearer('5569', [role])
+				const res = await exports.default.fetch(
+					`${ORIGIN}/api/inventions/v2/batch${method === 'GET' ? `?id=${id}&id=999999` : ''}`,
+					{
+						method,
+						headers,
+						...(method === 'POST' && { body: new URLSearchParams({ id: `${id},999999` }) }),
+					}
+				)
+				expect(res.status).toBe(200)
+				const found = (await res.json()) as SavedInvention[]
+				const staff = ['moderator', 'developer', 'admin'].includes(role ?? '')
+				expect(found.map((i) => i.InventionId)).toEqual(staff ? [id] : [])
+				if (staff) expect(found[0]?.IsPublished).toBe(false)
+			}
+			// An unverified staff claim grants no visibility.
+			const forged = await bearer('5569', ['admin'])
+			forged.Authorization += 'invalid'
+			const denied = await exports.default.fetch(
+				`${ORIGIN}/api/inventions/v2/batch${method === 'GET' ? `?id=${id}` : ''}`,
+				{
+					method,
+					headers: forged,
+					...(method === 'POST' && { body: new URLSearchParams({ id: String(id) }) }),
+				}
+			)
+			expect(await denied.json()).toEqual([])
+		}
+
+		// Viewing it leads to the existing audited takedown even after unpublication.
+		const deleted = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
+			method: 'POST',
+			headers: { ...(await bearer('5569', ['moderator'])), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id }),
+		})
+		expect(await deleted.json()).toMatchObject({ Success: true })
+		const gone = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/batch?id=${id}`, {
+			headers: await bearer('5569', ['moderator']),
+		})
+		expect(await gone.json()).toEqual([])
+		expect((await getReportById(env.DB, report.id))?.invention_id).toBe(id)
+		const audit = await env.DB.prepare(
+			"SELECT player_id, data FROM audit_log WHERE action = 'delete_invention' ORDER BY audit_log_id DESC"
+		).first<{ player_id: number; data: string }>()
+		expect(audit?.player_id).toBe(5569)
+		expect(JSON.parse(audit!.data)).toMatchObject({ inventionId: id, creatorPlayerId: 5568 })
 	})
 
 	test('POST /api/inventions/v2/batch reads the ids from a form body', async () => {
@@ -5906,8 +5984,8 @@ describe('custom avatar items', () => {
 	})
 
 	test('POST rejects either oversized file before writing anything to R2', async () => {
-		const previous = env.RECFLARE_MAX_API_UPLOAD_BYTES
-		env.RECFLARE_MAX_API_UPLOAD_BYTES = '3'
+		const previous = env.MAX_API_UPLOAD_BYTES
+		env.MAX_API_UPLOAD_BYTES = '3'
 		try {
 			const objectsBefore = (await env.IMAGES.list({ prefix: 'avatar-item/' })).objects.length
 			const upload = async (thumbnail: Uint8Array, design: Uint8Array) => {
@@ -5948,7 +6026,7 @@ describe('custom avatar items', () => {
 				objectsBefore
 			)
 		} finally {
-			env.RECFLARE_MAX_API_UPLOAD_BYTES = previous
+			env.MAX_API_UPLOAD_BYTES = previous
 		}
 	})
 
@@ -7491,6 +7569,54 @@ describe('player warnings', () => {
 })
 
 describe('rooms', () => {
+	test('POST /api/rooms/v3/report files a report row against the room', async () => {
+		const url = `${ORIGIN}/api/rooms/v3/report`
+		const post = async (fields: Record<string, string>, sub: string | null = '42') =>
+			exports.default.fetch(url, {
+				method: 'POST',
+				headers: {
+					...(sub === null ? {} : await bearer(sub)),
+					'Content-Type': 'application/x-www-form-urlencoded',
+				},
+				body: new URLSearchParams(fields).toString(),
+			})
+
+		// The body the client sends. Room 3 is owned by account 1; 42 reports it.
+		const res = await post({ RoomId: '3', Details: 'test', ReportCategory: '103' })
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({ success: true, error: '' })
+
+		// One row in the shared report table, marked as a room report by `reported_room_id`,
+		// with the reported player filled in FROM the room. `room_id` stays null: it is where
+		// a player report was filed from, and would make this row read as a player report.
+		const row = await env.DB.prepare('SELECT * FROM report WHERE reported_room_id = ?1')
+			.bind(3)
+			.first<Record<string, unknown>>()
+		expect(row).toMatchObject({
+			reporter_player_id: 42,
+			reported_player_id: 1, // the room's creator
+			report_category: 103,
+			details: 'test',
+			reported_room_id: 3,
+			room_id: null,
+			event_id: null,
+			invention_id: null,
+			image_id: null,
+			banned: 0,
+		})
+
+		const noId = await post({ Details: 'x' })
+		expect(noId.status).toBe(400)
+		expect(await noId.json()).toEqual({ success: false, error: 'RoomId is required' })
+
+		const unknown = await post({ RoomId: '999999' })
+		expect(unknown.status).toBe(404)
+		expect(await unknown.json()).toEqual({ success: false, error: 'No such room' })
+
+		// Auth-gated: the reporter comes from the token.
+		expect((await post({ RoomId: '3' }, null)).status).toBe(401)
+	})
+
 	test('POST /api/rooms/v1/verifyRole checks creator + room roles', async () => {
 		const verify = async (fields: Record<string, string>, sub?: string): Promise<boolean> => {
 			const res = await exports.default.fetch(`${ORIGIN}/api/rooms/v1/verifyRole`, {
@@ -7555,6 +7681,238 @@ describe('images', () => {
 		expect(meta.CheerCount).toBe(0)
 	})
 
+	// Uploads are meant to be fresh captures: the same bytes a second time is a re-post.
+	test('POST /api/images/v4/uploadsaved refuses a file that is already stored', async () => {
+		const upload = async (bytes: Uint8Array<ArrayBuffer>, accountId = '42') => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
+			fd.append('image', new File([bytes], 'photo.png', { type: 'image/png' }))
+			return exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer(accountId),
+				body: fd,
+			})
+		}
+		const bytes = new Uint8Array([...PNG_BYTES, 0xd0, 0x0b, 0x1e, 0x01])
+		const first = await upload(bytes)
+		expect(first.status).toBe(200)
+		const { ImageName } = (await first.json()) as { ImageName: string }
+		const count = async () =>
+			(await env.DB.prepare('SELECT COUNT(*) AS n FROM image').first<{ n: number }>())!.n
+		const before = await count()
+		const objects = (await env.IMAGES.list()).objects.length
+
+		// The same account again, and somebody else: both refused, nothing recorded or stored.
+		for (const accountId of ['42', '43']) {
+			const again = await upload(bytes, accountId)
+			expect(again.status).toBe(409)
+			expect(await again.json()).toEqual({ error: 'This image has already been uploaded' })
+		}
+		expect(await count()).toBe(before)
+		expect((await env.IMAGES.list()).objects.length).toBe(objects)
+
+		// One byte different is a different image.
+		expect((await upload(new Uint8Array([...bytes, 1]))).status).toBe(200)
+
+		// The hash never reaches a client: it is a column beside the blob, not a key in it.
+		const row = await env.DB.prepare('SELECT data, hash FROM image WHERE image_name = ?1')
+			.bind(ImageName)
+			.first<{ data: string; hash: string }>()
+		expect(row!.hash).toMatch(/^[0-9a-f]{64}$/)
+		expect(row!.data).not.toContain(row!.hash)
+
+		// Really deleting the image frees its bytes to be uploaded again.
+		const del = await exports.default.fetch(`${ORIGIN}/api/images/v1/deletesaved`, {
+			method: 'POST',
+			headers: { ...(await bearer()), 'content-type': 'application/json' },
+			body: JSON.stringify({ ImageName }),
+		})
+		expect(del.status).toBe(200)
+		expect((await upload(bytes)).status).toBe(200)
+	})
+
+	// A banned account still holds a token, so the upload route has to refuse it itself.
+	test('POST /api/images/v4/uploadsaved refuses a banned account, and lets it back in after', async () => {
+		const upload = async () => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
+			return exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7741'),
+				body: fd,
+			})
+		}
+		const ban = await env.DB.prepare(
+			`INSERT INTO report (reporter_player_id, reported_player_id, created_at, banned)
+			 VALUES (1, 7741, ?1, 1) RETURNING id`
+		)
+			.bind(new Date().toISOString())
+			.first<{ id: number }>()
+		const objectsBefore = (await env.IMAGES.list()).objects.length
+
+		const refused = await upload()
+		expect(refused.status).toBe(403)
+		expect(await refused.json()).toEqual({ error: 'Account is banned' })
+		// Nothing stored, nothing recorded.
+		expect((await env.IMAGES.list()).objects.length).toBe(objectsBefore)
+		const rows = await env.DB.prepare(
+			'SELECT COUNT(*) AS n FROM image WHERE player_id = 7741'
+		).first<{
+			n: number
+		}>()
+		expect(rows?.n).toBe(0)
+
+		// A ban that has served its time no longer blocks.
+		await env.DB.prepare('UPDATE report SET ban_expires = ?2 WHERE id = ?1')
+			.bind(ban!.id, '2020-01-01T00:00:00.000Z')
+			.run()
+		expect((await upload()).status).toBe(200)
+	})
+
+	// The same reach matchmake gives a ban: an account sharing an address with a banned one
+	// is refused too, unless the operator has turned that arm off.
+	test('POST /api/images/v4/uploadsaved refuses an account evasion matching links to a ban', async () => {
+		const seed = (accountId: number) =>
+			env.DB.prepare('INSERT INTO account (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({ accountId, username: `Evader${accountId}`, signupIp: '203.0.113.77' })
+				)
+				.run()
+		await seed(7742) // banned
+		await seed(7743) // same network, not banned itself
+		await env.DB.prepare(
+			`INSERT INTO report (reporter_player_id, reported_player_id, created_at, banned)
+			 VALUES (1, 7742, ?1, 1)`
+		)
+			.bind(new Date().toISOString())
+			.run()
+		const upload = async () => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
+			return exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7743'),
+				body: fd,
+			})
+		}
+
+		expect((await upload()).status).toBe(403)
+
+		const original = env.BAN_EVASION_MATCH
+		try {
+			env.BAN_EVASION_MATCH = 'off'
+			expect((await upload()).status).toBe(200)
+		} finally {
+			env.BAN_EVASION_MATCH = original
+		}
+	})
+
+	// The room in imgMeta is the uploader's claim, and it is what lands a photo in that room's
+	// feed — so it only sticks when presence agrees.
+	test('POST /api/images/v4/uploadsaved drops a room the caller is not standing in', async () => {
+		const stand = (roomInstance: unknown, expiresIn = 600) =>
+			env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({
+						accountId: 7750,
+						roomInstance,
+						expiresAt: Math.floor(Date.now() / 1000) + expiresIn,
+					})
+				)
+				.run()
+		const uploadedRoom = async (roomId: number) => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1, roomId }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
+			const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7750'),
+				body: fd,
+			})
+			// Never refused: the photo is stored either way, with or without the room.
+			expect(res.status).toBe(200)
+			const { ImageName } = (await res.json()) as { ImageName: string }
+			const row = await env.DB.prepare(
+				'SELECT room_id, player_id FROM image WHERE image_name = ?1'
+			)
+				.bind(ImageName)
+				.first<{ room_id: number | null; player_id: number }>()
+			expect(row?.player_id).toBe(7750)
+			return row!.room_id
+		}
+
+		// No presence at all (a scripted upload).
+		expect(await uploadedRoom(7801)).toBeNull()
+		// Standing in a different room.
+		await stand({ roomInstanceId: 8801, roomId: 7802 })
+		expect(await uploadedRoom(7801)).toBeNull()
+		// Signed in but in no room.
+		await stand(null)
+		expect(await uploadedRoom(7801)).toBeNull()
+		// In the room, but the presence has lapsed.
+		await stand({ roomInstanceId: 8802, roomId: 7801 }, -1)
+		expect(await uploadedRoom(7801)).toBeNull()
+		// Actually there.
+		await stand({ roomInstanceId: 8802, roomId: 7801 })
+		expect(await uploadedRoom(7801)).toBe(7801)
+	})
+
+	// A tag attaches another player to the photo, so it only sticks for someone presence
+	// puts in the uploader's room instance at upload time.
+	test('POST /api/images/v4/uploadsaved drops tagged players who are not in the instance', async () => {
+		const stand = (accountId: number, roomInstance: unknown, expiresIn = 600) =>
+			env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({
+						accountId,
+						roomInstance,
+						expiresAt: Math.floor(Date.now() / 1000) + expiresIn,
+					})
+				)
+				.run()
+		const uploadedTags = async (playerIds: unknown, roomId = 7811) => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1, roomId, playerIds }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
+			const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7760'),
+				body: fd,
+			})
+			// Never refused: the photo is stored either way, with whichever tags hold up.
+			expect(res.status).toBe(200)
+			const { ImageName } = (await res.json()) as { ImageName: string }
+			const row = await env.DB.prepare('SELECT data FROM image WHERE image_name = ?1')
+				.bind(ImageName)
+				.first<{ data: string }>()
+			return (JSON.parse(row!.data) as { TaggedPlayerIds?: number[] }).TaggedPlayerIds ?? []
+		}
+		const here = { roomInstanceId: 8811, roomId: 7811 }
+
+		// 7761 shares the instance; 7762 is in another instance of the same room; 7763 is
+		// in the instance but lapsed; 7764 is signed in but in no room; 7765 has no presence.
+		await stand(7761, here)
+		await stand(7762, { roomInstanceId: 8812, roomId: 7811 })
+		await stand(7763, here, -1)
+		await stand(7764, null)
+		const claimed = [7761, 7762, 7763, 7764, 7765]
+
+		// The uploader has no presence at all (a scripted upload): nobody is tagged.
+		expect(await uploadedTags(claimed)).toEqual([])
+		// The uploader is signed in but in no room.
+		await stand(7760, null)
+		expect(await uploadedTags(claimed)).toEqual([])
+		// The uploader is in the instance: only the player actually there with them sticks,
+		// themself included, repeats and non-numbers aside.
+		await stand(7760, here)
+		expect(await uploadedTags(claimed)).toEqual([7761])
+		expect(await uploadedTags([7761, 7760, 7761, '7762', null])).toEqual([7761, 7760])
+		// The tags are judged by the instance, not by the room the upload claims.
+		expect(await uploadedTags(claimed, 0)).toEqual([7761])
+	})
+
 	// The part's filename and content-type are the uploader's claims, and the `img`
 	// worker serves the object under whatever type is stored — so an HTML body under an
 	// image name would be a page on the image origin. The bytes decide, and only images
@@ -7578,7 +7936,7 @@ describe('images', () => {
 		const fd = new FormData()
 		fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
 		// A real PNG posted as a JPEG under an HTML name.
-		fd.append('image', new File([PNG_BYTES], 'photo.html', { type: 'text/html' }))
+		fd.append('image', new File([freshPng()], 'photo.html', { type: 'text/html' }))
 		const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
 			method: 'POST',
 			headers: await bearer(),
@@ -8114,6 +8472,20 @@ describe('images', () => {
 	})
 
 	test('POST /api/images/v4/uploadsaved records metadata from imgMeta', async () => {
+		// The room is only recorded for a caller standing in it, and a tag only for a player
+		// in that instance with them (presence is `match`'s; seeded straight into the table
+		// here).
+		for (const accountId of [42, 5, 6]) {
+			await env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({
+						accountId,
+						roomInstance: { roomInstanceId: 8877, roomId: 777 },
+						expiresAt: Math.floor(Date.now() / 1000) + 600,
+					})
+				)
+				.run()
+		}
 		const fd = new FormData()
 		// The client's real imgMeta shape (tagged players are `playerIds`).
 		fd.append(
@@ -8126,7 +8498,7 @@ describe('images', () => {
 				accessibility: 2,
 			})
 		)
-		fd.append('image', new File([PNG_BYTES], 'pic.png', { type: 'image/png' }))
+		fd.append('image', new File([freshPng()], 'pic.png', { type: 'image/png' }))
 		const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
 			method: 'POST',
 			headers: await bearer('42'),
@@ -8356,6 +8728,104 @@ describe('images', () => {
 		expect((await getImageByName(env.DB, locked))!.Accessibility).toBe(0)
 	})
 
+	// www's "Delete images": every image of the account flagged deleted, private and
+	// locked. Nothing here serves one afterwards — not even to its owner — and nobody else's
+	// image is touched.
+	test('an account’s images marked deleted leave every image read, the owner’s included', async () => {
+		const mine = [
+			await createImage(env.DB, { imageName: 'grief/a.jpg', playerId: 7770, roomId: 7771 }),
+			await createImage(env.DB, { imageName: 'grief/b.jpg', playerId: 7770, accessibility: 0 }),
+			await createImage(env.DB, { imageName: 'grief/thumb.jpg', playerId: 7770, type: 4 }),
+		]
+		const theirs = await createImage(env.DB, {
+			imageName: 'grief/bystander.jpg',
+			playerId: 7772,
+			roomId: 7771,
+			taggedPlayerIds: [7770],
+		})
+		await env.IMAGES.put('grief/a.jpg', new Uint8Array([1, 2, 3]))
+
+		const owner = await bearer('7770')
+		const names = async (path: string, headers: Record<string, string> = owner) =>
+			(
+				(await (await exports.default.fetch(`${ORIGIN}${path}`, { headers })).json()) as Array<{
+					ImageName: string
+				}>
+			).map((i) => i.ImageName)
+		const reads = [
+			'/api/images/v4/player/7770?skip=0&take=50',
+			'/api/images/v3/feed/player/7770?skip=0&take=50',
+			'/api/images/v4/room/7771?skip=0&take=50',
+			`/api/images/v5/bulk?ids=${[...mine, theirs].map((i) => i.Id).join(',')}`,
+		]
+		// Before: the owner sees their own two photos (the private one too) wherever a list
+		// is theirs, and the bystander's wherever it is public.
+		expect((await names(reads[0])).sort()).toEqual(['grief/a.jpg', 'grief/b.jpg'])
+
+		expect(await markPlayerImagesDeleted(env.DB, 7770)).toBe(3)
+		// Again marks nothing: they are already deleted.
+		expect(await markPlayerImagesDeleted(env.DB, 7770)).toBe(0)
+
+		// Stored: deleted, private and locked, every one — and the bystander's as it was.
+		for (const image of mine) {
+			const stored = await getImageByName(env.DB, image.ImageName, { includeDeleted: true })
+			expect(stored).toMatchObject({ Deleted: true, Accessibility: 0, AccessibilityLocked: true })
+		}
+		expect(await getImageByName(env.DB, theirs.ImageName)).toMatchObject({
+			Accessibility: 1,
+			AccessibilityLocked: false,
+		})
+		expect(await getImageByName(env.DB, theirs.ImageName)).not.toHaveProperty('Deleted')
+
+		// Every list: none of the account's images, to the owner or anyone; the bystander's
+		// photo is still in the ones it belongs to (the room, the owner's tagged-in feed).
+		expect(await names(reads[0])).toEqual([])
+		expect(await names(reads[1])).toEqual(['grief/bystander.jpg'])
+		expect(await names(reads[2])).toEqual(['grief/bystander.jpg'])
+		expect(await names(reads[3])).toEqual(['grief/bystander.jpg'])
+		expect(await names(reads[0], await bearer('7772'))).toEqual([])
+
+		// The single lookups are a 404, for the owner and for staff alike.
+		for (const headers of [owner, await bearer('7773', ['moderator'])]) {
+			for (const path of ['/api/images/v6?name=grief/a.jpg', `/api/images/v6/${mine[0].Id}`]) {
+				expect((await exports.default.fetch(`${ORIGIN}${path}`, { headers })).status).toBe(404)
+			}
+		}
+
+		// The owner cannot make one public again, or caption it.
+		expect(
+			(
+				await postImageJson('/api/images/v2/modifyaccessibility', owner, {
+					ImageName: 'grief/a.jpg',
+					Accessibility: 1,
+				})
+			).status
+		).toBe(404)
+		expect(
+			(
+				await postImageJson('/api/images/v1/modifydescription', owner, {
+					ImageName: 'grief/a.jpg',
+					Description: 'still here',
+				})
+			).status
+		).toBe(404)
+		expect(
+			(await getImageByName(env.DB, 'grief/a.jpg', { includeDeleted: true }))!.Accessibility
+		).toBe(0)
+
+		// `img`'s check: answered for the deleted names only, from the partial index.
+		expect(await isImageNameDeleted(env.DB, 'grief/a.jpg')).toBe(true)
+		expect(await isImageNameDeleted(env.DB, 'grief/bystander.jpg')).toBe(false)
+		expect(await isImageNameDeleted(env.DB, 'grief/never-uploaded.jpg')).toBe(false)
+
+		// It can still be deleted for real.
+		expect(
+			(await postImageJson('/api/images/v1/deletesaved', owner, { ImageName: 'grief/a.jpg' })).status
+		).toBe(200)
+		expect(await getImageByName(env.DB, 'grief/a.jpg', { includeDeleted: true })).toBeNull()
+		expect(await env.IMAGES.get('grief/a.jpg')).toBeNull()
+	})
+
 	test('POST /api/images/v1/modifydescription sets the owner’s caption and gates on the owner', async () => {
 		const ImageName = 'sharecamera/2026-09-13/caption-me.jpg'
 		await seedOwnedImage(8103, ImageName)
@@ -8420,8 +8890,8 @@ describe('images', () => {
 	})
 
 	test('POST /api/images/v4/uploadsaved rejects an oversized image before storing it', async () => {
-		const previous = env.RECFLARE_MAX_API_UPLOAD_BYTES
-		env.RECFLARE_MAX_API_UPLOAD_BYTES = '3'
+		const previous = env.MAX_API_UPLOAD_BYTES
+		env.MAX_API_UPLOAD_BYTES = '3'
 		try {
 			const objectsBefore = (await env.IMAGES.list()).objects.length
 			const fd = new FormData()
@@ -8435,7 +8905,7 @@ describe('images', () => {
 			expect(await res.json()).toEqual({ error: 'image exceeds the 3-byte upload limit' })
 			expect((await env.IMAGES.list()).objects).toHaveLength(objectsBefore)
 		} finally {
-			env.RECFLARE_MAX_API_UPLOAD_BYTES = previous
+			env.MAX_API_UPLOAD_BYTES = previous
 		}
 	})
 
@@ -11599,6 +12069,7 @@ describe('openapi', () => {
 			'POST /api/relationships/v2/removefriend',
 			'POST /api/relationships/v2/sendfriendrequest',
 			'POST /api/rooms/v1/verifyRole',
+			'POST /api/rooms/v3/report',
 			'POST /api/sanitize/v1',
 			'POST /api/sanitize/v1/isPure',
 			'POST /api/sanitize/v2/isAllowed/bulk',
@@ -11609,6 +12080,7 @@ describe('openapi', () => {
 			'PUT /api/inventions/v2/metadata',
 			'PUT /api/playerevents/v2/{eventId}/accessibility',
 			'PUT /api/playerevents/v2/{eventId}/description',
+			'PUT /api/playerevents/v2/{eventId}/multiinstance',
 			'PUT /api/playerevents/v2/{eventId}/name',
 			'PUT /api/playerevents/v2/{eventId}/tags',
 			'PUT /api/playerevents/v2/{eventId}/time',

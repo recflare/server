@@ -9,6 +9,8 @@ import {
 	markFileDeleted,
 	markFileUploaded,
 	recordFile,
+	recordUploadedFile,
+	withDatabase,
 } from '@repo/domain'
 import {
 	intVar,
@@ -28,6 +30,7 @@ import {
 	validateAndGetRoles,
 } from '@repo/jwt'
 
+import { banEvasionMatch, isPlayerBlocked } from '../../api/src/bans-db'
 import {
 	AUTHED,
 	ErrorResponse,
@@ -58,7 +61,9 @@ import {
 	VIDEO_UPLOAD_TTL_SECONDS,
 } from './video-upload'
 
-import type { App } from './context'
+import type { Context } from 'hono'
+import type { UploadedFile } from '@repo/domain'
+import type { App, Env } from './context'
 
 /**
  * Storage worker. Handles client file uploads (`POST /upload`) into the shared
@@ -130,8 +135,87 @@ function maxUploadBytes(value: unknown): number {
 	return configured > 0 ? configured : DEFAULT_MAX_UPLOAD_BYTES
 }
 
+/**
+ * The ceiling on an Image (FileType 3) — the website's picture upload, the one type here that
+ * is a photo rather than game data. It obeys the operator's image knob,
+ * `MAX_API_UPLOAD_BYTES` (`RECFLARE_MAX_API_UPLOAD_BYTES`), the same one that bounds the
+ * photos the game posts to `api`, so a picture is held to one size whichever door it comes
+ * in by. Never above the general limit: unset, invalid or larger, the general limit stands.
+ */
+function maxImageUploadBytes(value: unknown, limit: number): number {
+	const configured = intVar(value, limit)
+	return configured > 0 ? Math.min(configured, limit) : limit
+}
+
 function extensionForFileType(fileType: string): string {
 	return UPLOAD_EXTENSION[Number.parseInt(fileType, 10)] ?? ''
+}
+
+/**
+ * The folders only Rec Room Studio writes to: a project's source files, its manifest, and an
+ * avatar item's source and baked bundle. The game client never posts these types, so an upload
+ * into one of them needs Studio access — see {@link hasStudioClaim}.
+ */
+const STUDIO_SUBFOLDERS: ReadonlySet<string> = new Set([
+	'roomunityasset',
+	'unityasset',
+	'avatar',
+	'avatarunityasset',
+])
+
+/**
+ * Whether the caller's token carries Studio upload access: the `betastudio` claim, which
+ * `auth` stamps for an account holding the role itself OR a Discord role named in
+ * `STUDIO_ROLLOUT` (`RECFLARE_STUDIO_ROLLOUT`) — the two grants `hasStudioAccess` describes.
+ * The claim is read rather than the grant re-derived because a project save is hundreds of
+ * requests a minute, and the editor already needs that exact claim before it will upload at
+ * all. Staff roles do not imply it, here or in `auth`.
+ */
+function hasStudioClaim(roles: readonly string[] | null | undefined): boolean {
+	return roles?.includes('betastudio') ?? false
+}
+
+/**
+ * Whether a ban reaches this caller — the test matchmake applies: the account's own ban plus
+ * the evasion arms the operator leaves on (BAN_EVASION_MATCH).
+ *
+ * A banned account still holds a token (it needs one to reach the block screen), so being kept
+ * out of rooms does not keep it from posting here. Asked before the body is read, so a refused
+ * upload costs one query and no bytes — and on every upload type, not only the ones other
+ * players are shown: a room blob or a Studio source file is public on the CDN the moment it
+ * lands, whatever it claims to be.
+ */
+async function uploadBlocked(c: Context<App>, accountId: number): Promise<boolean> {
+	return isPlayerBlocked(c.env.DB, accountId, {
+		identity: { ip: c.req.header('cf-connecting-ip') },
+		arms: banEvasionMatch(c.env.BAN_EVASION_MATCH),
+	})
+}
+
+/**
+ * The `file` kind of a developer's presigned video — the one kind `GET /files` lists and
+ * `DELETE /files/:id` removes. Everything else on the table is named by something (a room, an
+ * image, an invention) that would be left pointing at nothing if its uploader could delete it.
+ */
+const MANAGED_FILE_KIND = 'video'
+
+/**
+ * File an upload that went through this worker on the `file` table, once it is in the bucket.
+ *
+ * Unlike the presigned video's row, a failure here does NOT fail the request: the object is
+ * already stored and the client is waiting on its name, so losing a room save to a tracking
+ * write would cost more than the row is worth. It is logged instead.
+ */
+async function trackUpload(db: D1Database, file: UploadedFile): Promise<void> {
+	try {
+		await recordUploadedFile(db, file)
+	} catch (error) {
+		logger.error('failed to record an upload on the file table', {
+			accountId: file.playerId,
+			key: file.key,
+			error: String(error),
+		})
+	}
 }
 
 /** Read a text form field by any of its accepted names, matched case-insensitively. */
@@ -329,26 +413,34 @@ const app = new Hono<App>()
 		}
 	)
 
-	// File upload. Auth-gated — any valid account token is allowed (no role check), but
-	// staff (developer/moderator) skip the size limit.
-	// Multipart form with `FileType` (the client's UploadFileType enum) and a binary
-	// part. Stores the file in the shared CDN R2 bucket under
-	// `<type-subfolder>/<upload-date>/<random-name>` and returns the generated name
-	// (the `<upload-date>/<random-name>` part the `cdn` worker serves back) the client
-	// references it by. Also accepts a name-only post (no binary) that just echoes
-	// back an explicit `name`/`filename`/`imagename`. Mirrors the reference `Upload`.
+	// Rec Room Studio's source upload: every file of a project, one object each, named by its
+	// hash. Studio access only (see hasStudioClaim) — without the gate any signed-in account
+	// could fill `unityasset/` — and never for a caller a ban reaches.
 	.post(
 		'/upload/unityassets',
 		describeRoute({
 			tags: ['Upload'],
 			summary: 'Upload Studio source files',
 			security: AUTHED,
-			description:
+			description: [
 				'Repeated multipart file parts, returned in request order with filename and SHA-256.',
+				'Needs Studio access: a token carrying `betastudio`, which `auth` stamps for the',
+				'account’s own role or a Discord role named in `STUDIO_ROLLOUT`. A caller a ban',
+				'reaches (its own, or by evasion matching) is refused.',
+			].join(' '),
+			responses: {
+				401: UNAUTHORIZED_RESPONSE,
+				403: json(ErrorResponse, 'No Studio access, or a caller a ban reaches'),
+			},
 		}),
 		async (c) => {
-			const id = await validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
+			const secret = await c.env.JWT_SECRET.get()
+			const id = await validateAndGetAccountId(c.req.raw, secret)
 			if (id === null) return c.body(null, 401)
+			if (!hasStudioClaim(await validateAndGetRoles(c.req.raw, secret))) {
+				return c.json({ error: 'Studio access is required' }, 403)
+			}
+			if (await uploadBlocked(c, id)) return c.json({ error: 'Account is banned' }, 403)
 			const limit = maxUploadBytes(c.env.MAX_UPLOAD_BYTES)
 			const parsed = await readUploadForm(c.req.raw, limit)
 			if ('error' in parsed) return c.json({ error: parsed.error }, parsed.status)
@@ -367,6 +459,14 @@ const app = new Hono<App>()
 				// already contains this name before upload; random names cannot round-trip.
 				const name = sourceFileName(new Uint8Array(hash))
 				await c.env.CDN_ASSETS.put(`unityasset/${name}`, bytes, { sha256: hash })
+				await trackUpload(c.env.DB, {
+					key: `unityasset/${name}`,
+					playerId: id,
+					kind: 'unityasset',
+					filename: file.name,
+					contentType: file.type || 'application/octet-stream',
+					size: bytes.byteLength,
+				})
 				uploaded.push({ Filename: name, Hash: btoa(String.fromCharCode(...new Uint8Array(hash))) })
 			}
 			return c.json(uploaded)
@@ -397,14 +497,21 @@ const app = new Hono<App>()
 				200: { description: 'One presigned upload per file, in request order' },
 				400: json(ErrorResponse, 'A malformed file list'),
 				401: UNAUTHORIZED_RESPONSE,
+				403: json(ErrorResponse, 'No Studio access, or the account is banned'),
 				413: json(ErrorResponse, 'A file over the size limit, or a list over 1 MiB'),
 				415: json(ErrorResponse, 'A content encoding other than gzip'),
 				503: json(ErrorResponse, 'The R2 credentials are not configured'),
 			},
 		}),
 		async (c) => {
-			const id = await validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
+			// The same gates as the multipart route: these URLs write into the same bucket.
+			const secret = await c.env.JWT_SECRET.get()
+			const id = await validateAndGetAccountId(c.req.raw, secret)
 			if (id === null) return c.body(null, 401)
+			if (!hasStudioClaim(await validateAndGetRoles(c.req.raw, secret))) {
+				return c.json({ error: 'Studio access is required' }, 403)
+			}
+			if (await uploadBlocked(c, id)) return c.json({ error: 'Account is banned' }, 403)
 			const read = await readJsonBody(c.req.raw, MAX_PRESIGN_LIST_BYTES)
 			if ('error' in read) return c.json({ error: read.error }, read.status)
 			const planned = planSourceUploads(
@@ -478,7 +585,7 @@ const app = new Hono<App>()
 			await recordFile(c.env.DB, {
 				key: plan.key,
 				playerId: id,
-				kind: 'video',
+				kind: MANAGED_FILE_KIND,
 				filename,
 				contentType: plan.contentType,
 			})
@@ -536,9 +643,10 @@ const app = new Hono<App>()
 			return c.json({ key, size: object.size })
 		}
 	)
-	// A staffer's own one-off uploads (the `file` table): what they put in the bucket, so they
-	// can find a link again or take a file down. Own files only — the row's `player_id` is the
-	// gate on every read and on the delete.
+	// A staffer's own one-off uploads (the `file` table's `video` rows): what they put in the
+	// bucket, so they can find a link again or take a file down. Own files only — the row's
+	// `player_id` is the gate on every read and on the delete. The table also holds every game
+	// upload, which are not listed or deletable here: see MANAGED_FILE_KIND.
 	.get(
 		'/files',
 		describeRoute({
@@ -546,7 +654,7 @@ const app = new Hono<App>()
 			summary: 'List the caller’s uploaded files',
 			security: AUTHED,
 			description: [
-				'Developer-only. The caller’s own uploads that are in the bucket, newest first. An',
+				'Developer-only. The caller’s own videos that are in the bucket, newest first. An',
 				'upload that was issued but never confirmed is looked up in the bucket here: found, it',
 				'is confirmed and listed; not found, it is left out (nothing was uploaded).',
 			].join(' '),
@@ -563,7 +671,7 @@ const app = new Hono<App>()
 			const roles = await validateAndGetRoles(c.req.raw, secret)
 			if (!(await can(roles, PERMISSIONS.VIDEO_UPLOAD))) return c.json({ error: 'Forbidden' }, 403)
 
-			const rows = await listFilesForPlayer(c.env.DB, id)
+			const rows = await listFilesForPlayer(c.env.DB, id, MANAGED_FILE_KIND)
 			// A row with no size was never confirmed: the page closed before it could report
 			// back, or the upload never happened. The bucket knows which — and a file that IS
 			// there must be listed, or its uploader could never delete it.
@@ -618,7 +726,7 @@ const app = new Hono<App>()
 
 			const fileId = Number(c.req.param('id'))
 			const file = Number.isSafeInteger(fileId)
-				? await getFileByIdForPlayer(c.env.DB, fileId, id)
+				? await getFileByIdForPlayer(c.env.DB, fileId, id, MANAGED_FILE_KIND)
 				: null
 			if (file === null) return c.json({ error: 'That is not one of your files' }, 404)
 
@@ -645,10 +753,15 @@ const app = new Hono<App>()
 				'both the key and the returned name. An Image (3) is',
 				'identified by its bytes — it must be a PNG, JPEG, GIF, WebP or BMP, and is stored under',
 				'that content-type rather than the part’s claimed one — because the `img` worker serves',
-				'it back under the stored type; anything else is refused with a 400. Auth-gated —',
-				'any valid account token is allowed, no role check; staff (developer/moderator) skip the size limit. A post with no binary part but',
+				'it back under the stored type; anything else is refused with a 400, and one larger than',
+				'`MAX_API_UPLOAD_BYTES` (the image limit `api` shares) with a 413. An account a ban',
+				'reaches (its own, or by evasion matching) is refused every upload with a 403. Auth-gated —',
+				'any valid account token is allowed, except that the Studio types (RoomUnityAsset 9,',
+				'UnityAsset 10, Avatar 13, AvatarUnityAsset 14) need a token carrying `betastudio`; staff',
+				'(developer/moderator) skip the size limit. A post with no binary part but',
 				'an explicit `imageName` / `filename` / `name` just echoes that name back. Mirrors',
-				'the reference server’s `Upload`.',
+				'the reference server’s `Upload`. Each stored file is recorded on the `file` table',
+				'against the caller.',
 			].join(' '),
 			security: AUTHED,
 			requestBody: UPLOAD_REQUEST_BODY,
@@ -659,9 +772,13 @@ const app = new Hono<App>()
 					'Unknown/missing FileType, an Image (3) that is not an image, or neither a file nor a name'
 				),
 				401: UNAUTHORIZED_RESPONSE,
+				403: json(
+					ErrorResponse,
+					'A caller a ban reaches, or a Studio type from a caller without Studio access'
+				),
 				413: json(
 					ErrorResponse,
-					'The binary file exceeds the configured upload limit (staff are exempt)'
+					'The binary file exceeds the configured upload limit, or an Image (3) the image limit (staff are exempt)'
 				),
 			},
 		}),
@@ -669,6 +786,8 @@ const app = new Hono<App>()
 			const secret = await c.env.JWT_SECRET.get()
 			const id = await validateAndGetAccountId(c.req.raw, secret)
 			if (id === null) return c.body(null, 401)
+
+			if (await uploadBlocked(c, id)) return c.json({ error: 'Account is banned' }, 403)
 
 			const roles = await validateAndGetRoles(c.req.raw, secret)
 			// Staff uploads skip the size limit: they load first-party content by hand that
@@ -694,6 +813,11 @@ const app = new Hono<App>()
 					// makeUploadName == "" → no destination for an unknown/missing type.
 					return c.json({ error: 'missing or unknown FileType' }, 400)
 				}
+				// The same gate as `POST /upload/unityassets`: a Studio manifest or source file
+				// posted here lands in the same folders.
+				if (STUDIO_SUBFOLDERS.has(subfolder) && !hasStudioClaim(roles)) {
+					return c.json({ error: 'Studio access is required' }, 403)
+				}
 				// Folder each upload under its date (e.g. `room/2026-02-03/<uuid>`) so the
 				// bucket stays browsable. The date is part of the returned name, so the key
 				// the `cdn` worker reads back (`<subfolder>/<name>`) still round-trips — as
@@ -706,6 +830,10 @@ const app = new Hono<App>()
 				// an image is refused rather than stored as a document on the image origin.
 				let contentType = file.type || 'application/octet-stream'
 				if (subfolder === 'image') {
+					const imageLimit = maxImageUploadBytes(c.env.MAX_API_UPLOAD_BYTES, limit)
+					if (!isStaff && file.size > imageLimit) {
+						return c.json({ error: `image exceeds the ${imageLimit}-byte upload limit` }, 413)
+					}
 					const image = sniffImage(new Uint8Array(bytes))
 					if (!image) {
 						return c.json({ error: `file is not a ${SNIFFED_IMAGE_FORMATS} image` }, 400)
@@ -720,6 +848,14 @@ const app = new Hono<App>()
 					// only a checksum given at put time is readable later — this lets the `api`
 					// worker answer one from a HEAD instead of downloading the blob to digest it.
 					sha256: await crypto.subtle.digest('SHA-256', bytes),
+				})
+				await trackUpload(c.env.DB, {
+					key: `${subfolder}/${filename}`,
+					playerId: id,
+					kind: subfolder,
+					filename: file.name,
+					contentType,
+					size: bytes.byteLength,
 				})
 				if (c.req.header('user-agent')?.startsWith('RRStudio')) {
 					const hash = await crypto.subtle.digest('SHA-256', bytes)
@@ -773,4 +909,4 @@ app.get(
 	)
 )
 
-export default app
+export default withDatabase<Env>(app)

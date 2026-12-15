@@ -1033,6 +1033,19 @@
 				"Accessibility": 1,
 				"ShouldAutoStageSaves": true,
 				"StagedSubRoomDataSaveId": null
+			},
+			{
+				"SubRoomId": 65,
+				"RoomId": 10,
+				"CreatorAccountId": null,
+				"UnitySceneId": "41dcd3f4-4435-4eff-8b4d-c7603ef17c59",
+				"Name": "Lobby",
+				"LastModeratedSaveModerationState": 0,
+				"IsSandbox": false,
+				"MaxPlayers": 8,
+				"Accessibility": 1,
+				"ShouldAutoStageSaves": true,
+				"StagedSubRoomDataSaveId": null
 			}
 		],
 		"Roles": [

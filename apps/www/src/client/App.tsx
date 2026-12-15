@@ -47,7 +47,7 @@ import {
 import { MessagesPage } from './Messages'
 import { ModerationPage, PlayerBanStatus } from './Moderation'
 import { PumpleBossFight } from './PumpleBossFight'
-import { RoomsPage } from './Rooms'
+import { FeaturedRooms, RoomsPage } from './Rooms'
 import { ShirtMaker } from './ShirtMaker'
 import { StatsPage } from './Stats'
 import { STUDIO_ACCESS_KINDS, StudioAccessPage, StudioAccessPanel } from './StudioAccess'
@@ -178,6 +178,11 @@ interface OwnedRoom {
 	 */
 	ExcludeFromLists?: boolean
 	ExcludeFromSearch?: boolean
+	/**
+	 * The owner's anticheat switch (`PUT /rooms/{id}/anticheat`); absent on a room it was
+	 * never set on, which reads as off.
+	 */
+	hasAnticheat?: boolean
 	SupportsScreens: boolean
 	SupportsWalkVR: boolean
 	SupportsTeleportVR: boolean
@@ -249,13 +254,6 @@ async function fetchMyRooms(): Promise<OwnedRoom[]> {
  * reads back, and so the only one a `DataBlob` key can point into.
  */
 const FILE_TYPE_ROOM_SAVE = '1'
-
-/**
- * The `UploadFileType` a picture is posted under. `storage` files it under `image/`,
- * which is where the `img` worker resolves an extensionless key — so the name it hands
- * back is exactly what a room's `ImageName` holds, and what the hero draws.
- */
-const FILE_TYPE_IMAGE = '3'
 
 /**
  * The game build this server targets, as `YYYY-MM-DD` — read from the same `GAME_VERSION`
@@ -359,10 +357,9 @@ const SAVED_IMAGE_TYPE_PROFILE = 4
 
 /**
  * Upload a profile picture the way the game does — `POST /api/images/v4/uploadsaved` on
- * `api`, NOT `storage`'s `/upload` that the room image uses. The two land in different
- * buckets: a room image is a plain object `img` serves by key, while a saved image also
- * gets a row in the `image` table (typed as a profile thumbnail, so it stays out of the
- * photo feed, which lists share-camera shots only). Returns the key `img` serves it by.
+ * `api`, NOT `storage`'s `/upload`, which takes game data. A saved image gets a row in the
+ * `image` table (typed as a profile thumbnail, so it stays out of the photo feed, which
+ * lists share-camera shots only). Returns the key `img` serves it by.
  */
 async function uploadProfileImage(file: File): Promise<string> {
 	const form = new FormData()
@@ -390,6 +387,33 @@ async function setProfileImage(imageName: string): Promise<void> {
 		refusal: 'The accounts worker refused the image.',
 	})
 	if (res.success !== true) throw new Error('The accounts worker refused the image.')
+}
+
+/**
+ * The `SavedImageType` a room's picture is uploaded under. `api` files it under `room/` and,
+ * not being a share-camera shot, it stays out of the photo feeds.
+ */
+const SAVED_IMAGE_TYPE_ROOM = 3
+
+/**
+ * Upload a room's picture through the same `api` route as the avatar — the door the game's
+ * own pictures come in by — rather than `storage`'s `/upload`, which is for game data. That
+ * gives the picture what every other one has: a row in the `image` table (so staff can find
+ * it, hide it and trace it to an account), `api`'s size limit, and its duplicate check — the
+ * same file a second time is refused with a 409. No `roomId` is sent: `api` only keeps one
+ * for a caller standing in that room, and the room names the picture, not the reverse.
+ * Returns the key `img` serves it by, which is what the room's `ImageName` holds.
+ */
+async function uploadRoomImage(file: File): Promise<string> {
+	const form = new FormData()
+	form.set('imgMeta', JSON.stringify({ savedImageType: SAVED_IMAGE_TYPE_ROOM }))
+	form.set('image', file)
+	const { ImageName } = await call<{ ImageName?: string }>(
+		`${where().api}/api/images/v4/uploadsaved`,
+		{ method: 'POST', multipart: form, authed: true }
+	)
+	if (!ImageName) throw new Error('The api worker accepted the picture but returned no name.')
+	return ImageName
 }
 
 /**
@@ -608,6 +632,32 @@ async function changeUsername(username: string): Promise<SelfAccount> {
 }
 
 /**
+ * The longest bio `accounts` stores (`MAX_BIO_LENGTH` in `@repo/domain`, which can't come
+ * into the browser — see saveDisplayName). Counted the way the server counts it, in UTF-16
+ * units, which is also how a textarea's `maxLength` counts.
+ */
+const MAX_BIO_LENGTH = 255
+
+/** A player's bio — public, and `""` for one who never wrote any. */
+const fetchBio = async (accountId: number): Promise<string> => {
+	const res = await call<{ bio?: unknown }>(`${where().accounts}/account/${accountId}/bio`)
+	return typeof res.bio === 'string' ? res.bio : ''
+}
+
+/**
+ * Set the bio, through the same route the game's own bio box posts to — so the rule is
+ * the game's: free text, at most 255 characters, no profanity, empty to clear it. The
+ * route refuses with an empty 400 either way, so the refusal names both.
+ */
+const saveBio = (bio: string): Promise<unknown> =>
+	call(`${where().accounts}/account/me/bio`, {
+		method: 'PUT',
+		form: { bio },
+		authed: true,
+		refusal: `That bio can't be used. Keep it to ${MAX_BIO_LENGTH} characters, with no profanity.`,
+	})
+
+/**
  * Set the display name — the name other players read, as opposed to the username the
  * account signs in with. Unrationed, unlike a username change.
  *
@@ -618,6 +668,32 @@ async function changeUsername(username: string): Promise<SelfAccount> {
  */
 const saveDisplayName = (displayName: string): Promise<unknown> =>
 	call(`${where().accounts}/account/me/displayname`, {
+		method: 'PUT',
+		form: { displayName },
+		authed: true,
+		refusal:
+			"That display name can't be used. Use up to 15 letters, numbers, spaces and .,'!?_&()#@:+- — and no profanity.",
+	})
+
+/**
+ * Staff: set ANOTHER player's username, through the game's own route addressed by id
+ * (`accounts`' `PUT /account/:id/username`, gated on `players:rename` and audited there).
+ * Same envelope as {@link changeUsername} — a refusal is a 200 with the sentence in `error` —
+ * but it spends none of the player's changes. Answers the name as stored.
+ */
+async function staffChangeUsername(accountId: number, username: string): Promise<string> {
+	const result = await call<{ error?: unknown; value?: { username?: unknown } }>(
+		`${where().accounts}/account/${accountId}/username`,
+		{ method: 'PUT', form: { username }, authed: true }
+	)
+	const refusal = typeof result.error === 'string' ? result.error : ''
+	if (refusal !== '') throw new Error(refusal)
+	return typeof result.value?.username === 'string' ? result.value.username : username
+}
+
+/** Staff: set another player's display name — {@link saveDisplayName} addressed by id. */
+const staffSaveDisplayName = (accountId: number, displayName: string): Promise<unknown> =>
+	call(`${where().accounts}/account/${accountId}/displayname`, {
 		method: 'PUT',
 		form: { displayName },
 		authed: true,
@@ -1432,6 +1508,22 @@ async function setRoomExcluded(roomId: number, excluded: boolean): Promise<Owned
 	)
 	if (!result.success || result.value === null) {
 		throw new Error(result.error || 'The room’s listing couldn’t be changed.')
+	}
+	return result.value
+}
+
+/**
+ * Switch a room's anticheat on or off — recflare's own endpoint on `rooms`, for the room's
+ * owner or a co-owner (staff too, audited). Answers the lowercase `{ success, error, value }`
+ * envelope with the updated room.
+ */
+async function setRoomAnticheat(roomId: number, enabled: boolean): Promise<OwnedRoom> {
+	const result = await call<{ success: boolean; error: string; value: OwnedRoom | null }>(
+		`${where().rooms}/rooms/${roomId}/anticheat`,
+		{ method: 'PUT', authed: true, form: { enabled: String(enabled) } }
+	)
+	if (!result.success || result.value === null) {
+		throw new Error(result.error || 'The room’s anticheat setting couldn’t be changed.')
 	}
 	return result.value
 }
@@ -2360,8 +2452,8 @@ function ImagePage({
 }
 
 /**
- * A player's public profile page (`/user/<username>`) — banner, avatar, bio-adjacent
- * info, their public rooms, and their public photos. Read-only: this is the
+ * A player's public profile page (`/user/<username>`) — banner, avatar, bio,
+ * their public rooms, and their public photos. Read-only: this is the
  * "rec.net-style profile" other players browse to, not the owner's own dashboard
  * (that stays on `/account`).
  *
@@ -2392,6 +2484,7 @@ function PlayerPage({
 }) {
 	const [account, setAccount] = useState<PublicAccount | null | undefined>(undefined)
 	const [rooms, setRooms] = useState<PublicRoom[] | null>(null)
+	const [bio, setBio] = useState('')
 	const [error, setError] = useState('')
 
 	useEffect(() => {
@@ -2402,16 +2495,27 @@ function PlayerPage({
 		if (config === undefined) return
 		setAccount(undefined)
 		setRooms(null)
+		setBio('')
+		let stale = false
 		void fetchPublicAccount(username)
 			.then((a) => {
+				if (stale) return
 				setAccount(a)
 				if (a) {
+					// Decoration: a bio that fails to load leaves the profile without one
+					// rather than taking the page down.
+					void fetchBio(a.accountId)
+						.then((b) => !stale && setBio(b))
+						.catch(() => {})
 					void fetchPublicRooms(a.accountId)
 						.then(setRooms)
 						.catch(() => setRooms([]))
 				}
 			})
-			.catch((e) => setError(e instanceof Error ? e.message : String(e)))
+			.catch((e) => !stale && setError(e instanceof Error ? e.message : String(e)))
+		return () => {
+			stale = true
+		}
 	}, [username, config])
 
 	if (error) {
@@ -2476,6 +2580,7 @@ function PlayerPage({
 							@{account.username}
 							{!Number.isNaN(created.getTime()) && ` · joined ${created.toLocaleDateString()}`}
 						</p>
+						{bio.trim() !== '' && <p className="player-bio">{bio}</p>}
 					</div>
 				</div>
 			</section>
@@ -2483,7 +2588,11 @@ function PlayerPage({
 			{editing ? (
 				// Every endpoint behind the staff actions is gated by `requireStaff`; `staff` here
 				// only decides what to show.
-				<StaffPlayerActions account={account} navigate={navigate} />
+				<StaffPlayerTabs
+					account={account}
+					navigate={navigate}
+					onDisplayName={(displayName) => setAccount({ ...account, displayName })}
+				/>
 			) : (
 				<>
 					<section className="card">
@@ -2561,18 +2670,132 @@ function GiftMessageField({ value, onChange }: { value: string; onChange: (v: st
 	)
 }
 
+/**
+ * The staff page for one player (`/user/<username>/edit`), as tabs: the everyday staff
+ * actions, and the griefing tools — kept on a tab of their own so nobody reaches them
+ * while looking for a gift box.
+ */
+function StaffPlayerTabs({
+	account,
+	navigate,
+	onDisplayName,
+}: {
+	account: Pick<PublicAccount, 'accountId' | 'username' | 'displayName'>
+	navigate: Navigate
+	/** A staff rename landed: the page's own copy of the account follows it. */
+	onDisplayName: (displayName: string) => void
+}) {
+	const sections = [
+		{
+			id: 'staff',
+			label: 'Staff',
+			render: () => (
+				<StaffPlayerActions account={account} navigate={navigate} onDisplayName={onDisplayName} />
+			),
+		},
+		{ id: 'griefing', label: 'Griefing tools', render: () => <GriefingTools account={account} /> },
+	]
+	const [active, setActive] = useState(sections[0].id)
+	const current = sections.find((s) => s.id === active) ?? sections[0]
+
+	return (
+		<div className="workspace">
+			<nav className="vtabs">
+				{sections.map((s) => (
+					<button
+						key={s.id}
+						className={s.id === active ? 'active' : ''}
+						onClick={() => setActive(s.id)}
+					>
+						{s.label}
+					</button>
+				))}
+			</nav>
+			<div className="panel">{current.render()}</div>
+		</div>
+	)
+}
+
+/**
+ * The tools for an account that is griefing: blunt, account-wide, and behind a confirm.
+ * `www` gates the endpoint (`content:moderate`) and audits every use.
+ */
+function GriefingTools({ account }: { account: Pick<PublicAccount, 'accountId' | 'username'> }) {
+	const [confirming, setConfirming] = useState(false)
+	const deleteImages = useAction()
+
+	return (
+		<section className="card">
+			<h2>Griefing tools</h2>
+			<div className="mod-filter-actions staff-actions">
+				{confirming ? (
+					<>
+						<button
+							type="submit"
+							disabled={deleteImages.pending}
+							onClick={() =>
+								void deleteImages.run(async () => {
+									const res = await call<{ marked: number }>(
+										`/api/staff/players/${account.accountId}/mark-images-invisible`,
+										{ authed: true, method: 'POST' }
+									)
+									setConfirming(false)
+									return res.marked === 0
+										? `@${account.username} had no images left to delete.`
+										: `Deleted ${res.marked.toLocaleString()} of @${account.username}'s image${res.marked === 1 ? '' : 's'}.`
+								})
+							}
+						>
+							{deleteImages.pending ? 'Deleting…' : 'Confirm delete images'}
+						</button>
+						<button
+							type="button"
+							className="linkish"
+							disabled={deleteImages.pending}
+							onClick={() => setConfirming(false)}
+						>
+							Cancel
+						</button>
+					</>
+				) : (
+					<button type="submit" onClick={() => setConfirming(true)}>
+						Delete images
+					</button>
+				)}
+			</div>
+			<p className="hint">
+				<strong>Delete images:</strong> This will make all images private and mark them for
+				deletion. The player cannot make the images public again.
+			</p>
+			{deleteImages.error && <p className="error">{deleteImages.error}</p>}
+			{deleteImages.done && <p className="ok">{deleteImages.done}</p>}
+		</section>
+	)
+}
+
 function StaffPlayerActions({
 	account,
 	navigate,
+	onDisplayName,
 }: {
-	account: Pick<PublicAccount, 'accountId' | 'username'>
+	account: Pick<PublicAccount, 'accountId' | 'username' | 'displayName'>
 	navigate: Navigate
+	/**
+	 * Given on another player's page, where it also turns the rename forms on. Left out on
+	 * the signed-in account's own settings, which has its own (rationed) name forms.
+	 */
+	onDisplayName?: (displayName: string) => void
 }) {
+	const [newUsername, setNewUsername] = useState(account.username)
+	const [newDisplayName, setNewDisplayName] = useState(account.displayName)
+	const rename = useAction()
+	const renameDisplay = useAction()
 	const [tokens, setTokens] = useState('')
 	// One message for every box sent from this card; it stays put between sends.
 	const [message, setMessage] = useState('')
 	const [confirmingClear, setConfirmingClear] = useState(false)
 	const [confirmingDorm, setConfirmingDorm] = useState(false)
+	const [confirmingIps, setConfirmingIps] = useState(false)
 	const [itemId, setItemId] = useState('')
 	const [xp, setXp] = useState('')
 	const gift = useAction()
@@ -2581,6 +2804,7 @@ function StaffPlayerActions({
 	const usernameChange = useAction()
 	const clearPassword = useAction()
 	const clearDorm = useAction()
+	const clearIps = useAction()
 	const grantPlus = useAction()
 	const base = `/api/staff/players/${account.accountId}`
 
@@ -2737,6 +2961,81 @@ function StaffPlayerActions({
 				</>
 			)}
 
+			{/* Renames go to `accounts` — the game's own routes, addressed by id. It gates them on
+			    `players:rename` and writes the audit row; nothing here spends the player's changes. */}
+			{onDisplayName && (
+				<>
+					<form
+						onSubmit={(e) => {
+							e.preventDefault()
+							void rename.run(async () => {
+								const was = account.username
+								const now = await staffChangeUsername(account.accountId, newUsername.trim())
+								// This page is addressed by username, so it moves with the name.
+								navigate(`/user/${encodeURIComponent(now)}/edit`)
+								return `@${was} is now @${now}.`
+							})
+						}}
+					>
+						<label>
+							Username
+							<span className="staff-gift">
+								<input
+									value={newUsername}
+									required
+									maxLength={50}
+									onChange={(e) => setNewUsername(e.target.value)}
+								/>
+								<button
+									type="submit"
+									disabled={rename.pending || newUsername.trim() === account.username}
+								>
+									{rename.pending ? 'Saving…' : 'Change'}
+								</button>
+							</span>
+							<span className="hint">
+								Letters and digits only, up to 50. Doesn&apos;t use up one of the player&apos;s own
+								username changes, and their dorm is renamed to match.
+							</span>
+						</label>
+						{rename.error && <p className="error">{rename.error}</p>}
+						{rename.done && <p className="ok">{rename.done}</p>}
+					</form>
+
+					<form
+						onSubmit={(e) => {
+							e.preventDefault()
+							void renameDisplay.run(async () => {
+								const displayName = newDisplayName.trim()
+								await staffSaveDisplayName(account.accountId, displayName)
+								onDisplayName(displayName)
+								return `@${account.username}'s display name is now “${displayName}”.`
+							})
+						}}
+					>
+						<label>
+							Display name
+							<span className="staff-gift">
+								<input
+									value={newDisplayName}
+									required
+									maxLength={15}
+									onChange={(e) => setNewDisplayName(e.target.value)}
+								/>
+								<button
+									type="submit"
+									disabled={renameDisplay.pending || newDisplayName.trim() === account.displayName}
+								>
+									{renameDisplay.pending ? 'Saving…' : 'Change'}
+								</button>
+							</span>
+						</label>
+						{renameDisplay.error && <p className="error">{renameDisplay.error}</p>}
+						{renameDisplay.done && <p className="ok">{renameDisplay.done}</p>}
+					</form>
+				</>
+			)}
+
 			<div className="mod-filter-actions staff-actions">
 				<button
 					type="submit"
@@ -2843,6 +3142,40 @@ function StaffPlayerActions({
 						Clear dorm
 					</button>
 				)}
+				{confirmingIps ? (
+					<>
+						<button
+							type="submit"
+							disabled={clearIps.pending}
+							onClick={() =>
+								void clearIps.run(async () => {
+									const res = await call<{ cleared: number }>(`${base}/clear-ips`, {
+										authed: true,
+										method: 'POST',
+									})
+									setConfirmingIps(false)
+									return res.cleared === 0
+										? `@${account.username} had no IPs on record.`
+										: `Cleared ${res.cleared} IP${res.cleared === 1 ? '' : 's'} from @${account.username}'s history.`
+								})
+							}
+						>
+							{clearIps.pending ? 'Clearing…' : 'Confirm clear IPs'}
+						</button>
+						<button
+							type="button"
+							className="linkish"
+							disabled={clearIps.pending}
+							onClick={() => setConfirmingIps(false)}
+						>
+							Cancel
+						</button>
+					</>
+				) : (
+					<button type="submit" onClick={() => setConfirmingIps(true)}>
+						Clear IPs
+					</button>
+				)}
 				<button
 					type="submit"
 					onClick={() =>
@@ -2861,12 +3194,19 @@ function StaffPlayerActions({
 				again — a dorm saved in a newer client won&apos;t. It publishes a new, empty save; the old
 				one stays in the dorm&apos;s save history and can be restored.
 			</p>
+			<p className="hint">
+				<strong>Clear IPs:</strong> Deletes every address this account has been seen from, which
+				ban-evasion matching uses. It can&apos;t be undone. Their signup and last-login IPs stay,
+				and their current address is recorded again the next time they sign in.
+			</p>
 			{usernameChange.error && <p className="error">{usernameChange.error}</p>}
 			{usernameChange.done && <p className="ok">{usernameChange.done}</p>}
 			{clearPassword.error && <p className="error">{clearPassword.error}</p>}
 			{clearPassword.done && <p className="ok">{clearPassword.done}</p>}
 			{clearDorm.error && <p className="error">{clearDorm.error}</p>}
 			{clearDorm.done && <p className="ok">{clearDorm.done}</p>}
+			{clearIps.error && <p className="error">{clearIps.error}</p>}
+			{clearIps.done && <p className="ok">{clearIps.done}</p>}
 			{grantPlus.error && <p className="error">{grantPlus.error}</p>}
 			{grantPlus.done && <p className="ok">{grantPlus.done}</p>}
 		</section>
@@ -3558,9 +3898,12 @@ export function App() {
 					navigate={navigate}
 				/>
 			) : inventionId !== null ? (
-				// The store share link for an invention. Public, published inventions only (see
-				// InventionPage); a client-side route like the item page above.
-				<InventionPage inventionId={inventionId} ready={config !== undefined} navigate={navigate} />
+				// The store share link also lets staff inspect unpublished inventions.
+				<InventionPage
+					inventionId={inventionId}
+					ready={config !== undefined && account !== undefined}
+					navigate={navigate}
+				/>
 			) : imageId !== null ? (
 				// A photo's own link. Public images only, read without the session (see
 				// ImagePage); a client-side route, so a cold load falls through to the SPA shell.
@@ -3808,6 +4151,7 @@ function HomePage({
 
 	return (
 		<main>
+			<FeaturedRooms ready={config !== undefined} navigate={navigate} />
 			<Stage slides={feed.slides} offerSignup={offerSignup} navigate={navigate} />
 			<div className="shell home">
 				<About slides={feed.slides} error={feed.error} />
@@ -5332,8 +5676,10 @@ function StaffRoomTools({
  */
 function StaffRoomTokens({ room }: { room: OwnedRoom }) {
 	const [tokens, setTokens] = useState('')
+	const [itemId, setItemId] = useState('')
 	const [message, setMessage] = useState('')
 	const { pending, error, done, run } = useAction()
+	const consumable = useAction()
 
 	return (
 		<section className="card">
@@ -5378,6 +5724,48 @@ function StaffRoomTokens({ room }: { room: OwnedRoom }) {
 						{MAX_TOKEN_DROP.toLocaleString()} each, either way.
 					</span>
 				</label>
+				{error && <p className="error">{error}</p>}
+				{done && <p className="ok">{done}</p>}
+			</form>
+			<form
+				onSubmit={(e) => {
+					e.preventDefault()
+					void consumable.run(async () => {
+						const res = await call<{ name: string; paid: number[] }>(
+							`/api/staff/rooms/${room.RoomId}/gift-consumable`,
+							{ authed: true, json: { itemId: itemId.trim(), message: message.trim() } }
+						)
+						setItemId('')
+						setMessage('')
+						const n = res.paid.length
+						return `Sent one “${res.name}” to ${n} player${n === 1 ? '' : 's'} in ^${room.Name}.`
+					})
+				}}
+			>
+				<label>
+					Gift consumable to everyone here
+					<span className="staff-gift">
+						<input
+							type="text"
+							value={itemId}
+							placeholder="Consumable id"
+							spellCheck={false}
+							required
+							onChange={(e) => setItemId(e.target.value)}
+						/>
+						<button type="submit" disabled={consumable.pending}>
+							{consumable.pending ? 'Sending…' : 'Send'}
+						</button>
+					</span>
+					<span className="hint">
+						One each, as a gift box, to everyone in the room right now. A consumable&apos;s item
+						desc or store id; consumables stack, so send again for another.
+					</span>
+				</label>
+				{consumable.error && <p className="error">{consumable.error}</p>}
+				{consumable.done && <p className="ok">{consumable.done}</p>}
+			</form>
+			<form onSubmit={(e) => e.preventDefault()}>
 				<label>
 					Gift box message
 					<input
@@ -5387,10 +5775,8 @@ function StaffRoomTokens({ room }: { room: OwnedRoom }) {
 						placeholder="A gift from the staff!"
 						onChange={(e) => setMessage(e.target.value)}
 					/>
-					<span className="hint">Optional. Blank sends the default.</span>
+					<span className="hint">Optional, for either gift above. Blank sends the default.</span>
 				</label>
-				{error && <p className="error">{error}</p>}
-				{done && <p className="ok">{done}</p>}
 			</form>
 		</section>
 	)
@@ -5708,6 +6094,7 @@ function RoomDetail({
 			<section className="card">
 				<h2>Settings</h2>
 				<RoomNameForm key={room.RoomId} room={room} onRoomChange={onRoomChange} />
+				<RoomAnticheatToggle room={room} onRoomChange={onRoomChange} />
 				<dl className="facts">
 					<dt>Room id</dt>
 					<dd>{room.RoomId}</dd>
@@ -5808,6 +6195,66 @@ function RoomNameForm({
 				</p>
 			)}
 		</form>
+	)
+}
+
+/**
+ * The room's anticheat switch. Writes on change; only the flag is taken from the answer,
+ * which is the stored record without the live counters the room on screen carries.
+ */
+function RoomAnticheatToggle({
+	room,
+	onRoomChange,
+}: {
+	room: OwnedRoom
+	onRoomChange: (room: OwnedRoom) => void
+}) {
+	const { pending, error, done, run } = useAction()
+	const on = room.hasAnticheat === true
+
+	return (
+		<>
+			<div className="switch-row">
+				<span id="room-anticheat-label">Anticheat</span>
+				<div className="stats-ranges" role="group" aria-labelledby="room-anticheat-label">
+					{[true, false].map((enabled) => (
+						<button
+							key={String(enabled)}
+							type="button"
+							className={enabled === on ? 'active' : ''}
+							aria-pressed={enabled === on}
+							disabled={pending}
+							onClick={() => {
+								if (enabled === on) return
+								void run(async () => {
+									const updated = await setRoomAnticheat(room.RoomId, enabled)
+									onRoomChange({ ...room, hasAnticheat: updated.hasAnticheat === true })
+									return enabled
+										? `Anticheat is on for ^${room.Name}.`
+										: `Anticheat is off for ^${room.Name}.`
+								})
+							}}
+						>
+							{enabled ? 'On' : 'Off'}
+						</button>
+					))}
+				</div>
+			</div>
+			<p className="hint">
+				<strong>Experimental</strong> - this may break rooms that grant Maker Pen permissions
+				dynamically.
+			</p>
+			{error && (
+				<p className="error" role="alert">
+					{error}
+				</p>
+			)}
+			{done && (
+				<p className="ok" role="status">
+					{done}
+				</p>
+			)}
+		</>
 	)
 }
 
@@ -6099,9 +6546,9 @@ function requireImage(file: File): void {
 /**
  * The room's thumbnail, as an {@link ImageUpload}, with the upload's result under it.
  *
- * Same two steps as the scene-data upload, with a different `FileType`: the bytes go to
- * `storage` under the Image type, and the key it hands back is put to the room's
- * `…/image` route as `imageName`. In game the only way to set this is to take a photo in
+ * Two steps, like the avatar: the bytes go to `api` as a saved image typed RoomThumbnail
+ * (see `uploadRoomImage`), and the key it hands back is put to the room's `…/image` route
+ * as `imageName`. In game the only way to set this is to take a photo in
  * the room, so this is how an owner gets a picture they made elsewhere onto the room.
  *
  * There is no submit step because there is no publish step: the image is live the moment
@@ -6130,7 +6577,7 @@ function RoomImageUpload({
 				onFile={(file) =>
 					void run(async () => {
 						requireImage(file)
-						const imageName = await uploadToStorage(file, FILE_TYPE_IMAGE)
+						const imageName = await uploadRoomImage(file)
 						await setRoomImage(roomId, imageName)
 						onImageChange(imageName)
 						return 'Image replaced — it shows in game now.'
@@ -6545,15 +6992,18 @@ function Dashboard({
 			label: 'Profile banner',
 			render: () => <BannerUpload account={account} onChange={onChange} />,
 		},
+		// Who the player is to everyone else, in one place: the name they sign in with, the
+		// name they're read by, and what they say about themselves.
 		{
-			id: 'username',
-			label: 'Username',
-			render: () => <UsernameForm account={account} onChange={onChange} />,
-		},
-		{
-			id: 'displayname',
-			label: 'Display name',
-			render: () => <DisplayNameForm account={account} onChange={onChange} />,
+			id: 'profile',
+			label: 'Profile',
+			render: () => (
+				<>
+					<UsernameForm account={account} onChange={onChange} />
+					<DisplayNameForm account={account} onChange={onChange} />
+					<BioForm account={account} />
+				</>
+			),
 		},
 		{
 			id: 'email',
@@ -8103,6 +8553,77 @@ function DisplayNameForm({
 					{pending ? 'Saving…' : 'Save display name'}
 				</button>
 			</form>
+		</section>
+	)
+}
+
+/**
+ * Write the bio shown on the player's profile, here and in the game.
+ *
+ * The bio isn't on the self account (`/account/me`), so it's read from its own public
+ * route first; the box stays disabled until that answers, or a save made before it landed
+ * would overwrite a bio the player never saw.
+ */
+function BioForm({ account }: { account: SelfAccount }) {
+	const [saved, setSaved] = useState<string | null>(null)
+	const [bio, setBio] = useState('')
+	const [loadError, setLoadError] = useState('')
+	const { pending, error, done, run } = useAction()
+
+	useEffect(() => {
+		let stale = false
+		void fetchBio(account.accountId)
+			.then((b) => {
+				if (stale) return
+				setSaved(b)
+				setBio(b)
+			})
+			.catch((e) => !stale && setLoadError(e instanceof Error ? e.message : String(e)))
+		return () => {
+			stale = true
+		}
+	}, [account.accountId])
+
+	const loading = saved === null
+
+	return (
+		<section className="card">
+			<h2>Bio</h2>
+			<p className="muted">A few words about you, shown on your profile here and in the game.</p>
+			{loadError ? (
+				<p className="error">{loadError}</p>
+			) : (
+				<form
+					onSubmit={(e) => {
+						e.preventDefault()
+						void run(async () => {
+							await saveBio(bio)
+							setSaved(bio)
+							return bio === '' ? 'Bio cleared.' : 'Bio saved.'
+						})
+					}}
+				>
+					<label>
+						Bio
+						<textarea
+							value={bio}
+							rows={4}
+							maxLength={MAX_BIO_LENGTH}
+							disabled={loading}
+							placeholder={loading ? 'Loading…' : ''}
+							onChange={(e) => setBio(e.target.value)}
+						/>
+						<span className="hint">
+							{bio.length} / {MAX_BIO_LENGTH} characters. Leave it empty to have no bio.
+						</span>
+					</label>
+					{error && <p className="error">{error}</p>}
+					{done && <p className="ok">{done}</p>}
+					<button type="submit" disabled={pending || loading || bio === saved}>
+						{pending ? 'Saving…' : 'Save bio'}
+					</button>
+				</form>
+			)}
 		</section>
 	)
 }

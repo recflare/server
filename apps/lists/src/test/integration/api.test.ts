@@ -1251,6 +1251,31 @@ it('serves the live hot-room ranking for /algorithmiclists/HotList', async () =>
 	expect(((await lower.json()) as { Entities: unknown[] }).Entities).toEqual(body.Entities)
 })
 
+it('serves only the rooms with players in them for /algorithmiclists/activenow', async () => {
+	// Storage is shared across this file, so the players the Hot test seated are still here.
+	await env.DB.prepare('DELETE FROM presence').run()
+	// Nobody anywhere: the row is empty rather than padded with rooms nobody is in.
+	expect(await rowIds('activenow')).toEqual([])
+
+	// Three in room 2, two in room 3, one in room 4. Room 2 is the Coach's and still leads:
+	// this row is about where players are, not about who built the room.
+	await putInRoom(911, 2)
+	await putInRoom(912, 2)
+	await putInRoom(913, 2)
+	await putInRoom(914, 3)
+	await putInRoom(915, 3)
+	await putInRoom(916, 4)
+	// The private room, the dorm and the room opted out of lists are busy and still absent.
+	await putInRoom(917, 5)
+	await putInRoom(918, 6)
+	await putInRoom(919, 9)
+
+	// Exactly the occupied listable rooms, busiest first — every other public room is empty
+	// and so is not in the row at all.
+	expect(await rowIds('activenow')).toEqual(['2', '3', '4'])
+	expect(await rowIds('ActiveNow')).toEqual(['2', '3', '4'])
+})
+
 /** Fetch a discovery row and return the room ids it serves, in order. */
 async function rowIds(list: string): Promise<string[]> {
 	const res = await SELF.fetch(`${ORIGIN}/algorithmiclists/${list}?type=1`)

@@ -26,7 +26,7 @@ import { countPlayersByRoom } from './presence-db'
 import { activeBoostsSql, ROOM_BOOST_SCHEMA_DDL } from './room-boosts-db'
 import { resyncInstanceCapacity } from './room-instance-db'
 import { isStudioBundleFilename } from './studio-unity-assets'
-import { bakedUnityAssets, listUnityAssetBuilds } from './unity-assets-db'
+import { bakedUnityAssets, listUnityAssetBuildsCached } from './unity-assets-db'
 
 import type { UnityAssetBuild } from './unity-assets-db'
 
@@ -48,6 +48,15 @@ const RANK_STUB = `json_object(${[
 ]
 	.map((key) => `'${key}', data -> '$.${key}'`)
 	.join(', ')})`
+
+/**
+ * A save's `CreatedAt` as a SQL expression. Also the key of `idx_subroom_save_created`, which
+ * is only read in place of the blob if the query's expression matches the index's, so this is
+ * the ONE definition of both; `migrations/0041_published_at_covering_indexes.sql` spells it
+ * out and must stay identical. A query may qualify the column (`sv.data`): SQLite matches
+ * the column, not the spelling.
+ */
+const saveCreatedAt = (data = 'data'): string => `json_extract(${data}, '$.CreatedAt')`
 
 /** Schema DDL (mirror of the head migration schema, sans the seed INSERT). */
 export const ROOM_SCHEMA_DDL: string[] = [
@@ -254,6 +263,10 @@ export const SUBROOM_SCHEMA_DDL: string[] = [
 		staged_save_id INTEGER
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_subroom_room ON subroom (room_id)`,
+	// A room's subrooms WITH their published-save pointer
+	// (migrations/0041_published_at_covering_indexes.sql), so {@link lastPublishedAtByRoom}
+	// reads `current_save_id` from the index instead of opening every subroom row.
+	`CREATE INDEX IF NOT EXISTS idx_subroom_published ON subroom (room_id, current_save_id)`,
 	// Room saves (migrations/0008_subroom_saves.sql). A save is its own entity with a
 	// globally-unique, autoincrementing `SubRoomDataSaveId` — the same reason subrooms got
 	// their own table in 0007. It HAS to be global because a subroom points at saves by
@@ -274,6 +287,11 @@ export const SUBROOM_SCHEMA_DDL: string[] = [
 		data TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_subroom_save_sub ON subroom_save (sub_room_id)`,
+	// Each save's `CreatedAt` by id (same migration): the other half of that read. An index
+	// on an expression stores its value, so the timestamp comes from here and the save blob
+	// is never opened — the arrangement `idx_room_rank` uses for the ranking stub.
+	`CREATE INDEX IF NOT EXISTS idx_subroom_save_created
+	 ON subroom_save (sub_room_data_save_id, ${saveCreatedAt()})`,
 	// Per-subroom permission overrides (migrations/0009_subroom_permissions.sql). The room
 	// owner's permission table for one subroom, keyed by (permission, role) — that pair is
 	// what the client's PUT addresses, and re-sending it overwrites the stored row rather
@@ -2791,7 +2809,7 @@ export async function attachStudioUnityAssets(
 			: []
 	const ids = [...new Set(saves.flatMap((save) => [...assetIds(save), ...referencedIds(save)]))]
 	if (ids.length === 0) return
-	const builds = (await listUnityAssetBuilds(db, ids)).filter((build) =>
+	const builds = (await listUnityAssetBuildsCached(db, ids)).filter((build) =>
 		isStudioBundleFilename(build.Filename)
 	)
 	// Rows come back with the id lowercased; a save may spell its GUID either way.
@@ -3293,6 +3311,88 @@ export async function getSubRoomPermissions(
 		.bind(subRoomId)
 		.all<RoomPermissionRow>()
 	return results.map(toRoomPermission)
+}
+
+/**
+ * Account ids granted the maker pen in every room, whatever their role — the reference
+ * server's hardcoded moderator/dev accounts.
+ */
+export const MAKER_PEN_ACCOUNT_IDS: ReadonlySet<number> = new Set([1, 2, 3])
+
+/** Where a player is standing, as their presence row records it. */
+export interface PlayerRoomPosition {
+	accountId: number
+	roomId: number
+	/** Absent for an instance that predates subroom tracking: no override can apply. */
+	subRoomId?: number | null
+}
+
+/** What the room a player is standing in means for them — see {@link getPlayerRoomFlags}. */
+export interface PlayerRoomFlags {
+	/** The room's owner switched anticheat on (`hasAnticheat` on the room blob). */
+	hasAntiCheat: boolean
+	/** The player holds `CAN_USE_MAKER_PEN` in the subroom they are standing in. */
+	hasMakerPen: boolean
+}
+
+/**
+ * The anticheat flag of the room each player is in and whether they hold the maker pen
+ * there, keyed by account id, in ONE query however many players are asked for (`match`'s
+ * batch `/player` lookup). A player whose room no longer exists is left out.
+ *
+ * The maker pen is resolved the way `rooms`' photon access token resolves
+ * `CAN_USE_MAKER_PEN` — keep the two in step: the player's role is Creator for the room's
+ * creator, else the tier `room_role` holds for them, else None; the value is the override
+ * stored on the subroom at exactly that role, and with none stored only a manager (co-owner
+ * and up) has it. {@link MAKER_PEN_ACCOUNT_IDS} always do.
+ */
+export async function getPlayerRoomFlags(
+	db: D1Database,
+	positions: PlayerRoomPosition[]
+): Promise<Map<number, PlayerRoomFlags>> {
+	const flags = new Map<number, PlayerRoomFlags>()
+	if (positions.length === 0) return flags
+	// The positions ride as one JSON array rather than binds per player, so no lookup can
+	// hit D1's bound-parameter cap.
+	const { results } = await db
+		.prepare(
+			`WITH position AS (
+			   SELECT json_extract(value, '$[0]') AS account_id,
+			          json_extract(value, '$[1]') AS room_id,
+			          json_extract(value, '$[2]') AS sub_room_id
+			   FROM json_each(?1)
+			 ), standing AS (
+			   SELECT p.account_id, p.sub_room_id,
+			          json_extract(r.data, '$.hasAnticheat') AS anticheat,
+			          CASE WHEN r.creator_account_id = p.account_id THEN ?2
+			               ELSE COALESCE(rr.role, ?3) END AS role
+			   FROM position p
+			   JOIN room r ON r.room_id = p.room_id
+			   LEFT JOIN room_role rr ON rr.room_id = p.room_id AND rr.account_id = p.account_id
+			 )
+			 SELECT s.account_id, s.anticheat, s.role, sp.value AS maker_pen
+			 FROM standing s
+			 LEFT JOIN subroom_permission sp
+			   ON sp.sub_room_id = s.sub_room_id AND sp.role = s.role
+			  AND sp.permission = 'CAN_USE_MAKER_PEN'`
+		)
+		.bind(
+			JSON.stringify(positions.map((p) => [p.accountId, p.roomId, p.subRoomId ?? null])),
+			Role.Creator,
+			Role.None
+		)
+		.all<{ account_id: number; anticheat: number | null; role: number; maker_pen: string | null }>()
+	for (const row of results) {
+		flags.set(row.account_id, {
+			hasAntiCheat: row.anticheat === 1,
+			hasMakerPen:
+				MAKER_PEN_ACCOUNT_IDS.has(row.account_id) ||
+				(row.maker_pen === null
+					? row.role >= Role.CoOwner
+					: row.maker_pen.toLowerCase() === 'true'),
+		})
+	}
+	return flags
 }
 
 /**
@@ -4324,7 +4424,7 @@ export async function getHotRooms(
  * fallback.
  *
  * LISTABLE rooms only — the one caller ranks nothing else. Driven from `room` so the walk
- * starts on `idx_room_rank` and reaches only those rooms' subrooms (`idx_subroom_room`). That
+ * starts on `idx_room_rank` and reaches only those rooms' subrooms (`idx_subroom_published`). That
  * index's WHERE is exactly {@link LISTABLE_WHERE}, so the filter is answered by the index and
  * no room blob is read; `idx_room_public` left `exclude_from_lists` to be extracted per row.
  * Starting from `subroom` instead scans the whole table, and most of it is dorms: one per
@@ -4336,16 +4436,23 @@ export async function getHotRooms(
  * chose to scan `subroom` anyway and look each room up last — every dorm's subroom, save
  * and room blob read to keep a tenth of them (132,690 rows and 450-1500ms on production,
  * against 13,332 rows and ~48ms in this order).
+ *
+ * All three steps are answered from an INDEX. `idx_subroom_published` carries
+ * `current_save_id` and `idx_subroom_save_created` carries the save's `CreatedAt`, so neither
+ * the subroom rows nor the save blobs are opened; before those existed each of the ~4,400
+ * subrooms cost two table-row reads scattered over ~150 MB, which is what made a cold run
+ * take ~740ms. The save expression must stay {@link saveCreatedAt} to match its index.
  */
 async function lastPublishedAtByRoom(db: D1Database): Promise<Map<number, number>> {
 	// `json_extract` rather than parsing the row: only the save's timestamp is wanted, so
 	// the rest of the save record never has to cross the wire.
 	const { results } = await db
 		.prepare(
-			`SELECT s.room_id AS room_id, json_extract(sv.data, '$.CreatedAt') AS created_at
+			`SELECT s.room_id AS room_id, ${saveCreatedAt('sv.data')} AS created_at
 			 FROM room r INDEXED BY idx_room_rank
-			 CROSS JOIN subroom s INDEXED BY idx_subroom_room ON s.room_id = r.room_id
-			 CROSS JOIN subroom_save sv ON sv.sub_room_data_save_id = s.current_save_id
+			 CROSS JOIN subroom s INDEXED BY idx_subroom_published ON s.room_id = r.room_id
+			 CROSS JOIN subroom_save sv INDEXED BY idx_subroom_save_created
+			   ON sv.sub_room_data_save_id = s.current_save_id
 			 WHERE ${LISTABLE_WHERE}`
 		)
 		.all<{ room_id: number; created_at: string | null }>()

@@ -19,6 +19,7 @@ import {
 	getStoredRoomInstance,
 	modifySubRoom,
 	PRESENCE_SCHEMA_DDL,
+	RATE_LIMIT_SCHEMA_DDL,
 	recordRoomVisit,
 	ROOM_INSTANCE_SCHEMA_DDL,
 	ROOM_INVITE_SCHEMA_DDL,
@@ -434,6 +435,9 @@ describe('public endpoints', () => {
 				voiceConnectionInfo: null,
 				voiceServerId: null,
 				experiments: null,
+				// The batch lookup's own two: in no room, so both off.
+				hasAntiCheat: false,
+				hasMakerPen: false,
 			},
 		])
 	})
@@ -1197,6 +1201,55 @@ describe('public endpoints', () => {
 		expect((await matchmake('/matchmake/club/4')).status).toBe(401)
 	})
 
+	test('a clubhouse in an unpublished room needs a club co-owner with standing on it', async () => {
+		// Which room a club calls its clubhouse is an id a co-owner typed: pointing a club at
+		// somebody else's unpublished room (6, run by 42 and 44) must not be a way into it.
+		const insertClub = env.DB.prepare('INSERT OR IGNORE INTO club (data) VALUES (?1)')
+		const insertMember = env.DB.prepare(
+			'INSERT INTO club_member (club_id, account_id, membership_type) VALUES (?1, ?2, ?3)'
+		)
+		const club = (ClubId: number) =>
+			insertClub.bind(
+				JSON.stringify({
+					ClubId,
+					Name: `Six${ClubId}`,
+					ClubhouseRoomId: 6,
+					Visibility: 1,
+					ClubType: 0,
+				})
+			)
+		await env.DB.batch([
+			club(71),
+			club(72),
+			// Club 71: nobody who runs it has anything to do with room 6.
+			insertMember.bind(71, 9861, 100),
+			insertMember.bind(71, 9862, 10),
+			// Club 72: a co-owner (44) holds a role on room 6 — it is theirs to open.
+			insertMember.bind(72, 9861, 100),
+			insertMember.bind(72, 44, 30),
+			insertMember.bind(72, 9862, 10),
+		])
+		const join = async (path: string, sub: string) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}${path}`, {
+					method: 'POST',
+					headers: { ...(await bearer(sub)), 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: 'JoinMode=0',
+				})
+			).json()) as { errorCode: number; roomInstance: { roomId: number } | null }
+
+		expect(await join('/matchmake/club/71', '9861')).toEqual(refused(25))
+		expect(await join('/matchmake/club/71', '9862')).toEqual(refused(25))
+
+		const member = await join('/matchmake/club/72', '9862')
+		expect(member.errorCode).toBe(0)
+		expect(member.roomInstance).toMatchObject({ roomId: 6 })
+
+		// Leave room 6 as found: later cases count its sessions.
+		await env.DB.prepare('DELETE FROM room_instance WHERE room_id = 6').run()
+		await env.DB.prepare('DELETE FROM presence WHERE account_id IN (9862)').run()
+	})
+
 	test('POST /matchmake/event/:eventId gates a private event on the invite list', async () => {
 		const matchmake = async (path: string, sub?: string) =>
 			exports.default.fetch(`${ORIGIN}${path}`, {
@@ -1346,7 +1399,9 @@ describe('public endpoints', () => {
 		expect(live.errorCode).toBe(0)
 		expect(live.roomInstance).toMatchObject({ eventId: 12, roomInstanceType: 6 })
 		const instance = live.roomInstance.roomInstanceId
-		const stored = await env.DB.prepare('SELECT room_instance_type FROM room_instance WHERE id = ?1')
+		const stored = await env.DB.prepare(
+			'SELECT room_instance_type FROM room_instance WHERE id = ?1'
+		)
 			.bind(instance)
 			.first<{ room_instance_type: number }>()
 		expect(stored!.room_instance_type).toBe(6)
@@ -1365,9 +1420,9 @@ describe('public endpoints', () => {
 		})
 		expect(await tachyonEvent(`instance=${instance}`)).toEqual({ eventId: 12, canBroadcast: false })
 		// Event 9 is single-instance and long over: its instance still names it.
-		expect(
-			await tachyonEvent(`instance=${ended.roomInstance.roomInstanceId}&account=300`)
-		).toEqual({ eventId: 9, canBroadcast: false })
+		expect(await tachyonEvent(`instance=${ended.roomInstance.roomInstanceId}&account=300`)).toEqual(
+			{ eventId: 9, canBroadcast: false }
+		)
 		expect(await tachyonEvent('instance=99999999&account=300')).toEqual({
 			eventId: 0,
 			canBroadcast: false,
@@ -2021,7 +2076,8 @@ describe('auth-gated endpoints', () => {
 		// instances one process hosts, so an event's instances must not be spread over the pool.
 		const original = env.TACHYON_HOST_PORT
 		try {
-			env.TACHYON_HOST_PORT = '198.51.100.10:7777,198.51.100.10:7778,198.51.100.11:7777,198.51.100.12:7777'
+			env.TACHYON_HOST_PORT =
+				'198.51.100.10:7777,198.51.100.10:7778,198.51.100.11:7777,198.51.100.12:7777'
 			const voiceFor = async (player: string, roomInstanceId: number) => {
 				const res = await exports.default.fetch(
 					`${ORIGIN}/player/connection-info?roomInstanceId=${roomInstanceId}`,
@@ -2616,6 +2672,74 @@ describe('auth-gated endpoints', () => {
 			{ playerId: 9713, isOnline: true, appVersion: '20250424.01' },
 			{ playerId: 9714, isOnline: false, appVersion: '20250718.01' },
 		])
+	})
+
+	// The batch lookup also says what each player's room means for them: whether the room's
+	// owner switched anticheat on, and whether the player holds the maker pen there — the
+	// creator by default, anyone else only through an override stored at their role on the
+	// subroom they are standing in.
+	test('GET /player reports the room’s anticheat and the player’s maker pen', async () => {
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: 98_100,
+					Name: 'AnticheatRoom',
+					CreatorAccountId: 9801,
+					hasAnticheat: true,
+				})
+			)
+			.run()
+		await env.DB.batch([
+			env.DB.prepare(
+				'INSERT INTO room_role (account_id, room_id, role) VALUES (9802, 98100, 10), (9805, 98100, 10)'
+			),
+			// Hosts get the pen in subroom 98101 only.
+			env.DB.prepare(
+				`INSERT INTO subroom_permission (sub_room_id, permission, role, type, value)
+				 VALUES (98101, 'CAN_USE_MAKER_PEN', 10, 0, 'True')`
+			),
+		])
+		const standIn = (
+			accountId: number,
+			roomInstance: { roomId: number; subRoomId: number } | null
+		) =>
+			setPresence(env.DB, {
+				accountId,
+				roomInstance,
+				statusVisibility: 0,
+				deviceClass: 0,
+				vrMovementMode: 1,
+				platform: 0,
+				appVersion: '20230414',
+			})
+		await standIn(9801, { roomId: 98_100, subRoomId: 98_101 }) // the creator
+		await standIn(9802, { roomId: 98_100, subRoomId: 98_101 }) // a host, where hosts hold it
+		await standIn(9805, { roomId: 98_100, subRoomId: 98_102 }) // a host, in another subroom
+		await standIn(9803, { roomId: 98_100, subRoomId: 98_101 }) // a visitor
+		await standIn(9806, null) // online, in no room
+
+		const players = (await (
+			await exports.default.fetch(
+				`${ORIGIN}/player?id=9801&id=9802&id=9805&id=9803&id=9806&id=9804`
+			)
+		).json()) as Array<Record<string, unknown>>
+		expect(players).toMatchObject([
+			{ playerId: 9801, hasAntiCheat: true, hasMakerPen: true },
+			{ playerId: 9802, hasAntiCheat: true, hasMakerPen: true },
+			{ playerId: 9805, hasAntiCheat: true, hasMakerPen: false },
+			{ playerId: 9803, hasAntiCheat: true, hasMakerPen: false },
+			{ playerId: 9806, isOnline: true, hasAntiCheat: false, hasMakerPen: false },
+			{ playerId: 9804, isOnline: false, hasAntiCheat: false, hasMakerPen: false },
+		])
+
+		// Switched off by the owner, it reads false for everyone in the room.
+		await env.DB.prepare(
+			"UPDATE room SET data = json_set(data, '$.hasAnticheat', json('false')) WHERE room_id = 98100"
+		).run()
+		const [creator] = (await (
+			await exports.default.fetch(`${ORIGIN}/player?id=9801`)
+		).json()) as Array<Record<string, unknown>>
+		expect(creator).toMatchObject({ hasAntiCheat: false, hasMakerPen: true })
 	})
 
 	// A player who quit and relaunched on a new build heartbeats with a NEW token against
@@ -3600,6 +3724,17 @@ describe('auth-gated endpoints', () => {
 				body,
 			})
 
+		// The inviter is standing in it — an invite only names a room its sender is in.
+		await setPresence(env.DB, {
+			accountId: 42,
+			roomInstance: instance,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: GAME_VERSION,
+		})
+
 		// The client's exact request: player 42 invites 153 into their instance.
 		const res = await invite(`playerId=153&roomInstanceId=${instance.roomInstanceId}`, '42')
 		expect(res.status).toBe(200)
@@ -3657,6 +3792,54 @@ describe('auth-gated endpoints', () => {
 		expect(after).toHaveLength(1)
 		expect(after[0].data.RoomId).toBeNull()
 		expect(after[0].data.Data).toBe('999999')
+
+		// Nor does a REAL instance the sender isn't standing in stamp its room: the row's
+		// room is a key into that room, so naming somebody else's instance must not mint one
+		// — not for another player, and not for the sender themselves.
+		for (const target of ['153', '199']) {
+			const foreign = await invite(
+				`playerId=${target}&roomInstanceId=${instance.roomInstanceId}`,
+				'199'
+			)
+			expect(foreign.status).toBe(200)
+			expect(await foreign.json()).toMatchObject({ FromPlayerId: 199, RoomId: null })
+		}
+	})
+
+	test('POST /invite naming an unpublished room’s instance from outside opens nothing', async () => {
+		await env.DB.prepare('DELETE FROM room_instance WHERE room_id = 6').run()
+		await env.DB.prepare('DELETE FROM room_invite WHERE to_player_id IN (9871, 9872)').run()
+		const post = async (path: string, sub: string, body: string) =>
+			exports.default.fetch(`${ORIGIN}${path}`, {
+				method: 'POST',
+				headers: { ...(await bearer(sub)), 'Content-Type': 'application/x-www-form-urlencoded' },
+				body,
+			})
+		type Body = { errorCode: number; roomInstance: { roomInstanceId: number } | null }
+
+		// The creator is in their unpublished room, so it has a live instance to name.
+		const own = (await (await post('/matchmake/room/6', '42', 'JoinMode=0')).json()) as Body
+		expect(own.errorCode).toBe(0)
+		const instanceId = own.roomInstance!.roomInstanceId
+
+		// An outsider invites themselves and an accomplice into it: neither gets a key.
+		for (const target of ['9871', '9872']) {
+			const res = await post('/invite', '9871', `playerId=${target}&roomInstanceId=${instanceId}`)
+			expect(await res.json()).toMatchObject({ RoomId: null })
+		}
+		for (const sub of ['9871', '9872']) {
+			expect(await (await post('/matchmake/room/6', sub, 'JoinMode=0')).json()).toEqual(refused(25))
+		}
+
+		// The creator's own invite, sent from inside, still opens it.
+		const real = await post('/invite', '42', `playerId=9872&roomInstanceId=${instanceId}`)
+		expect(await real.json()).toMatchObject({ RoomId: 6 })
+		const guest = (await (await post('/matchmake/room/6', '9872', 'JoinMode=0')).json()) as Body
+		expect(guest.roomInstance?.roomInstanceId).toBe(instanceId)
+
+		// Leave room 6 as found: later cases count its sessions.
+		await env.DB.prepare('DELETE FROM room_instance WHERE room_id = 6').run()
+		await env.DB.prepare('DELETE FROM presence WHERE account_id IN (42, 9872)').run()
 	})
 
 	test('POST /invite picks the invite message type off the token’s build', async () => {
@@ -3672,6 +3855,17 @@ describe('auth-gated endpoints', () => {
 			photonRoomId: crypto.randomUUID(),
 			name: '^RecCenter',
 			maxCapacity: 12,
+		})
+
+		// The inviter is standing in it — an invite only names a room its sender is in.
+		await setPresence(env.DB, {
+			accountId: 42,
+			roomInstance: instance,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: GAME_VERSION,
 		})
 
 		// The one frame an invite from a client on `version` pushes, with the RoomInviteId
@@ -4178,6 +4372,41 @@ describe('auth-gated endpoints', () => {
 			roomInstanceId: inEvent.roomInstance!.roomInstanceId,
 			eventId: 13,
 		})
+
+		// A guest of that event gets in on the creator's standing (42 runs room 6)...
+		const joinAs = async (path: string, sub: string) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}${path}`, {
+					method: 'POST',
+					headers: { ...(await bearer(sub)), 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: 'JoinMode=0',
+				})
+			).json()) as Body
+		expect((await joinAs('/matchmake/event/13', '9851')).errorCode).toBe(0)
+
+		// ...but an event somebody ELSE points at room 6 opens nothing: the room an event
+		// names is just an id its creator typed, and 9851 has no standing on this one.
+		await env.DB.prepare('INSERT OR IGNORE INTO event (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					PlayerEventId: 14,
+					CreatorPlayerId: 9851,
+					RoomId: 6,
+					SubRoomId: null,
+					ClubId: null,
+					Name: 'Not My Room',
+					StartTime: '2020-11-29T22:00:00Z',
+					EndTime: '2099-01-01T00:00:00Z',
+					Accessibility: 1,
+				})
+			)
+			.run()
+		expect(await joinAs('/matchmake/event/14', '9851')).toEqual(refused(25))
+		expect(await joinAs('/matchmake/event/14', '9852')).toEqual(refused(25))
+
+		// Leave room 6 as found: later cases count its sessions.
+		await env.DB.prepare('DELETE FROM room_instance WHERE room_id = 6').run()
+		await env.DB.prepare('DELETE FROM presence WHERE account_id IN (42, 9851)').run()
 	})
 
 	test('an unpublished room has ONE private instance, shared by everyone it admits', async () => {
@@ -4858,6 +5087,7 @@ describe('auth-gated endpoints', () => {
 			)
 		)
 		expect([...documented].sort()).toEqual([
+			'DELETE /player/nowplaying',
 			'GET /clubhousesearch/mostactivenow',
 			'GET /player',
 			'GET /player/avoidjuniors',
@@ -4894,6 +5124,7 @@ describe('auth-gated endpoints', () => {
 			'POST /tachyon/broadcast',
 			'PUT /player/avoidjuniors',
 			'PUT /player/gameserverregionpings',
+			'PUT /player/nowplaying',
 			'PUT /player/photonregionpings',
 			'PUT /player/statusvisibility',
 			'PUT /player/vrmovementmode',
@@ -5437,5 +5668,76 @@ describe('POST /room/:roomId/instances/clear', () => {
 		const res = await clear(CLEAR_UNPUBLISHED, await bearer('9799', undefined, ['developer']))
 		const body = (await res.json()) as { players: Array<{ playerId: number; errorCode?: number }> }
 		expect(body.players).toEqual([{ playerId: 9720, errorCode: 25 }])
+	})
+})
+
+describe('now playing', () => {
+	const me = 9700
+	const friend = 9701
+	const stranger = 9703 // only a pending request, so not a friend
+	const url = `${ORIGIN}/player/nowplaying`
+	const of = (id: number) => `${ORIGIN}/player?id=${id}`
+
+	beforeAll(async () => {
+		for (const stmt of RATE_LIMIT_SCHEMA_DDL) {
+			await env.DB.prepare(stmt).run()
+		}
+		await setPresence(env.DB, {
+			accountId: me,
+			roomInstance: null,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 0,
+			appVersion: GAME_VERSION,
+			platform: 0,
+		})
+	})
+
+	const share = async (body: unknown) =>
+		exports.default.fetch(url, {
+			method: 'PUT',
+			headers: { ...(await bearer(String(me))), 'Content-Type': 'application/json' },
+			body: JSON.stringify(body),
+		})
+	// What `as` sees of the sharer in the presence lookup.
+	const read = async (as: number) => {
+		const res = await exports.default.fetch(of(me), { headers: await bearer(String(as)) })
+		const [player] =
+			await res.json<[{ nowPlaying?: { title: string; position: number; duration: number } }]>()
+		return player.nowPlaying
+	}
+
+	test('a friend sees the song, a stranger does not', async () => {
+		expect(
+			(await share({ title: ' <b>Sport Funk</b> ', position: 72, duration: 165 })).status
+		).toBe(200)
+		const song = await read(friend)
+		expect(song?.title).toBe('bSport Funk/b')
+		expect(song?.duration).toBe(165)
+		expect(song?.position).toBeGreaterThanOrEqual(72)
+		expect(await read(stranger)).toBeUndefined()
+		const anonymous = await exports.default.fetch(of(me))
+		expect(await anonymous.text()).not.toContain('nowPlaying')
+	})
+
+	test('profanity is masked', async () => {
+		await share({ title: 'shit song', position: 0, duration: 100 })
+		expect((await read(friend))?.title).toBe('**** song')
+	})
+
+	test('bad input is refused', async () => {
+		expect((await share({ title: '', position: 0, duration: 100 })).status).toBe(400)
+		expect((await share({ title: 'x', position: 0, duration: 0 })).status).toBe(400)
+		expect((await share({ title: 'x' })).status).toBe(400)
+	})
+
+	test('deleting clears it', async () => {
+		await share({ title: 'x', position: 0, duration: 100 })
+		const res = await exports.default.fetch(url, {
+			method: 'DELETE',
+			headers: await bearer(String(me)),
+		})
+		expect(res.status).toBe(200)
+		expect(await read(friend)).toBeUndefined()
 	})
 })

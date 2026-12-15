@@ -13,6 +13,7 @@ import {
 	resealRoomieKeyRow,
 	roomieKeyUpdatedAt,
 	takeRateLimit,
+	withDatabase,
 } from '@repo/domain'
 import { withCleanSpec, withDefaultCors, withNotFound, withOnError } from '@repo/hono-helpers'
 import { validateAndGetAccountId, validateAndGetBuild } from '@repo/jwt'
@@ -62,7 +63,7 @@ import {
 } from './roomie-key'
 
 import type { Context } from 'hono'
-import type { App } from './context'
+import type { App, Env } from './context'
 import type { Keyring, MintResult, OpenAiFailure } from './roomie-key'
 
 /**
@@ -1109,4 +1110,4 @@ app.get(
 	)
 )
 
-export default app
+export default withDatabase<Env>(app)

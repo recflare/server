@@ -41,6 +41,7 @@ import {
 	takeRateLimit,
 	updateAccount,
 	verifyPassword,
+	withDatabase,
 	writeAuditLog,
 } from '@repo/domain'
 import {
@@ -91,6 +92,7 @@ import {
 	TwoFactorChangeRequest,
 	TwoFactorStatus,
 } from './openapi'
+import { checkPlatformAccountAge } from './platform-age'
 import {
 	accountHoldsDiscordRole,
 	countAccountsForPlatformIdentity,
@@ -812,8 +814,9 @@ async function issueSession(
  * Creating an account when the identity opens none is deliberate — it is the Discord
  * sign-up — and takes the same guards `create_account` does for a verified platform
  * identity: the evasion arms (a banned player's next move is a new account), the per-IP
- * cap (`www` forwards the browser's real address over the service binding) and the
- * per-identity cap. NOT the PASSWORD_SIGNUP switch: that exists because a password account
+ * cap (`www` forwards the browser's real address over the service binding), the
+ * per-identity cap, and the minimum account age (platform-age.ts: a Discord user made
+ * under 30 days ago is refused). NOT the PASSWORD_SIGNUP switch: that exists because a password account
  * has no identity but its address, and this one has a Discord user Discord itself vouched
  * for, one account per user. The new account carries no `platform`/`platformId` on its
  * blob — only the link — so its DTO and token read like a password account's and the
@@ -880,6 +883,14 @@ async function identityAssertionGrant(c: Context<App>, body: Record<string, unkn
 	) {
 		logger.info('identity signup rejected: per-IP account limit', { ip: clientIp })
 		return oauthError(c, 'invalid_grant', 'too many accounts created from this network')
+	}
+	const age = await checkPlatformAccountAge(c.env, identity.platform, identity.platformId)
+	if (!age.allowed) {
+		logger.info('identity signup rejected: platform account age', {
+			platform: identity.platform,
+			reason: age.reason,
+		})
+		return oauthError(c, 'invalid_grant', age.description)
 	}
 
 	const account = await createAccount(c.env.DB, {
@@ -1761,6 +1772,23 @@ const app = new Hono<App>()
 						},
 						400
 					)
+				}
+				// Last, because it may ask Steam: the platform account itself has to be old
+				// enough (platform-age.ts). Password/anonymous signups have none to age.
+				if (verifiedPlatformId !== null) {
+					const age = await checkPlatformAccountAge(
+						c.env,
+						verifiedPlatform ?? 0,
+						verifiedPlatformId
+					)
+					if (!age.allowed) {
+						logger.info('signup rejected: platform account age', {
+							platform: verifiedPlatform,
+							platformId: verifiedPlatformId,
+							reason: age.reason,
+						})
+						return c.json({ error: 'invalid_grant', error_description: age.description }, 400)
+					}
 				}
 
 				// Bind the platform identity ONLY when the platform proved it (a Steam ticket or
@@ -2693,4 +2721,4 @@ app.get(
 	)
 )
 
-export default app
+export default withDatabase<Env>(app)

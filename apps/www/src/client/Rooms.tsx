@@ -146,3 +146,85 @@ function RoomTile({
 		</li>
 	)
 }
+
+/** A room in the homepage's featured row — what www's `GET /api/featured-rooms` serves. */
+interface FeaturedRoom {
+	roomId: number
+	name: string | null
+	imageName: string | null
+}
+
+/**
+ * The homepage's row of featured rooms, above the headline: the `staffpicks` curated row
+ * ("Featured This Week"), the one staff edit on `/admin` and the game draws in its own room
+ * browser. One row and no more: the styles draw as many rooms as fit across the page (six at
+ * full width, fewer as it narrows) and leave the rest out, so however many rooms staff pick
+ * the headline stays on the first screen.
+ *
+ * Holds its height while loading, so the headline doesn't jump when the rooms land, and
+ * draws nothing at all when the row is empty or the read failed — it's decoration here.
+ */
+export function FeaturedRooms({
+	ready,
+	navigate,
+}: {
+	/** Whether `/api/config` has landed — the thumbnails come from `where().img`. */
+	ready: boolean
+	navigate: (to: string) => void
+}) {
+	const [row, setRow] = useState<{ title: string; rooms: FeaturedRoom[] } | null>(null)
+	const [failed, setFailed] = useState(false)
+
+	useEffect(() => {
+		let cancelled = false
+		void call<{ title: string; rooms: FeaturedRoom[] }>('/api/featured-rooms')
+			.then((d) => {
+				if (!cancelled) setRow({ title: d.title, rooms: Array.isArray(d.rooms) ? d.rooms : [] })
+			})
+			.catch(() => {
+				if (!cancelled) setFailed(true)
+			})
+		return () => {
+			cancelled = true
+		}
+	}, [])
+
+	if (failed || row?.rooms.length === 0) return null
+	return (
+		<section className="featured" aria-label={row?.title ?? 'Featured rooms'}>
+			<h2 className="featured-title">{row?.title ?? '\u00a0'}</h2>
+			<div className="featured-fit">
+				<ul className="featured-row">
+					{ready &&
+						row?.rooms.map((room) => {
+							const to = `/rooms/${room.roomId}`
+							return (
+								<li key={room.roomId} className="featured-room">
+									<a
+										href={to}
+										onClick={(e) => {
+											// A modified click (new tab, new window) is the browser's to handle.
+											if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+											e.preventDefault()
+											navigate(to)
+										}}
+									>
+										{room.imageName ? (
+											<img
+												className="featured-thumb"
+												src={`${where().img}/${room.imageName}?width=512`}
+												alt=""
+											/>
+										) : (
+											<div className="featured-thumb" />
+										)}
+										<span className="featured-name">^{room.name}</span>
+									</a>
+								</li>
+							)
+						})}
+				</ul>
+			</div>
+		</section>
+	)
+}

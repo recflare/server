@@ -56,6 +56,9 @@ export const SCHEMA_DDL: string[] = [
 	// partial over what the store can sell, the id last so the index alone answers it
 	// (migrations/0038).
 	`CREATE INDEX IF NOT EXISTS idx_custom_avatar_item_store ON custom_avatar_item (creator_account_id, outfit_type, custom_avatar_item_id) WHERE accessibility <> 0 AND price > 0`,
+	// The token store's listings (search, hot, featured) in the order they page, partial over
+	// `accessibility <> 0` and TOKEN_PURCHASABLE — both literals in those queries (migrations/0039).
+	`CREATE INDEX IF NOT EXISTS idx_custom_avatar_item_token_store ON custom_avatar_item (created_at DESC, custom_avatar_item_id, outfit_type) WHERE accessibility <> 0 AND json_extract(data, '$.PurchaseCurrencyType') = 2`,
 ]
 
 /**
@@ -142,6 +145,9 @@ export interface CustomAvatarItem {
  * item by: priced in tokens. Read off the JSON rather than a generated column, so it adds no
  * row reads — it filters rows each listing scans anyway (D1 bills rows read) — and needs no
  * schema change; migrations/0036 backfilled the field onto the rows that lacked it.
+ *
+ * `idx_custom_avatar_item_token_store` (migrations/0039) is a partial index over this term as
+ * written: keep it a literal, never a bind, or the listings go back to full scans.
  */
 export const TOKEN_PURCHASABLE = `json_extract(data, '$.PurchaseCurrencyType') = ${TOKENS_CURRENCY_TYPE}`
 

@@ -4,6 +4,7 @@ import { describeRoute } from 'hono-openapi'
 import {
 	createImage,
 	deleteImage,
+	DuplicateImageError,
 	getCheeredImageIds,
 	getImageById,
 	getImageByName,
@@ -11,7 +12,11 @@ import {
 	getImagesByPlayer,
 	getImagesByRoom,
 	getPlayerFeed,
+	getPlayerIdsInInstance,
+	getPresence,
 	getSlideshowImages,
+	hashImageBytes,
+	imageHashExists,
 	mergePlayerSettings,
 	readPlayerSettings,
 	SavedImageType,
@@ -26,6 +31,7 @@ import {
 } from '@repo/domain'
 import { SNIFFED_IMAGE_FORMATS, sniffImage } from '@repo/hono-helpers'
 
+import { banEvasionMatch, isPlayerBlocked } from '../bans-db'
 import { authedId, authedStaff, unauthorized } from '../http'
 import {
 	AUTHED,
@@ -42,8 +48,8 @@ import {
 	json,
 	JsonArray,
 	jsonBody,
-	ModifyImageAccessibilityRequest,
 	MAX_IMAGE_DESCRIPTION_LENGTH,
+	ModifyImageAccessibilityRequest,
 	ModifyImageDescriptionRequest,
 	pageParams,
 	PhotoTaggingSettingRequest,
@@ -226,19 +232,43 @@ export const imageRoutes = new Hono<App>({ strict: false })
 				'The file is identified by its bytes, not by the part’s filename or content-type: ' +
 				'it must be a PNG or JPEG, and the stored key’s extension and ' +
 				'content-type come from that signature. Anything else is refused with a 400 — the ' +
-				'`img` worker serves only those two formats, so it would never display.',
+				'`img` worker serves only those two formats, so it would never display.\n\n' +
+				'A file whose bytes match an image already stored — the caller’s or anyone ' +
+				'else’s — is refused with a 409 and nothing is stored: every upload is meant ' +
+				'to be a fresh capture, so the same file twice is a re-post. Images uploaded ' +
+				'before hashes were recorded are not compared against.\n\n' +
+				'`imgMeta.roomId` is kept only when the caller’s live presence is in that room; ' +
+				'otherwise the image is stored with no room and stays out of the room’s feed. ' +
+				'Likewise `imgMeta.playerIds` keeps only the players whose live presence is in ' +
+				'the caller’s room instance; anyone else is dropped from the tags.\n\n' +
+				'A caller a ban reaches — their own, or by evasion matching (a banned account ' +
+				'sharing their IP or proven platform identity) — is refused with a 403 and ' +
+				'nothing is stored.',
 			security: AUTHED,
 			requestBody: form(UploadImageRequest, 'The image file plus its metadata'),
 			responses: {
 				200: json(UploadImageResponse, 'The stored bucket key'),
 				400: json(ErrorResponse, 'No file in the request, or the file is not an image'),
 				401: UNAUTHORIZED_RESPONSE,
+				403: json(ErrorResponse, 'A ban reaches the caller'),
+				409: json(ErrorResponse, 'An image with the same bytes is already stored'),
 				413: json(ErrorResponse, 'The image exceeds the configured per-file limit'),
 			},
 		}),
 		async (c) => {
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
+			// A banned account still holds a token (it needs one to reach the block screen)
+			// and matchmake alone keeps it out of rooms — nothing stopped it posting here
+			// directly. The same test matchmake applies: the caller's own ban, plus the
+			// accounts sharing an IP or a proven platform identity with a banned one (the
+			// operator narrows those with BAN_EVASION_MATCH). Refused before anything is
+			// stored or recorded.
+			const blocked = await isPlayerBlocked(c.env.DB, id, {
+				identity: { ip: c.req.header('cf-connecting-ip') },
+				arms: banEvasionMatch(c.env.BAN_EVASION_MATCH),
+			})
+			if (blocked) return c.json({ error: 'Account is banned' }, 403)
 
 			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
 			// The client posts the file as `image`; accept `file` too for safety.
@@ -268,8 +298,32 @@ export const imageRoutes = new Hono<App>({ strict: false })
 			const num = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined)
 			const savedImageType = num(meta.savedImageType) ?? SavedImageType.None
 			// roomId / playerEventId use 0 or -1 as "none" — store null in that case.
-			const roomId = num(meta.roomId)
+			const claimedRoomId = num(meta.roomId)
 			const playerEventId = num(meta.playerEventId)
+			// The room and the tagged players are the uploader's claims. The room is what puts
+			// the photo in that room's feed (`/api/images/v4/room/:roomId`), and a tag attaches
+			// another player to it — so both are only kept when live presence agrees: the room
+			// when the caller is standing in it, a tagged player when they are in the caller's
+			// room instance right now. Whatever fails is dropped and the photo is still stored:
+			// it lands in the uploader's own gallery, and in nobody else's room or tags.
+			const claimedPlayerIds = Array.isArray(meta.playerIds)
+				? [...new Set(meta.playerIds.filter((v): v is number => typeof v === 'number'))]
+				: []
+			const claimsRoom = claimedRoomId !== undefined && claimedRoomId > 0
+			let roomId: number | null = null
+			let taggedPlayerIds: number[] = []
+			if (claimsRoom || claimedPlayerIds.length > 0) {
+				const presence = await getPresence<{ roomInstanceId?: number; roomId?: number }>(
+					c.env.DB,
+					id
+				)
+				const instance = presence?.roomInstance
+				if (claimsRoom && instance?.roomId === claimedRoomId) roomId = claimedRoomId
+				if (claimedPlayerIds.length > 0 && typeof instance?.roomInstanceId === 'number') {
+					const present = new Set(await getPlayerIdsInInstance(c.env.DB, instance.roomInstanceId))
+					taggedPlayerIds = claimedPlayerIds.filter((playerId) => present.has(playerId))
+				}
+			}
 
 			// The part's filename and content-type are the uploader's claims; the `img` worker
 			// serves the object back under whatever type is stored, so both the extension and
@@ -277,6 +331,12 @@ export const imageRoutes = new Hono<App>({ strict: false })
 			const bytes = new Uint8Array(await file.arrayBuffer())
 			const image = sniffImage(bytes)
 			if (!image) return c.json({ error: `image is not a ${SNIFFED_IMAGE_FORMATS} image` }, 400)
+
+			// Every upload is meant to be a fresh capture, so the same bytes twice is a re-post
+			// (a script looping one file, usually). Refused before the object reaches the bucket.
+			const hash = await hashImageBytes(bytes)
+			const duplicate = () => c.json({ error: 'This image has already been uploaded' }, 409)
+			if (await imageHashExists(c.env.DB, hash)) return duplicate()
 
 			// Store the upload in the shared image bucket under a random key, foldered by
 			// the image type and then the upload date (e.g. `sharecamera/2026-06-15/`) so
@@ -287,6 +347,28 @@ export const imageRoutes = new Hono<App>({ strict: false })
 			const name = typePrefix + datePrefix + crypto.randomUUID() + image.extension
 			await c.env.IMAGES.put(name, bytes, { httpMetadata: { contentType: image.contentType } })
 
+			// Record the image metadata (the `image` table the img worker owns), pulling
+			// the fields the client provided in imgMeta. Before the account row below is
+			// touched: two uploads of the same file can both pass the lookup above, and the
+			// unique index then refuses the slower one — whose object comes back out.
+			try {
+				await createImage(c.env.DB, {
+					imageName: name,
+					playerId: id,
+					type: savedImageType,
+					accessibility: num(meta.accessibility),
+					roomId,
+					description: typeof meta.description === 'string' ? meta.description : null,
+					taggedPlayerIds,
+					playerEventId: playerEventId !== undefined && playerEventId > 0 ? playerEventId : null,
+					hash,
+				})
+			} catch (err) {
+				if (!(err instanceof DuplicateImageError)) throw err
+				await c.env.IMAGES.delete(name)
+				return duplicate()
+			}
+
 			// A profile thumbnail becomes the account's avatar — persist it on the
 			// account row (a JSON blob in the shared accounts table) so it sticks.
 			if (savedImageType === SavedImageType.ProfileThumbnail) {
@@ -296,21 +378,6 @@ export const imageRoutes = new Hono<App>({ strict: false })
 					.bind(id, name)
 					.run()
 			}
-
-			// Record the image metadata (the `image` table the img worker owns), pulling
-			// the fields the client provided in imgMeta.
-			await createImage(c.env.DB, {
-				imageName: name,
-				playerId: id,
-				type: savedImageType,
-				accessibility: num(meta.accessibility),
-				roomId: roomId !== undefined && roomId > 0 ? roomId : null,
-				description: typeof meta.description === 'string' ? meta.description : null,
-				taggedPlayerIds: Array.isArray(meta.playerIds)
-					? meta.playerIds.filter((v): v is number => typeof v === 'number')
-					: undefined,
-				playerEventId: playerEventId !== undefined && playerEventId > 0 ? playerEventId : null,
-			})
 
 			return c.json({ ImageName: name })
 		}
@@ -349,7 +416,9 @@ export const imageRoutes = new Hono<App>({ strict: false })
 			const imageName = typeof body?.ImageName === 'string' ? body.ImageName : ''
 			if (imageName === '') return c.json({ error: 'ImageName is required' }, 400)
 
-			const image = await getImageByName(c.env.DB, imageName)
+			// An image staff have made invisible can still be deleted for real — by its owner,
+			// who merely loses nothing they could see, or by staff.
+			const image = await getImageByName(c.env.DB, imageName, { includeDeleted: true })
 			if (!image) return c.notFound()
 			// Staff may take down anyone's photo; that takedown is audit-logged.
 			const staffTakedown = image.PlayerId !== id

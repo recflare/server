@@ -25,11 +25,14 @@ import {
 	MAX_ROOM_OFFER_DESCRIPTION_LENGTH,
 	MAX_ROOM_OFFER_NAME_LENGTH,
 	ownsInvention,
+	releaseRateLimit,
 	ROOM_BOOST_DESC,
 	setOutfit,
 	setRoomEarningsDistribution,
 	settleRoomBoost,
+	takeRateLimit,
 	updateAccount,
+	withDatabase,
 } from '@repo/domain'
 import { intVar, logger, withCleanSpec, withNotFound, withOnError } from '@repo/hono-helpers'
 import { validateAndGetAccountId, validateAndGetBuild, validateAndGetPlus } from '@repo/jwt'
@@ -81,11 +84,13 @@ import { CatalogKind, LEGACY_CLIENT_BUILD } from './catalog-load'
 import { claimChallengeGift, getChallengeStatuses, recordChallengeProgress } from './challenge-db'
 import { buildRotation, rotationMapId, withWeeklyGift } from './challenge-rotation'
 import {
+	consumableRowsFrom,
+	consumableUnitCount,
 	consumeConsumable,
-	countConsumable,
 	getConsumables,
 	getOwnedConsumableDesc,
 	grantConsumable,
+	grantConsumableStatements,
 } from './consumables-db'
 import { grantDiscordRoleGifts } from './discord-role-gift'
 import { getEquipment, grantEquipment, setEquipmentFavorited } from './equipment-db'
@@ -193,6 +198,9 @@ import {
 	RRPlusSignUpBonus,
 	SaveOutfitRequest,
 	SaveOutfitV4Response,
+	SendFreeGiftsErrorResponse,
+	SendFreeGiftsRequest,
+	SendFreeGiftsResponse,
 	SubscriptionResponse,
 	SupportedInfluencerResponse,
 	SupportInfluencerBody,
@@ -885,17 +893,48 @@ async function pushConsumableAdded(
 	accountId: number,
 	gift: StoredGift
 ): Promise<void> {
-	await pushConsumableMappingAdded(c, accountId, {
-		mappingId: gift.ConsumableMappingId ?? 0,
-		consumableItemDesc: gift.ConsumableItemDesc,
-		count: gift.ConsumableCount,
-		preExistingCount: gift.ConsumablePreExistingCount ?? 0,
-	})
+	await announceConsumableRows(
+		c,
+		accountId,
+		gift.ConsumableItemDesc,
+		gift.ConsumableMappingId ?? 0,
+		gift.ConsumablePreExistingCount ?? 0
+	)
 }
 
 /**
- * The `ConsumableMappingAdded` frame itself — one granted consumable instance (its row id,
- * how many it holds, and the player's count before it). Sent when a box carrying it is
+ * One `ConsumableMappingAdded` per row of the item from `fromId` on — every instance a grant
+ * whose first row was `fromId` created. A stacked item has the one row; a metered item (a
+ * potion) a row per unit, and the client counts those instances, so announcing only the
+ * first would show a three-pack as one until the next refetch. Each carries the row's count
+ * as of NOW, not the grant's: a stacked row is shared with every other grant of the item,
+ * and a row already used up (and deleted) has nothing to announce.
+ */
+async function announceConsumableRows(
+	c: Context<App>,
+	accountId: number,
+	consumableItemDesc: string,
+	fromId: number,
+	preExistingCount: number
+): Promise<void> {
+	if (fromId === 0) return
+	const rows = await consumableRowsFrom(c.env.DB, accountId, consumableItemDesc, fromId)
+	for (const row of rows) {
+		await pushConsumableMappingAdded(c, accountId, {
+			mappingId: row.id,
+			consumableItemDesc,
+			count: row.count,
+			preExistingCount,
+		})
+	}
+}
+
+/**
+ * The `ConsumableMappingAdded` frame itself — one consumable instance (its row id, how many
+ * it holds NOW, and the player's count before the grant). A player holds one row per item,
+ * so a second purchase names an id the client already has: `Count` is that row's resulting
+ * total, never the amount just added, so the frame SETS the instance (like a balance frame)
+ * rather than stacking a phantom copy on it. Sent when a box carrying it is
  * opened ({@link pushConsumableAdded}) or, when there IS no box, at grant time: a purchase
  * under `BypassGiftPackages` is never opened, and without this the consumable didn't show
  * until the client refetched its inventory. Never both for one grant — a second frame for
@@ -1206,6 +1245,11 @@ interface StoreGiftDrop {
 	CurrencyType: number
 	Currency: number
 	Context: number
+	/**
+	 * How many of the item one drop holds — a consumable PACK's size: 3 for "Three Room Boost
+	 * Bundle", 6 for "Mystery Heart 6-Pack". 1 on a single item; absent on some captures.
+	 */
+	ItemCount?: number | null
 	/** The set the item belongs to; null on 92 captured entries. */
 	ItemSetId?: number | null
 	ItemSetFriendlyName?: string
@@ -1526,8 +1570,17 @@ function toEquipment(giftDrop: StoreGiftDrop): Equipment {
 	}
 }
 
-/** Quantity of a consumable granted per purchase — our storefront catalogs don't specify one. */
-const CONSUMABLE_GRANT_COUNT = 1
+/** The storefront Friend-o-tron draws its free gifts from: the food and drink store. */
+const FREE_GIFT_STOREFRONT_TYPE = 300
+
+/**
+ * How many of a consumable one drop grants: its `ItemCount`, the pack size the store lists
+ * ("Three Room Boost Bundle" is 3), or 1 where the drop names none or a nonsense one.
+ */
+const consumablePackSize = (drop: StoreGiftDrop): number =>
+	Number.isInteger(drop.ItemCount) && (drop.ItemCount as number) > 0
+		? (drop.ItemCount as number)
+		: 1
 
 /** The "Coach" system account — the sender a self-buy or anonymous gift is attributed to. */
 const COACH_ACCOUNT_ID = 1
@@ -2138,30 +2191,38 @@ async function grantGiftDrop(
 	}
 	const isConsumable =
 		typeof giftDrop.ConsumableItemDesc === 'string' && giftDrop.ConsumableItemDesc !== ''
-	const consumableCount = isConsumable ? CONSUMABLE_GRANT_COUNT * (options.copies ?? 1) : 0
+	// A pack (`ItemCount`) times the bag's `DuplicateItemCount`: two Three Room Boost Bundles
+	// are six boosts.
+	const consumableCount = isConsumable ? consumablePackSize(giftDrop) * (options.copies ?? 1) : 0
 	// Capture the granted consumable's row id and the player's pre-existing count so the
 	// gift box can carry them — gift-consume fires ConsumableMappingAdded from these.
+	// The mapping id is the grant's FIRST row: a stacked item's one row (the same on every
+	// purchase), or the first of a metered item's new row-per-unit. What was there before is
+	// the resulting total less this grant.
 	let consumableMappingId = 0
 	let consumablePreExisting = 0
 	if (isConsumable) {
-		consumablePreExisting = await countConsumable(db, accountId, giftDrop.ConsumableItemDesc)
-		consumableMappingId = await grantConsumable(
+		const granted = await grantConsumable(
 			db,
 			accountId,
 			giftDrop.ConsumableItemDesc,
 			consumableCount
 		)
+		consumableMappingId = granted.id
+		// `added` is in the item's own unit (a potion's seconds), not `consumableCount` units.
+		consumablePreExisting = granted.total - granted.added
 	}
 	if (options.skipGiftBox === true) {
 		// No box means nothing will ever be opened to announce the consumable, so announce it
 		// now — otherwise a bag bought with `BypassGiftPackages` doesn't show it until a refetch.
 		if (isConsumable) {
-			await pushConsumableMappingAdded(c, accountId, {
-				mappingId: consumableMappingId,
-				consumableItemDesc: giftDrop.ConsumableItemDesc,
-				count: consumableCount,
-				preExistingCount: consumablePreExisting,
-			})
+			await announceConsumableRows(
+				c,
+				accountId,
+				giftDrop.ConsumableItemDesc,
+				consumableMappingId,
+				consumablePreExisting
+			)
 		}
 		return { id: 0, drop: giftDrop }
 	}
@@ -7205,6 +7266,112 @@ const app = new Hono<App>({ strict: false })
 		}
 	)
 
+	// Friend-o-tron sends JSON and decodes RecNetResult, not a recipient-id array.
+	// Its formatter reads Success, Error and error_id (verified on 20260323.14).
+	.post(
+		'/api/freegifts/v1/sendmultiple',
+		describeRoute({
+			tags: ['Gifts'],
+			summary: 'Send Friend-o-tron free gifts',
+			description:
+				'Grants each distinct recipient, self included, a gift box holding a consumable drawn at random from storefront 300 (the food and drink store) — one draw per recipient. The client controls daily UI availability; the server also allows one send per account every 24 hours (the shared `rate_limit` table). Inventory and boxes are committed atomically before recipients are notified.',
+			security: AUTHED,
+			requestBody: jsonBody(
+				SendFreeGiftsRequest,
+				'Recipients, optional note and Friend-o-tron context'
+			),
+			responses: {
+				200: json(SendFreeGiftsResponse, 'The gifts were stored'),
+				400: json(ErrorResponse, 'Invalid request'),
+				401: UNAUTHORIZED_RESPONSE,
+				404: json(ErrorResponse, 'Recipient not found'),
+				429: json(
+					SendFreeGiftsErrorResponse,
+					'Sender is within the 24-hour cooldown; Retry-After is seconds until eligible'
+				),
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const parsed = SendFreeGiftsRequest.safeParse(await c.req.json().catch(() => null))
+			if (!parsed.success) return c.json({ error: 'Invalid free gift request' }, 400)
+			const recipients = [...new Set(parsed.data.ToPlayerIds)]
+			for (const recipient of recipients) {
+				if ((await getAccount(c.env.DB, recipient)) === null)
+					return c.json({ error: 'Recipient not found' }, 404)
+			}
+
+			const message = censorSwears(parsed.data.Message ?? '')
+			// One draw per recipient from the food store. The cheese pizza is what the machine
+			// gave before it drew at all, kept for a catalog that can't be read.
+			const catalog = (await loadStorefront(c, FREE_GIFT_STOREFRONT_TYPE))?.StoreItems ?? []
+			const drops = recipients.map((): StoreGiftDrop => {
+				const rolled = rollConsumableDrop(catalog)
+				if (rolled !== null) return rolled
+				logger.warn('free gift storefront has nothing to draw; sending a cheese pizza')
+				return {
+					...toGameRewardDrop(0),
+					FriendlyName: 'Cheese Pizza',
+					ConsumableItemDesc: '5hIAZ9wg5EyG1cILf4FS2A',
+				}
+			})
+			// Taken only once the request is known good, and handed back if the grant fails,
+			// so neither a bad request nor a storage error costs the sender their day.
+			const cooldownKey = `free-gift:${id}`
+			const cooldown = await takeRateLimit(c.env.DB, cooldownKey, 1, 24 * 60 * 60)
+			if (!cooldown.allowed) {
+				c.header('Retry-After', String(cooldown.retryAfter))
+				return c.json(
+					{
+						Success: false,
+						Error: 'You can send another free gift 24 hours after your last send.',
+						error_id: 'FreeGiftRateLimited',
+					},
+					429
+				)
+			}
+			const statements: D1PreparedStatement[] = []
+			// Where each recipient's box insert sits in the batch: a grant is one statement or
+			// two (stacked) or one per unit (metered), so it can't be computed from the index.
+			const giftStatementAt: number[] = []
+			for (const [index, recipient] of recipients.entries()) {
+				const drop = drops[index]!
+				const content = toGiftContent(drop, message, 1, 0, 0, id, 1300)
+				const createdAt = new Date().toISOString()
+				// One unit, in the item's own unit (a potion's seconds) — see consumableUnitCount.
+				const amount = consumableUnitCount(drop.ConsumableItemDesc)
+				statements.push(
+					...grantConsumableStatements(c.env.DB, recipient, drop.ConsumableItemDesc, 1, createdAt)
+				)
+				// The mapping id is the recipient's NEWEST row of the item, looked up rather than
+				// `last_insert_rowid()`: a stacked grant that added to an existing row inserted
+				// nothing. That newest row is the stacked item's one row, or the metered row just
+				// inserted.
+				giftStatementAt.push(statements.length)
+				statements.push(
+					c.env.DB.prepare(
+						`INSERT INTO received_gift(account_id,data,created_at)
+					 SELECT ?1,json_set(?2,'$.ConsumableMappingId',(SELECT MAX(id) FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4),
+					 '$.ConsumablePreExistingCount',(SELECT COALESCE(SUM(count),0)-?5 FROM consumable WHERE account_id=?1 AND consumable_item_desc=?4)),?3 RETURNING id`
+					).bind(recipient, JSON.stringify(content), createdAt, drop.ConsumableItemDesc, amount)
+				)
+			}
+			let results: Array<D1Result<{ id: number }>>
+			try {
+				results = await c.env.DB.batch<{ id: number }>(statements)
+			} catch (error) {
+				await releaseRateLimit(c.env.DB, cooldownKey)
+				throw error
+			}
+			for (const [index, recipient] of recipients.entries()) {
+				const giftId = results[giftStatementAt[index]!]!.results[0]!.id
+				await pushGiftReceived(c, recipient, { id: giftId, drop: drops[index]! }, message, id, 1300)
+			}
+			return c.json({ Success: true, Error: null, error_id: null })
+		}
+	)
+
 	// Gift-drop storefront. Serves `static/storefronts/sf{id}.json` for the requested
 	// storefront id via the ASSETS binding; 404s when no such catalog exists. A few ids are
 	// stand-ins for another storefront's catalog (see `STOREFRONT_ALIASES`) — resolved through
@@ -9261,14 +9428,36 @@ app.get(
 
 export { app }
 
-// The cron (wrangler.jsonc `triggers`, which sets how often): box every Discord supporter
-// the tokens their role is mapped to in DISCORD_ROLE_TOKENS. A no-op, logged once, until the
-// operator maps a role — see discord-role-gift.ts. The signup grant is seeded before the credit,
-// as every other faucet here does, so it reads the same knob.
-export const scheduled: ExportedHandlerScheduledHandler<Env> = (_controller, env, ctx) => {
-	ctx.waitUntil(grantDiscordRoleGifts(env, intVar(env.STARTING_TOKENS, DEFAULT_STARTING_TOKENS)))
+/**
+ * The cron that pays the Discord supporter gift. `triggers.crons` in wrangler.jsonc must list
+ * this EXACT string: changing the cadence means changing both.
+ *
+ * Cloudflare runs ONE `scheduled` handler for every trigger and passes the one that fired as
+ * `controller.cron`. The gift keeps no ledger (each run pays everyone again), so this handler
+ * must check which cron fired. It used not to, and on 2026-12-14 an every-minute trigger
+ * added for something else paid every supporter seven times in seven minutes.
+ */
+export const DISCORD_ROLE_GIFT_CRON = '0 5 * * 1'
+
+// Runs the job for the cron that fired: box every Discord supporter the tokens their role is
+// mapped to in DISCORD_ROLE_TOKENS (a no-op, logged once, until the operator maps a role — see
+// discord-role-gift.ts). The signup grant is seeded before the credit, as every other faucet
+// here does, so it reads the same knob. Any other cron is logged and ignored, never treated as
+// the gift's. Logs via `console`: a cron has no request for the tagged logger to tag.
+export const scheduled: ExportedHandlerScheduledHandler<Env> = (controller, env, ctx) => {
+	switch (controller.cron) {
+		case DISCORD_ROLE_GIFT_CRON:
+			ctx.waitUntil(
+				grantDiscordRoleGifts(env, intVar(env.STARTING_TOKENS, DEFAULT_STARTING_TOKENS))
+			)
+			return
+		default:
+			console.error(
+				`scheduled: no job for cron "${controller.cron}"; ignored. Add a case for it in econ.app.ts.`
+			)
+	}
 }
 
 // A Worker only runs `scheduled` when it's on the default export, so econ takes the object
 // form the runtime requires (as `www` does for its role sweep and `match` for presence).
-export default { fetch: app.fetch, scheduled } satisfies ExportedHandler<Env>
+export default withDatabase<Env>({ fetch: app.fetch, scheduled })

@@ -8,7 +8,11 @@ import {
 } from 'cloudflare:test'
 import { beforeAll, expect, it } from 'vitest'
 
-import { ACCOUNT_IP_SCHEMA_DDL, recordAccountIp } from '@repo/domain/src/account-ip-db'
+import {
+	ACCOUNT_IP_SCHEMA_DDL,
+	listAccountIps,
+	recordAccountIp,
+} from '@repo/domain/src/account-ip-db'
 import {
 	SCHEMA_DDL as ACCOUNT_SCHEMA_DDL,
 	getAccount,
@@ -18,7 +22,7 @@ import { AUDIT_LOG_SCHEMA_DDL } from '@repo/domain/src/audit-db'
 import { AVATAR_STUDIO_SCHEMA, avatarStudioFlags } from '@repo/domain/src/avatar-studio'
 import { PlatformType } from '@repo/domain/src/enums'
 import { getPendingGifts, RECEIVED_GIFT_SCHEMA_DDL } from '@repo/domain/src/gifts-db'
-import { IMAGE_SCHEMA_DDL } from '@repo/domain/src/images-db'
+import { createImage, getImageByName, IMAGE_SCHEMA_DDL } from '@repo/domain/src/images-db'
 import { CURATED_LIST_SCHEMA_DDL, getPlayerList } from '@repo/domain/src/lists-db'
 import {
 	getNotificationsForPlayer,
@@ -492,6 +496,67 @@ it('serves a public head-count of the players actually online', async () => {
 	// Readable from any origin — it's meant to be embedded elsewhere.
 	expect(res.headers.get('access-control-allow-origin')).toBe('*')
 	expect(await res.json()).toEqual({ status: 'online', players: 2 })
+})
+
+// The breakdown the Discord status bot polls. Pinned: point releases fold into their
+// build, an expired row is nobody, and the room list names only listable public rooms —
+// a dorm's occupant is counted in `players` but the dorm is not named to an anonymous
+// caller.
+it('serves the live breakdown by platform, build and public room', async () => {
+	await env.DB.prepare('DELETE FROM presence').run()
+	const now = Math.floor(Date.now() / 1000)
+	const live = now + PRESENCE_TTL_SECONDS
+	const room = (RoomId: number, Name: string, extra: object = {}) =>
+		env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(JSON.stringify({ RoomId, Name, IsDorm: false, Accessibility: 1, ...extra }))
+			.run()
+	await room(9101, 'Paintball')
+	await room(9102, 'DormRoom', { IsDorm: true })
+	await room(9103, 'Hidden', { ExcludeFromLists: true })
+	const write = (
+		accountId: number,
+		platform: number,
+		appVersion: string,
+		roomId: number | null,
+		expiresAt = live
+	) =>
+		env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					accountId,
+					platform,
+					appVersion,
+					roomInstance: roomId === null ? null : { roomInstanceId: accountId, roomId },
+					expiresAt,
+				})
+			)
+			.run()
+	await write(1, PlatformType.Oculus, '20250718.01', 9101)
+	await write(2, PlatformType.Oculus, '20250718.2', 9101)
+	await write(3, PlatformType.Steam, '20230414', 9102) // in a dorm
+	await write(4, PlatformType.Steam, '20230414', 9103) // in an unlisted room
+	await write(5, PlatformType.Steam, '20230414', null) // in a lobby
+	await write(6, PlatformType.Steam, '20230414', 9101, now - 1) // expired
+
+	const res = await SELF.fetch('https://example.com/api/stats/live', {
+		headers: { origin: 'https://s.example' },
+	})
+	expect(res.status).toBe(200)
+	expect(res.headers.get('access-control-allow-origin')).toBe('*')
+	const steam = { platform: 0, name: 'Steam', players: 3 }
+	const quest = { platform: 1, name: 'Quest', players: 2 }
+	expect(await res.json()).toEqual({
+		status: 'online',
+		players: 5,
+		platforms: [steam, quest],
+		versions: [
+			{ build: '20230414', players: 3, platforms: [steam] },
+			{ build: '20250718', players: 2, platforms: [quest] },
+		],
+		rooms: [{ roomId: 9101, name: 'Paintball', players: 2 }],
+		queriedAt: expect.any(Number),
+	})
+	await env.DB.prepare('DELETE FROM presence').run()
 })
 
 // The series behind `/stats`. What's pinned: samples fold into the range's bucket as its
@@ -1224,11 +1289,14 @@ it('refuses every staff endpoint without a token, and without a staff role', asy
 		'/api/staff/players/1/username-changes',
 		'/api/staff/players/1/clear-password',
 		'/api/staff/players/1/clear-dorm',
+		'/api/staff/players/1/clear-ips',
+		'/api/staff/players/1/mark-images-invisible',
 		'/api/staff/studio-access',
 		'/api/staff/players/1/grant-plus',
 	]
 	writes.push(
 		'/api/staff/rooms/1/gift-tokens',
+		'/api/staff/rooms/1/gift-consumable',
 		'/api/staff/online/gift-tokens',
 		'/api/staff/discord-roles/1/gift-tokens',
 		'/api/staff/discord-roles/sync',
@@ -1321,6 +1389,7 @@ it('filters the report search by kind', async () => {
 	await createReport(env.DB, { ...base, details: 'photo', imageId: 913 })
 	await createReport(env.DB, { ...base, details: 'invention', inventionId: 914 })
 	await createReport(env.DB, { ...base, details: 'event', eventId: 915 })
+	await createReport(env.DB, { ...base, details: 'room', reportedRoomId: 916 })
 
 	const search = async (kind: string) =>
 		(
@@ -1332,11 +1401,12 @@ it('filters the report search by kind', async () => {
 	expect(await search('photo')).toEqual(['photo'])
 	expect(await search('invention')).toEqual(['invention'])
 	expect(await search('event')).toEqual(['event'])
+	expect(await search('room')).toEqual(['room'])
 	// A player report is one against none of the other kinds.
 	expect(await search('player')).toEqual(['player'])
 	expect(await search('chat')).toEqual([])
 	// An unknown kind is no filter, not "nothing".
-	expect((await search('bogus')).sort()).toEqual(['event', 'invention', 'photo', 'player'])
+	expect((await search('bogus')).sort()).toEqual(['event', 'invention', 'photo', 'player', 'room'])
 })
 
 // The search is the panel's way into the log, so each filter is pinned separately: a
@@ -2190,7 +2260,7 @@ it('leaves the panel’s own routes to the SPA rather than the staff endpoints',
 		'/moderation/search',
 		'/moderation/bans',
 		'/moderation/players/5',
-		'/moderation/reports/5/ban',
+		'/moderation/reports/5',
 	]) {
 		const res = await SELF.fetch(`https://example.com${path}`)
 		expect(res.status).not.toBe(401)
@@ -2845,6 +2915,68 @@ it('clears a player’s password so they can set a new one in game', async () =>
 	expect((await staffPost('/api/staff/players/8397/clear-password', 8110, {})).status).toBe(404)
 })
 
+it('clears a player’s IP history and nobody else’s', async () => {
+	await updateAccount(env.DB, 8330, { username: 'Roamer', lastLoginIp: '203.0.113.30' })
+	await recordAccountIp(env.DB, 8330, '203.0.113.30')
+	await recordAccountIp(env.DB, 8330, '198.51.100.30')
+	await recordAccountIp(env.DB, 8331, '203.0.113.30')
+
+	let res = await staffPost('/api/staff/players/8330/clear-ips', 8110, {})
+	expect(res.status).toBe(200)
+	expect(await res.json()).toEqual({ playerId: 8330, cleared: 2 })
+	expect(await listAccountIps(env.DB, 8330)).toEqual([])
+	// Another account on the same address keeps its row, and the blob's address stays.
+	expect((await listAccountIps(env.DB, 8331)).map((r) => r.ip)).toEqual(['203.0.113.30'])
+	expect((await getAccount(env.DB, 8330))?.lastLoginIp).toBe('203.0.113.30')
+
+	// Clearing it again is harmless, and says there was nothing to clear.
+	res = await staffPost('/api/staff/players/8330/clear-ips', 8110, {})
+	expect(await res.json()).toEqual({ playerId: 8330, cleared: 0 })
+
+	expect(await auditRows('clear_ips', 8330)).toEqual([
+		{ actor: 8110, data: { playerId: 8330, cleared: 2 } },
+		{ actor: 8110, data: { playerId: 8330, cleared: 0 } },
+	])
+	expect((await staffPost('/api/staff/players/8395/clear-ips', 8110, {})).status).toBe(404)
+})
+
+it('marks every image of a player invisible and nobody else’s', async () => {
+	await updateAccount(env.DB, 8350, { username: 'Griefer' })
+	await createImage(env.DB, { imageName: 'grief/8350-a.jpg', playerId: 8350 })
+	await createImage(env.DB, { imageName: 'grief/8350-b.jpg', playerId: 8350, type: 4 })
+	await createImage(env.DB, { imageName: 'grief/8351.jpg', playerId: 8351 })
+
+	let res = await staffPost('/api/staff/players/8350/mark-images-invisible', 8110, {})
+	expect(res.status).toBe(200)
+	expect(await res.json()).toEqual({ playerId: 8350, marked: 2 })
+	// Gone to every ordinary read, and stored deleted, private and locked.
+	for (const name of ['grief/8350-a.jpg', 'grief/8350-b.jpg']) {
+		expect(await getImageByName(env.DB, name)).toBeNull()
+		expect(await getImageByName(env.DB, name, { includeDeleted: true })).toMatchObject({
+			Deleted: true,
+			Accessibility: 0,
+			AccessibilityLocked: true,
+		})
+	}
+	// Another player's image is as it was.
+	expect(await getImageByName(env.DB, 'grief/8351.jpg')).toMatchObject({
+		Accessibility: 1,
+		AccessibilityLocked: false,
+	})
+
+	// Marking again is harmless, and says there was nothing left to mark.
+	res = await staffPost('/api/staff/players/8350/mark-images-invisible', 8110, {})
+	expect(await res.json()).toEqual({ playerId: 8350, marked: 0 })
+
+	expect(await auditRows('mark_images_invisible', 8350)).toEqual([
+		{ actor: 8110, data: { playerId: 8350, marked: 2 } },
+		{ actor: 8110, data: { playerId: 8350, marked: 0 } },
+	])
+	expect((await staffPost('/api/staff/players/8396/mark-images-invisible', 8110, {})).status).toBe(
+		404
+	)
+})
+
 it('clears a player’s dorm by publishing an empty save over the newest one', async () => {
 	await updateAccount(env.DB, 8340, { username: 'Timetraveler' })
 	expect((await staffPost('/api/staff/players/8340/clear-dorm', 8110, {})).status).toBe(404)
@@ -3291,9 +3423,11 @@ it('gifts a player a consumable in a gift box, and again', async () => {
 	}
 	expect(first).toMatchObject({ kind: 'consumable', name: 'Supreme Pizza', count: 1, owned: 1 })
 
+	// The row is in the item's own unit: this desc is a 120-second potion in consumables.json, so
+	// one gifted unit is 120 (the client meters a running potion out of it).
 	let owned = await getConsumables(env.DB, 8430)
 	expect(owned).toHaveLength(1)
-	expect(owned[0]).toMatchObject({ ConsumableItemDesc: '0DsHcPhR_Eybn53UxKJhJw', Count: 1 })
+	expect(owned[0]).toMatchObject({ ConsumableItemDesc: '0DsHcPhR_Eybn53UxKJhJw', Count: 120 })
 	let gifts = await getPendingGifts(env.DB, 8430)
 	expect(gifts).toHaveLength(1)
 	expect(gifts[0]).toMatchObject({
@@ -3330,22 +3464,86 @@ it('gifts a player a consumable in a gift box, and again', async () => {
 		},
 	])
 
-	// Again, by the store's id this time: a second instance, and the box knows they had one.
+	// Again, by the store's id this time. A potion is METERED, one row per unit (the client
+	// counts instances), so this is a second instance of 120 and a box naming that new row,
+	// which knows they had one potion's 120 already.
 	res = await giftItem(8430, '91010', 'Seconds?')
 	expect(res.status).toBe(200)
 	expect(await res.json()).toMatchObject({ kind: 'consumable', owned: 2 })
 	owned = await getConsumables(env.DB, 8430)
 	expect(owned).toHaveLength(1)
-	expect(owned[0]).toMatchObject({ Count: 2 })
+	expect(owned[0]).toMatchObject({ Count: 120 })
 	expect(owned[0].Ids).toHaveLength(2)
 	gifts = await getPendingGifts(env.DB, 8430)
+	expect(new Set(gifts.map((g) => g.ConsumableMappingId))).toEqual(new Set(owned[0].Ids))
 	expect(gifts).toHaveLength(2)
-	expect(gifts.map((g) => g.ConsumablePreExistingCount ?? -1).sort((a, b) => a - b)).toEqual([0, 1])
+	expect(gifts.map((g) => g.ConsumablePreExistingCount ?? -1).sort((a, b) => a - b)).toEqual([
+		0, 120,
+	])
 	expect(gifts.map((g) => g.Message).sort()).toEqual(['A gift from the staff!', 'Seconds?'])
 
 	expect((await giftItem(8430, '0DsHcPhR_Eybn53UxKJhJw', 'x'.repeat(257))).status).toBe(400)
 	expect((await giftItem(8393, '0DsHcPhR_Eybn53UxKJhJw')).status).toBe(404)
 	expect(await getConsumables(env.DB, 8430)).toEqual(owned)
+})
+
+// One of a consumable to everyone in a room, every instance of it, each with their own box;
+// the boxes announced together. Only a consumable is taken: a skin would need an
+// "already owns" sweep the room gift doesn't do.
+it('gifts a consumable to everyone in a room', async () => {
+	await clearHub()
+	const inRoom = async (accountId: number, roomId: number, roomInstanceId: number) =>
+		setPresence(env.DB, {
+			accountId,
+			roomInstance: { roomId, roomInstanceId },
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 0,
+			platform: 4,
+			appVersion: 'test',
+		})
+	await inRoom(8490, 7740, 77401)
+	await inRoom(8491, 7740, 77402)
+	await inRoom(8492, 7741, 77403)
+	await seedCatalogRow('RoomGiftPizza', 91090, 'consumable', 'Room Pizza')
+	await seedCatalogRow('RoomGiftSkin', 91091, 'skin', 'Room Skin', 'Prefab')
+
+	const res = await devPost('/api/staff/rooms/7740/gift-consumable', 8110, {
+		itemId: 'RoomGiftPizza',
+		message: 'Pizza party',
+	})
+	expect(res.status).toBe(200)
+	expect(await res.json()).toEqual({
+		roomId: 7740,
+		consumableItemDesc: 'RoomGiftPizza',
+		name: 'Room Pizza',
+		paid: [8490, 8491],
+	})
+	for (const playerId of [8490, 8491]) {
+		expect(await getConsumables(env.DB, playerId)).toHaveLength(1)
+		const gifts = await getPendingGifts(env.DB, playerId)
+		expect(gifts).toHaveLength(1)
+		expect(gifts[0]).toMatchObject({
+			ConsumableItemDesc: 'RoomGiftPizza',
+			ConsumableCount: 1,
+			AvatarItemType: null,
+			Message: 'Pizza party',
+		})
+	}
+	expect(await getPendingGifts(env.DB, 8492)).toEqual([])
+	expect((await hubFrames()).map((f) => [f.playerId, f.notificationType])).toEqual([
+		[8490, 31],
+		[8491, 31],
+	])
+
+	expect(
+		(await devPost('/api/staff/rooms/7740/gift-consumable', 8110, { itemId: 'RoomGiftSkin' }))
+			.status
+	).toBe(400)
+	expect(
+		(await devPost('/api/staff/rooms/7799/gift-consumable', 8110, { itemId: 'RoomGiftPizza' }))
+			.status
+	).toBe(404)
 })
 
 // One id field, so the id decides the kind — and a UUID could be anything, so BOTH tables are
@@ -4322,6 +4520,17 @@ it('lets staff set a curated row, in order', async () => {
 	// Reorder and remove in one write.
 	await put('staffpicks', { roomIds: [97_301] })
 	expect((await getPlayerList(env.DB, 1, 1, 'staffpicks'))?.ItemIds).toEqual(['97301'])
+
+	// The homepage reads the same row without a token, and only its public rooms.
+	const featured = () => SELF.fetch('https://example.com/api/featured-rooms').then((r) => r.json())
+	expect(await featured()).toEqual({
+		title: 'Featured This Week',
+		rooms: [{ roomId: 97_301, name: 'PickOne', imageName: null }],
+	})
+	await env.DB.prepare(
+		`UPDATE room SET data = json_set(data, '$.Accessibility', 0) WHERE json_extract(data, '$.RoomId') = 97301`
+	).run()
+	expect(await featured()).toEqual({ title: 'Featured This Week', rooms: [] })
 
 	// Each row is its own list.
 	await put('inkshowcase', { roomIds: [97_302] })

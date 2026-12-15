@@ -5,8 +5,8 @@
 	"compatibility_date": "2026-06-16",
 	"compatibility_flags": ["nodejs_compat"],
 	"routes": [],
-	// Shared D1 database. The storage worker owns the `file` table (who uploaded the files
-	// nothing else accounts for — the developer videos); its own migrations_table keeps that
+	// Shared D1 database. The storage worker owns the `file` table (who uploaded each
+	// file that came through it); its own migrations_table keeps that
 	// history separate from the other workers' migrations on the shared database. The "local"
 	// placeholder is replaced with RECFLARE_D1 at deploy time.
 	"d1_databases": [

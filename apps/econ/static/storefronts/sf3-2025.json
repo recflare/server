@@ -65459,8 +65459,20 @@
 			},
 			"PurchasableItemId": 32322,
 			"Type": 0,
-			"Prices": [],
-			"SubscriberPrices": [],
+			"Prices": [
+				{
+					"CurrencyType": 2,
+					"Price": 1500,
+					"StorefrontSaleData": null
+				}
+			],
+			"SubscriberPrices": [
+				{
+					"CurrencyType": 2,
+					"Price": 1350,
+					"StorefrontSaleData": null
+				}
+			],
 			"IsFeatured": false,
 			"NewUntil": null,
 			"AvailableAt": null,
@@ -88850,8 +88862,20 @@
 			},
 			"PurchasableItemId": 32323,
 			"Type": 0,
-			"Prices": [],
-			"SubscriberPrices": [],
+			"Prices": [
+				{
+					"CurrencyType": 2,
+					"Price": 4500,
+					"StorefrontSaleData": null
+				}
+			],
+			"SubscriberPrices": [
+				{
+					"CurrencyType": 2,
+					"Price": 4050,
+					"StorefrontSaleData": null
+				}
+			],
 			"IsFeatured": false,
 			"NewUntil": null,
 			"AvailableAt": null,

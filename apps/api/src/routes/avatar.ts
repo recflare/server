@@ -428,9 +428,10 @@ function parseInventionIds(raw: string[]): number[] {
 async function visibleInventions(c: Context<App>, ids: number[]): Promise<ListedInvention[]> {
 	if (ids.length === 0) return []
 	const playerId = await authedId(c)
+	const staff = await authedStaff(c)
 	const inventions = await getInventionsByIds(c.env.DB, ids)
 	return inventions
-		.filter((i) => i.IsPublished || (playerId !== null && i.CreatorPlayerId === playerId))
+		.filter((i) => i.IsPublished || staff || (playerId !== null && i.CreatorPlayerId === playerId))
 		.map(withClientInvention)
 }
 
@@ -1442,7 +1443,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 	// A batch of inventions by id (`?id=1&id=2`, and each `id` may itself be a
 	// comma-separated list). Unknown ids are dropped rather than 404ing, and an empty
 	// request is an empty list. Auth is optional and only widens what you see: an
-	// unpublished invention comes back only to its creator. Bare array.
+	// unpublished invention comes back only to its creator or staff. Bare array.
 	.get(
 		'/api/inventions/v2/batch',
 		describeRoute({
@@ -1451,7 +1452,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			description:
 				'Look up several inventions at once. Unknown ids are dropped rather than 404ing, ' +
 				'and an empty request is an empty list. Auth is optional and only widens what you ' +
-				'see: an unpublished invention comes back only to its creator.',
+				'see: an unpublished invention comes back only to its creator or staff.',
 			parameters: [intQuery('id', 'Repeatable; each value may be a comma-separated list of ids')],
 			responses: {
 				200: json(
@@ -1473,7 +1474,8 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			description:
 				'`GET /api/inventions/v2/batch` with the repeated `id` posted as a form instead of ' +
 				'the query string. Unknown ids are dropped, including official-game ids that have ' +
-				'no local invention; auth is optional and only adds the caller’s unpublished ones.',
+				'no local invention; auth is optional and adds unpublished inventions for their ' +
+				'creator or staff.',
 			requestBody: form(InventionBatchRequest, 'The invention ids to resolve'),
 			responses: {
 				200: json(

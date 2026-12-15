@@ -24,6 +24,14 @@
     "displayMetadata": "{\"DisplayTitle\":\"Continue Playing\",\"supportsDedupe\":\"false\",\"numRows\":\"1\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
   },
   {
+    "id": "Rooms_ActiveNow_WatchHome",
+    "sectionType": 0,
+    "sectionSubType": "Rooms_RecentlyUpdated",
+    "source": "CarouselEndpoint",
+    "sourceMetadata": "activenow",
+    "displayMetadata": "{\"DisplayTitle\":\"Active Now\",\"supportsDedupe\":\"true\",\"numRows\":\"1\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
+  },
+  {
     "id": "Rooms_MostPopular",
     "sectionType": 0,
     "sectionSubType": "Rooms_MostPopular",

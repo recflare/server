@@ -290,6 +290,7 @@ function ShirtMakerForm({
 	const [baseColor, setBaseColor] = useState('#ffffff')
 	const [baseFound, setBaseFound] = useState<boolean | null>(null)
 	const [made, setMade] = useState<CustomAvatarItem | null>(null)
+	const [publishNow, setPublishNow] = useState(true)
 	const preview = useRef<HTMLCanvasElement>(null)
 	const pick = useAction()
 	const create = useAction()
@@ -388,8 +389,8 @@ function ShirtMakerForm({
 					Price: cost,
 					BaseAvatarItemId: id,
 					BaseAvatarItemColor: baseColor.toUpperCase(),
-					// Private until the maker publishes it from the item's page.
-					Accessibility: 0,
+					// 1 is what published shirts carry. A private one is published later from its page.
+					Accessibility: publishNow ? 1 : 0,
 				})
 			)
 			form.set('thumbnailImage', thumbnail, 'thumbnail.png')
@@ -400,7 +401,9 @@ function ShirtMakerForm({
 			})
 			if (!res.Success || !res.Value) throw new Error(res.Error ?? 'The shirt could not be made.')
 			setMade(res.Value)
-			return 'Your shirt is made.'
+			return res.Value.Accessibility !== 0
+				? 'Your shirt is made and in the store.'
+				: 'Your shirt is made. Only you can see it until you publish it from its page.'
 		})
 
 	return (
@@ -408,8 +411,8 @@ function ShirtMakerForm({
 			<h2>Shirt maker</h2>
 			<p className="muted">
 				Upload a picture, line it up on the shirt, and publish. Your shirt is in your avatar items
-				the moment it is made. It starts private: publish it from its page when you want to sell or
-				share it.
+				the moment it is made. Publish it straight away, or keep it private and publish it later
+				from its page.
 			</p>
 			<p>
 				<button type="button" disabled={!template || pick.pending} onClick={downloadTemplate}>
@@ -581,6 +584,14 @@ function ShirtMakerForm({
 						</label>
 					</>
 				)}
+				<label className="check">
+					<input
+						type="checkbox"
+						checked={publishNow}
+						onChange={(e) => setPublishNow(e.target.checked)}
+					/>
+					Publish it now, so it shows in the store
+				</label>
 				{create.error && <p className="error">{create.error}</p>}
 				{create.done && <p className="ok">{create.done}</p>}
 				{made && (

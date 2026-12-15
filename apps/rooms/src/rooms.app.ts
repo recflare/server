@@ -65,6 +65,7 @@ import {
 	isPickableDorm,
 	isPlayerBannedFromRoom,
 	isRoomOwner,
+	MAKER_PEN_ACCOUNT_IDS,
 	mergePlayerSettings,
 	MessageType,
 	modifySubRoom,
@@ -96,6 +97,7 @@ import {
 	unbanPlayerFromRoom,
 	updateRoomFields,
 	withConfirmedRoles,
+	withDatabase,
 	writeAuditLog,
 } from '@repo/domain'
 import {
@@ -120,6 +122,7 @@ import {
 import { NotificationType } from '../../notify/src/notification-types'
 import {
 	AccessibilityRequest,
+	AnticheatRequest,
 	AUTHED,
 	BakedUnityAssetBulkList,
 	BakedUnityAssetBulkRequest,
@@ -284,10 +287,6 @@ const DEFAULT_MAX_ROOMS_PER_ACCOUNT = 10
  * `MAX_ROOMS_PER_ACCOUNT_PLUS` var is unset. 0 lifts the cap for subscribers only.
  */
 const DEFAULT_MAX_ROOMS_PER_ACCOUNT_PLUS = 100
-
-/** Account ids granted the global (Role 0) maker pen — the reference server's
- * hardcoded moderator/dev accounts. */
-const MAKER_PEN_ACCOUNT_IDS = new Set([1, 2, 3])
 
 /**
  * The slice of the shared presence row we read — the caller's current room instance.
@@ -4176,6 +4175,62 @@ const app = new Hono<App>()
 		}
 	)
 
+	// Switch a room's anticheat on or off (`hasAnticheat` on the room blob). Not a game
+	// endpoint — the website's room page is the only caller. The flag is read back by
+	// `match`, which reports it as `hasAntiCheat` on every player standing in the room
+	// (`GET /player`). Owner/co-owner, or staff (audited).
+	.put(
+		'/rooms/:roomId{[0-9]+}/anticheat',
+		describeRoute({
+			tags: ['Custom', 'Room settings'],
+			summary: 'Switch a room’s anticheat on or off',
+			description: [
+				'Sets `hasAnticheat` on the room to the posted `enabled`. Owner, co-owner or staff',
+				'(audited); anyone else is refused (403). `match` serves the flag as `hasAntiCheat`',
+				'on the presence of every player in the room (`GET /player`). Not an endpoint the',
+				'game client calls — the website’s room page uses it.',
+			].join(' '),
+			security: AUTHED,
+			parameters: [roomIdParam],
+			requestBody: form(AnticheatRequest, 'Whether anticheat is on'),
+			responses: {
+				200: json(RoomEnvelope, 'The updated room, or a rejection with `success: false`'),
+				401: UNAUTHORIZED_RESPONSE,
+				403: FORBIDDEN_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const accountId = await authedAccountId(c)
+			if (accountId === null) return unauthorized(c)
+
+			const body = (await c.req.parseBody().catch(() => ({}))) as Record<string, unknown>
+			const posted = typeof body.enabled === 'string' ? body.enabled.toLowerCase() : ''
+			const enabled =
+				posted === 'true' || posted === '1'
+					? true
+					: posted === 'false' || posted === '0'
+						? false
+						: null
+			if (enabled === null) return roomEnvelope(c, null, 'You must provide a valid enabled!')
+
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			const room = await getRoomById(c.env.DB, roomId)
+			if (!room) return roomEnvelope(c, null, 'This room does not exist!')
+			const isManager = canManageRoom(room, accountId)
+			if (!isManager && !(await isStaff(c))) return c.body(null, 403)
+
+			const updated = await updateRoomFields(c.env.DB, roomId, room, { hasAnticheat: enabled })
+			if (!isManager) {
+				await auditStaffRoomEdit(c, accountId, 'room_anticheat', room, {
+					from: room.hasAnticheat === true,
+					to: enabled,
+				})
+			}
+			await pushRoomUpdate(c, accountId, updated)
+			return roomEnvelope(c, updated)
+		}
+	)
+
 	// Set a room's load screen (`LoadScreens[]` — the image shown while the room loads).
 	// Auth-gated (401) and owner/co-owner-only (403). Body is the `imageName` form field
 	// plus optional `title`/`subtitle`. REPLACES the list with the single posted
@@ -5985,4 +6040,4 @@ export const scheduled: ExportedHandlerScheduledHandler<Env> = (_controller, env
 
 // Standalone entry: a Worker only runs `scheduled` when it's on the default export,
 // so rooms keeps the object form the runtime requires to fire its `*/5 * * * *` cron.
-export default { fetch: app.fetch, scheduled } satisfies ExportedHandler<Env>
+export default withDatabase<Env>({ fetch: app.fetch, scheduled })

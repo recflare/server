@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { useWorkersLogger } from 'workers-tagged-logger'
 
+import { withDatabase } from '@repo/domain'
 import { getAccount, updateAccount } from '@repo/domain/src/accounts-db'
 import { PlatformType } from '@repo/domain/src/enums'
 import {
@@ -9,7 +10,7 @@ import {
 	ROOMIE_ENABLED_SETTING,
 	roomieEnabled,
 } from '@repo/domain/src/player-settings-kv'
-import { countOnlinePlayers } from '@repo/domain/src/presence-db'
+import { countOnlinePlayers, getOnlineSnapshot } from '@repo/domain/src/presence-db'
 import { revokeRole } from '@repo/domain/src/roles-db'
 import { getStatSeries } from '@repo/domain/src/stats-db'
 import { intVar, logger, withDefaultCors, withOnError } from '@repo/hono-helpers'
@@ -62,13 +63,16 @@ import {
 	banReportHandler,
 	bansInForceHandler,
 	clearDormHandler,
+	clearIpsHandler,
 	clearPasswordHandler,
 	deleteReportHandler,
+	featuredRoomsHandler,
 	getCuratedRowHandler,
 	getReportHandler,
 	giftItemHandler,
 	giftOnlineTokensHandler,
 	giftRoleTokensHandler,
+	giftRoomConsumableHandler,
 	giftRoomTokensHandler,
 	giftTokensHandler,
 	giftXpHandler,
@@ -77,6 +81,7 @@ import {
 	listAccountFlagsHandler,
 	listCuratedRowsHandler,
 	listStaffRolesHandler,
+	markImagesInvisibleHandler,
 	playerHistoryHandler,
 	requirePermission,
 	requireStaff,
@@ -317,6 +322,29 @@ const app = new Hono<App>()
 			points: buckets.map((b) => ({ t: b.t, players: b.peak })),
 		})
 	})
+
+	// The live breakdown: the `/server-status` head-count split by platform, by client
+	// build and by room, for the Discord status bot (github.com/recflare/status) and any
+	// status page that wants more than one number. It exists so that bot can be a plain
+	// HTTP client — it used to run these queries itself, on database credentials of its own.
+	// Public and CORS-open on the same terms as `/server-status`.
+	//
+	// `rooms` names only listable public rooms (see getOnlineSnapshot), so `players` minus
+	// their sum is everyone in a lobby, a dorm or a private room. `queriedAt` is epoch
+	// seconds, there so a poller can print when the numbers were true rather than when it
+	// got around to posting them.
+	.get('/api/stats/live', withDefaultCors(), async (c) => {
+		const now = Math.floor(Date.now() / 1000)
+		const snapshot = await getOnlineSnapshot(c.env.DB, now)
+		// Presence moves on a heartbeat, not by the second, and the bot polls every few
+		// minutes; a minute of cache keeps a page full of viewers from each costing a scan.
+		c.header('cache-control', 'public, max-age=60')
+		return c.json({ status: 'online', ...snapshot, queriedAt: now })
+	})
+
+	// The homepage's row of featured rooms: the `staffpicks` curated row, public rooms only
+	// (src/staff.ts). Public and same-origin — only the SPA reads it.
+	.get('/api/featured-rooms', featuredRoomsHandler)
 
 	// ---- Signup -------------------------------------------------------------
 
@@ -962,6 +990,12 @@ const app = new Hono<App>()
 		requirePermission(PERMISSIONS.GIFTS_SEND),
 		giftRoomTokensHandler
 	)
+	// Its sibling: one of a consumable to the same audience.
+	.post(
+		'/api/staff/rooms/:roomId/gift-consumable',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftRoomConsumableHandler
+	)
 	// The admin page's token drop: the same gift to everyone online at once.
 	.post(
 		'/api/staff/online/gift-tokens',
@@ -1009,6 +1043,18 @@ const app = new Hono<App>()
 		'/api/staff/players/:id/clear-dorm',
 		requirePermission(PERMISSIONS.PLAYERS_FIX),
 		clearDormHandler
+	)
+	// Deletes the player's `account_ip` history, which the ban-evasion IP arm matches on.
+	.post(
+		'/api/staff/players/:id/clear-ips',
+		requirePermission(PERMISSIONS.PLAYERS_FIX),
+		clearIpsHandler
+	)
+	// Griefing tools: flags every image the player has uploaded deleted, private and locked.
+	.post(
+		'/api/staff/players/:id/mark-images-invisible',
+		requirePermission(PERMISSIONS.CONTENT_MODERATE),
+		markImagesInvisibleHandler
 	)
 	// The signed-in developer's OWN sandbox flag: read it, and opt in or out. Developer-only:
 	// moderators get moderation tools and nothing else; `match` honours it on the next join.
@@ -1107,4 +1153,4 @@ export const scheduled: ExportedHandlerScheduledHandler<Env> = (_controller, env
 
 // A Worker only runs `scheduled` when it's on the default export, so www takes the object
 // form the runtime requires (as `match` does for its presence sweep).
-export default { fetch: app.fetch, scheduled } satisfies ExportedHandler<Env>
+export default withDatabase<Env>({ fetch: app.fetch, scheduled })

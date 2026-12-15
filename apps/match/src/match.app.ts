@@ -6,9 +6,12 @@ import {
 	Accessibility,
 	areFriends,
 	canManageRoom,
+	clearNowPlaying,
+	ClubMembershipType,
 	countOnlinePlayers,
 	createRoomInstance,
 	createRoomInvite,
+	currentSong,
 	deleteEmptyRoomInstances,
 	deleteExpiredPresence,
 	deletePresence,
@@ -17,6 +20,7 @@ import {
 	GAME_VERSION,
 	gameBuild,
 	getAccount,
+	getClubMembers,
 	getClubSummary,
 	getExpiredPresenceAccountIds,
 	getExpiredPresenceInstanceIds,
@@ -26,6 +30,7 @@ import {
 	getMostActiveClubhouses,
 	getPlayerDormRoom,
 	getPlayerIdsInRoom,
+	getPlayerRoomFlags,
 	getPresence,
 	getPresences,
 	getRoomById,
@@ -57,11 +62,14 @@ import {
 	rolloutGameBuilds,
 	RoomInstanceType,
 	roomRoles,
+	setNowPlaying,
 	setPresence,
 	setRoomInstanceInProgress,
 	setRoomInstanceMatchmakingPolicy,
 	setRoomInstancePrivate,
 	subRoomDataBlob,
+	takeRateLimit,
+	withDatabase,
 	writeAuditLog,
 } from '@repo/domain'
 import {
@@ -96,6 +104,7 @@ import {
 	stopEventBroadcast,
 	toEventNotification,
 } from '../../api/src/events-db'
+import { censorSwears, removeUnrenderableText } from '../../api/src/sanitize'
 // Value import of the notify worker's NotificationType enum (its bundle has no runtime
 // deps), so /invite sends a typed MessageReceived frame instead of a magic number.
 import { NotificationType } from '../../notify/src/notification-types'
@@ -104,6 +113,7 @@ import {
 	AUTHED,
 	AvoidJuniorsRequest,
 	AvoidJuniorsResponse,
+	BatchPlayerDto,
 	BatchPlayerIdsRequest,
 	ConnectionInfoResponse,
 	CorrelationIdRequest,
@@ -124,6 +134,7 @@ import {
 	MatchmakeV2Response,
 	MatchPolicyRequest,
 	NotifyDisconnectRequest,
+	NowPlayingRequest,
 	PlayerDto,
 	QosRegion,
 	RoomInstanceDto,
@@ -138,7 +149,7 @@ import {
 
 import type { Context } from 'hono'
 import type { DescribeRouteOptions } from 'hono-openapi'
-import type { Room, StoredPresence } from '@repo/domain'
+import type { Room, StoredPresence, StoredSong } from '@repo/domain'
 import type { App, Env } from './context'
 
 /**
@@ -392,9 +403,13 @@ const QOS_REGIONS = [
 function playerPayload(
 	playerId: number,
 	presence?: Presence | null,
-	callerVersion?: string | null
+	callerVersion?: string | null,
+	// Friends only: callers pass true when the viewer may see what this player is listening to.
+	withSong = false
 ) {
+	const song = withSong ? currentSong(presence?.nowPlaying) : null
 	return {
+		...(song ? { nowPlaying: song } : {}),
 		// The stored row is authoritative — for the caller it was just synced from their
 		// token. `callerVersion` only covers there being no row at all (the caller isn't in a
 		// room yet, or a batch-looked-up player is offline), where the alternative is
@@ -420,6 +435,22 @@ function playerPayload(
  */
 async function authedId(c: Context<App>): Promise<number | null> {
 	return validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
+}
+
+const MAX_SONG_TITLE = 100
+const MAX_SONG_SECONDS = 6 * 60 * 60
+const NOW_PLAYING_PER_MINUTE = 30
+
+/**
+ * A shared song title as it is safe to show on someone else's screen: the client renders
+ * rich text, so angle brackets go; control characters and unrenderable ones too; then
+ * length-limited and profanity-masked. It is usually a file name, so anything can be in it.
+ */
+function songTitle(raw: string): string {
+	const plain = removeUnrenderableText(raw)
+		.replace(/[<>\p{Cc}]/gu, '')
+		.trim()
+	return censorSwears([...plain].slice(0, MAX_SONG_TITLE).join(''))
 }
 
 /** Results.Unauthorized() equivalent — 401 with empty body. */
@@ -608,12 +639,15 @@ type Presence = StoredPresence<RoomInstance>
  */
 const PRESENCE_REFRESH_THRESHOLD = 300
 
+/** The batch lookup's room flags for a player who is in no room (or in one since deleted). */
+const NO_ROOM_FLAGS = { hasAntiCheat: false, hasMakerPen: false }
+
 /**
  * Default `/player` payload, served whenever the `id` is missing/invalid or the
  * account isn't found. Inlined here (Workers have no filesystem). The stub player
  * reads as online — it's a placeholder for a real, present player.
  */
-const DEFAULT_GET_PLAYER = [{ ...playerPayload(1), isOnline: true }]
+const DEFAULT_GET_PLAYER = [{ ...playerPayload(1), isOnline: true, ...NO_ROOM_FLAGS }]
 
 /**
  * The wire subset of a room instance a friend sees in a presence update — the
@@ -661,9 +695,12 @@ function presenceUpdateMessage(
 	playerId: number,
 	instance: RoomInstance | null,
 	appVersion?: string | null,
-	statusVisibility = 0
+	statusVisibility = 0,
+	nowPlaying?: StoredSong
 ) {
+	const song = instance ? currentSong(nowPlaying) : null
 	return {
+		...(song ? { nowPlaying: song } : {}),
 		playerId,
 		statusVisibility,
 		deviceClass: 0,
@@ -701,7 +738,8 @@ async function notifyFriendsPresence(env: Env, playerId: number): Promise<void> 
 				playerId,
 				presence?.roomInstance ?? null,
 				presence?.appVersion,
-				presence?.statusVisibility
+				presence?.statusVisibility,
+				presence?.nowPlaying
 			)
 		)
 	} catch (err) {
@@ -731,7 +769,8 @@ async function notifySelfPresence(env: Env, playerId: number): Promise<void> {
 					playerId,
 					instance,
 					presence?.appVersion,
-					presence?.statusVisibility
+					presence?.statusVisibility,
+					presence?.nowPlaying
 				),
 				roomInstance: instance,
 			}
@@ -858,6 +897,7 @@ async function enterRoom(c: Context<App>, id: number, roomInstance: RoomInstance
 		// Carry the session lock recorded at login forward, so matchmake doesn't wipe it
 		// and the heartbeat can keep verifying against it.
 		loginLock: prev?.loginLock,
+		nowPlaying: prev?.nowPlaying,
 	})
 
 	// Count the visit. Every matchmake route funnels through here with the instance the
@@ -1009,6 +1049,21 @@ function isPublished(room: Room): boolean {
 	)
 }
 
+/** A room anyone may enter: published, and not a player's dorm (see {@link canEnterRoom}). */
+function isOpenRoom(room: Room): boolean {
+	return isPublished(room) && !isPlayerDorm(room)
+}
+
+/**
+ * Whether an account has STANDING on a room — its creator, or anyone holding a role on it.
+ * Standing is the room's own word for who belongs there; an invite or a presence row only
+ * borrows it (see {@link canEnterRoom}).
+ */
+function hasRoomStanding(room: Room, accountId: number): boolean {
+	if (room.CreatorAccountId === accountId) return true
+	return roomRoles(room).some((r) => r.AccountId === accountId && r.Role !== Role.None)
+}
+
 /**
  * Whether a room MATCHMAKE may enter this room at all, before any instance is found or
  * made. A PUBLISHED room — Public, or Unlisted (reachable by whoever holds the id, just
@@ -1044,9 +1099,8 @@ async function canEnterRoom(
 	accountId: number,
 	presenceAdmits = true
 ): Promise<boolean> {
-	if (isPublished(room) && !isPlayerDorm(room)) return true
-	if (room.CreatorAccountId === accountId) return true
-	if (roomRoles(room).some((r) => r.AccountId === accountId && r.Role !== Role.None)) return true
+	if (isOpenRoom(room)) return true
+	if (hasRoomStanding(room, accountId)) return true
 	const roomId = Number(room.RoomId)
 	if (await hasRoomInviteTo(db, accountId, roomId)) return true
 	if (!presenceAdmits) return false
@@ -1412,7 +1466,7 @@ function batchPlayerRouteSpec(source: 'query' | 'body'): DescribeRouteOptions {
 					],
 				}
 			: { requestBody: form(BatchPlayerIdsRequest, 'Repeated `id` fields') }),
-		responses: { 200: json(PlayerDto.array(), 'One entry per requested player') },
+		responses: { 200: json(BatchPlayerDto.array(), 'One entry per requested player') },
 	}
 }
 
@@ -1442,7 +1496,29 @@ async function batchPlayers(c: Context<App>) {
 	const presences = await getPresences<RoomInstance>(c.env.DB, ids)
 	// Offline players have no stored build; show them on the viewer's own build.
 	const version = await callerVersion(c)
-	return c.json(ids.map((playerId) => playerPayload(playerId, presences.get(playerId), version)))
+	// What each player's room means for them: is its anticheat on, and do they hold the
+	// maker pen there. Only this lookup carries the two — nothing the game client reads.
+	// One query for everyone standing in a room; a player in none reads false for both.
+	const flags = await getPlayerRoomFlags(
+		c.env.DB,
+		[...presences].flatMap(([accountId, presence]) => {
+			const instance = presence.roomInstance
+			return typeof instance?.roomId === 'number'
+				? [{ accountId, roomId: instance.roomId, subRoomId: instance.subRoomId }]
+				: []
+		})
+	)
+	// A shared song is for friends only; look them up only when somebody asked about is sharing.
+	const viewer = [...presences.values()].some((p) => p.nowPlaying) ? await authedId(c) : null
+	const friends = new Set(
+		viewer === null ? [] : [viewer, ...(await getFriendIds(c.env.DB, viewer))]
+	)
+	return c.json(
+		ids.map((playerId) => ({
+			...playerPayload(playerId, presences.get(playerId), version, friends.has(playerId)),
+			...(flags.get(playerId) ?? NO_ROOM_FLAGS),
+		}))
+	)
 }
 
 /**
@@ -1787,7 +1863,8 @@ async function resolveRoomInstance(
 	ownerId: number,
 	requestedSubRoomId?: number,
 	gateOnAccessibility: AccessibilityGate = false,
-	eventId = 0
+	eventId = 0,
+	hosts?: () => Promise<readonly number[]>
 ): Promise<ResolvedInstance> {
 	const id = Number.parseInt(roomKey, 10)
 	const requested = Number.isNaN(id)
@@ -1830,6 +1907,26 @@ async function resolveRoomInstance(
 			accessibility: room.Accessibility,
 		})
 		return { instance: null, errorCode: ROOM_IS_PRIVATE }
+	}
+
+	// The event and clubhouse routes skip that gate because their own guest list decides who
+	// comes in — but a guest list can only open a room its HOSTS could open. Which room an
+	// event or a club points at is just an id its creator typed, so without this, creating
+	// an event (or a club) naming somebody else's unpublished room or dorm was a way into
+	// it. `hosts` names who vouches for the room (the event's creator, the club's co-owners
+	// and up); one of them, or the caller, must have standing on the room actually entered.
+	// Read lazily: a published room never asks.
+	if (hosts && !isOpenRoom(room) && !hasRoomStanding(room, ownerId)) {
+		const hostIds = await hosts()
+		if (!hostIds.some((hostId) => hasRoomStanding(room, hostId))) {
+			logger.info('matchmake refused: room is not published and no host has standing on it', {
+				roomId: f.roomId,
+				ownerId,
+				eventId,
+				accessibility: room.Accessibility,
+			})
+			return { instance: null, errorCode: ROOM_IS_PRIVATE }
+		}
 	}
 
 	// An unpublished room has no PUBLIC instances, whatever `JoinMode` asked for. The gate
@@ -2664,6 +2761,69 @@ const app = new Hono<App>()
 		}
 	)
 
+	// The song a player is listening to in the patched client's music player. The client
+	// puts it on each new song (or seek) and deletes it on pause, stop, or when the player
+	// turns sharing off. It rides on presence, so friends read it from the presence payload
+	// (`nowPlaying`). Never shown to non-friends.
+	.put(
+		'/player/nowplaying',
+		describeRoute({
+			tags: ['Presence'],
+			summary: 'Share the song you are listening to',
+			description: [
+				'Stores the caller’s current song on their presence, where friends see it as',
+				'`nowPlaying`. `position` and `duration` are in seconds. The title is length-limited,',
+				'stripped of markup and profanity-masked. It lapses shortly after the song would have',
+				'ended. No-op when the caller has no live presence.',
+			].join(' '),
+			security: AUTHED,
+			requestBody: jsonBody(NowPlayingRequest, 'The song'),
+			responses: {
+				200: EMPTY_OK,
+				400: { description: 'Missing title, or times out of range' },
+				401: UNAUTHORIZED_RESPONSE,
+				429: { description: 'Too many updates' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const body = NowPlayingRequest.safeParse(await c.req.json().catch(() => null))
+			if (!body.success) return c.body(null, 400)
+			const title = songTitle(body.data.title)
+			const duration = Math.floor(body.data.duration)
+			const position = Math.floor(body.data.position)
+			if (!title || duration < 1 || duration > MAX_SONG_SECONDS || position < 0) {
+				return c.body(null, 400)
+			}
+			const limit = await takeRateLimit(c.env.DB, `nowplaying:${id}`, NOW_PLAYING_PER_MINUTE, 60)
+			if (!limit.allowed) {
+				c.header('Retry-After', String(limit.retryAfter))
+				return c.body(null, 429)
+			}
+			await setNowPlaying(c.env.DB, id, {
+				title,
+				duration,
+				position: Math.min(position, duration),
+			})
+			return c.body(null, 200)
+		}
+	)
+	.delete(
+		'/player/nowplaying',
+		describeRoute({
+			tags: ['Presence'],
+			summary: 'Stop sharing your song',
+			security: AUTHED,
+			responses: { 200: EMPTY_OK, 401: UNAUTHORIZED_RESPONSE },
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			await clearNowPlaying(c.env.DB, id)
+			return c.body(null, 200)
+		}
+	)
 	// The caller's "avoid juniors" preference. It's asked of this worker because it's a
 	// matchmaking question, but it isn't matchmaking state: the setting is written by the
 	// client through the `playersettings` worker, so this reads that worker's KV map
@@ -2787,7 +2947,16 @@ const app = new Hono<App>()
 				c,
 				String(club.clubhouseRoomId),
 				joinMode === 2,
-				id
+				id,
+				undefined,
+				false,
+				0,
+				// An unpublished clubhouse is open to the club only if someone who runs the
+				// club also has standing on the room (see resolveRoomInstance).
+				async () =>
+					(await getClubMembers(c.env.DB, clubId, undefined, undefined))
+						.filter((m) => m.MembershipType >= ClubMembershipType.Coowner)
+						.map((m) => m.AccountId)
 			)
 			if (!instance) return matchmakeResult(c, errorCode, null)
 			await enterRoom(c, id, instance)
@@ -2872,7 +3041,10 @@ const app = new Hono<App>()
 				id,
 				event.SubRoomId ?? undefined,
 				false,
-				eventId
+				eventId,
+				// An event in an unpublished room is open to its guests only if the event's
+				// creator has standing on that room (see resolveRoomInstance).
+				async () => [event.CreatorPlayerId]
 			)
 			if (!instance) return matchmakeResult(c, errorCode, null)
 			await enterRoom(c, id, instance)
@@ -3824,7 +3996,15 @@ const app = new Hono<App>()
 				!Number.isNaN(roomInstanceId) && roomInstanceId > 0
 					? await getRoomInstance(c.env.DB, roomInstanceId)
 					: null
-			const roomId: number | null = instance?.roomId ?? null
+			// Only a room the sender is STANDING IN: the row's `room_id` is a key into that room
+			// for the invitee (canEnterRoom), so stamping whatever instance id the body named
+			// let anyone mint a key to an unpublished room — for a second account or for
+			// themselves — by naming one of its live instances. An instance the sender isn't in
+			// is treated as unresolved: the invite still goes out and still redeems against
+			// the sender's live presence, it just opens no room on its own.
+			const senderRoomId = (await getPresence<RoomInstance>(c.env.DB, id))?.roomInstance?.roomId
+			const invited = instance !== null && instance.roomId === senderRoomId ? instance : null
+			const roomId: number | null = invited?.roomId ?? null
 
 			// Record the invite before delivering it: the row is what mints the `RoomInviteId`
 			// the response carries, while the frame itself is fire-and-forget.
@@ -3846,7 +4026,7 @@ const app = new Hono<App>()
 				{
 					instanceId: roomInstanceIdStr,
 					roomId,
-					name: instance?.name ?? '',
+					name: invited?.name ?? '',
 					inviteId: invite.RoomInviteId,
 				},
 				await gameInviteType(c)
@@ -4263,4 +4443,4 @@ export const scheduled: ExportedHandlerScheduledHandler<Env> = (_controller, env
 
 // Standalone entry: a Worker only runs `scheduled` when it's on the default export,
 // so match keeps the object form the runtime requires to fire its `*/5 * * * *` cron.
-export default { fetch: app.fetch, scheduled } satisfies ExportedHandler<Env>
+export default withDatabase<Env>({ fetch: app.fetch, scheduled })

@@ -33,6 +33,14 @@ const AUTH_MESSAGES: Record<string, string> = {
 		'Too many accounts have already been created from your network. Try again later, or from a different connection.',
 	'account limit reached for this platform account':
 		'This platform account has already created as many accounts as it is allowed.',
+	// The minimum-age gate on Steam/Discord sign-ups (auth's platform-age.ts). Only reached
+	// by a NEW account; the default minimum is 30 days, but the operator can change it.
+	'Discord account is too new to create an account':
+		'Your Discord account is too new to create an account with. Try again once it is a few weeks older.',
+	'Steam account is too new to create an account':
+		'Your Steam account is too new to create an account with. Try again once it is a few weeks older.',
+	'Steam profile is private; its account age cannot be checked':
+		'Make your Steam profile public so its age can be checked, then try again.',
 	'invalid account_id or password': 'That username or password is incorrect.',
 	'account_id or username is required': 'Username and password are required.',
 	'invalid or missing platform_auth': 'Your platform sign-in could not be verified.',
