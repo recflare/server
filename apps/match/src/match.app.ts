@@ -1313,6 +1313,8 @@ async function sendGameInvite(
  * bounces the new player to the dorm.
  */
 const ORIENTATION_INSTANCE_ID = -2
+/** The same seed for the multiplayer SocialOrientation room, which the client loads as -3. */
+const SOCIAL_ORIENTATION_INSTANCE_ID = -3
 
 /**
  * What `/tachyon` answers for a player who is not in an instance. A stored
@@ -2336,7 +2338,11 @@ const app = new Hono<App>()
 			if (id !== null) {
 				const presence = await getPresence<RoomInstance>(c.env.DB, id)
 				const instanceId = presence?.roomInstance?.roomInstanceId
-				if (presence && instanceId !== ORIENTATION_INSTANCE_ID) {
+				if (
+					presence &&
+					instanceId !== ORIENTATION_INSTANCE_ID &&
+					instanceId !== SOCIAL_ORIENTATION_INSTANCE_ID
+				) {
 					await deletePresence(c.env.DB, id)
 					// The instance they were in lost a player — recompute its fullness so a
 					// full room frees up. No-op for the synthetic dorm/orientation instances.

@@ -760,6 +760,48 @@ describe('auth-gated endpoints', () => {
 		expect(await bio.json()).toEqual({ accountId: 890, bio: 'Devin!' })
 	})
 
+	// The game's "Welcome to Rec Room" flow runs only while /account/me reports a
+	// placeholder birthday; entering a real one ends it.
+	test('a placeholder birthday is reported until PUT /account/me/birthday sets one', async () => {
+		const auth = await bearer('891')
+		const me = async () =>
+			(await (await exports.default.fetch(`${ORIGIN}/account/me`, { headers: auth })).json()) as {
+				isFakeJuniorBirthday: boolean
+				birthday: string
+			}
+
+		const mark = await exports.default.fetch(`${ORIGIN}/account/me/fakejuniorbirthday`, {
+			method: 'PUT',
+			headers: auth,
+		})
+		expect(mark.status).toBe(200)
+		expect((await me()).isFakeJuniorBirthday).toBe(true)
+
+		const bad = await exports.default.fetch(`${ORIGIN}/account/me/birthday`, {
+			...form({ birthday: 'not a date' }),
+			headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
+		})
+		expect(bad.status).toBe(400)
+		expect((await me()).isFakeJuniorBirthday).toBe(true)
+
+		const set = await exports.default.fetch(`${ORIGIN}/account/me/birthday`, {
+			...form({ birthday: '2001-05-04T00:00:00Z' }),
+			headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
+		})
+		expect(set.status).toBe(200)
+		const after = await me()
+		expect(after.isFakeJuniorBirthday).toBe(false)
+		expect(after.birthday).toBe('2001-05-04T00:00:00.000Z')
+	})
+
+	test('GET /namegen/options serves the username suggestion words', async () => {
+		const res = await exports.default.fetch(`${ORIGIN}/namegen/options`)
+		expect(res.status).toBe(200)
+		const body = (await res.json()) as { adjectives: string[]; nouns: string[] }
+		expect(body.adjectives.length).toBeGreaterThan(0)
+		expect(body.nouns.length).toBeGreaterThan(0)
+	})
+
 	test('POST /account/me/email 401s without a token', async () => {
 		const res = await exports.default.fetch(`${ORIGIN}/account/me/email`, {
 			...form({ email: 'a@b.com' }),
@@ -1070,6 +1112,7 @@ describe('auth-gated endpoints', () => {
 			'GET /account/{id}/bio',
 			'GET /accountprivacysettings/{id}',
 			'GET /emojiConfig/whitelistedEmojis',
+			'GET /namegen/options',
 			'GET /parentalcontrol/me',
 			'POST /account/bulk',
 			'POST /account/create',
@@ -1078,8 +1121,10 @@ describe('auth-gated endpoints', () => {
 			'POST /account/me/phone',
 			'PUT /account/me/bannerimage',
 			'PUT /account/me/bio',
+			'PUT /account/me/birthday',
 			'PUT /account/me/displayname',
 			'PUT /account/me/emoji',
+			'PUT /account/me/fakejuniorbirthday',
 			'PUT /account/me/identityflags',
 			'PUT /account/me/personalpronouns',
 			'PUT /account/me/profileimage',

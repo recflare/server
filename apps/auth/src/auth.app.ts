@@ -23,6 +23,7 @@ import {
 	getAccountsByIds,
 	getPasswordHash,
 	getRoomById,
+	getRoomByName,
 	hashPassword,
 	isRolloutGameVersion,
 	isSupportedGameVersion,
@@ -175,14 +176,18 @@ const RECOVERY_REQUESTS_PER_IP_WINDOW_SECONDS = 60 * 60
  * the shared JWT_SECRET naming the platform identity it just proved (see `@repo/jwt`'s
  * `generateIdentityAssertion`). This grant trusts the assertion the way `cached_login`
  * trusts a Steam ticket, resolves it through the link table, and issues the ordinary
- * session. No account linked to the identity means a NEW one is made and linked, so a
- * Discord account is a way to join without Steam or Meta; the player then sets a password
- * on the website and signs in with it anywhere — a sideloaded Quest included.
+ * session. No account linked to the identity is REFUSED (NO_LINKED_ACCOUNT_DESCRIPTION):
+ * signing in never makes an account. Accounts are made by the game client's own
+ * `create_account`; a player links their Discord to one afterwards (the benefits claim)
+ * and only then can sign in with it.
  */
 const IDENTITY_ASSERTION_GRANT = 'identity_assertion'
 
 /** What the grant answers when one identity opens several accounts; never true today. */
 const AMBIGUOUS_IDENTITY_DESCRIPTION = 'platform identity is linked to more than one account'
+
+/** What the grant answers when the identity opens no account: it does not make one. */
+const NO_LINKED_ACCOUNT_DESCRIPTION = 'no account is linked to this identity'
 
 /**
  * The platform id a SIDELOADED Oculus APK reports. It is not an identity: a sideloaded
@@ -333,7 +338,7 @@ async function accountMayUseRolloutBuild(
 	return accountHoldsDiscordRole(db, accountId, roleIds)
 }
 
-/** New players start in the Orientation room (RoomId 13) — the new-user flow. */
+/** The solo Orientation room (RoomId 13) — where new players start when there's no social one. */
 const ORIENTATION_ROOM_ID = 13
 /**
  * The client loads Orientation locally (no matchmake) and tags its instance with
@@ -341,6 +346,16 @@ const ORIENTATION_ROOM_ID = 13
  * client treats presence as out-of-sync and bounces the player to the dorm.
  */
 const ORIENTATION_INSTANCE_ID = -2
+/**
+ * The multiplayer orientation room. The 2026 client's orientation config targets it by
+ * NAME, starting in its `LandingZone` subroom, and loads it offline as instance -3. When
+ * the room exists, new players are seeded there instead: a seed pointing at the solo
+ * Orientation room (-2) arrives while the client is joining -3, the two joins collide
+ * ("data desync"), and the client logs out and falls back to the dorm.
+ */
+const SOCIAL_ORIENTATION_ROOM_NAME = 'SocialOrientation'
+const SOCIAL_ORIENTATION_SUBROOM_NAME = 'LandingZone'
+const SOCIAL_ORIENTATION_INSTANCE_ID = -3
 
 /**
  * Seed a freshly created account's match presence to the Orientation room. The
@@ -355,20 +370,25 @@ async function placeNewPlayerInOrientation(
 	accountId: number,
 	deviceClass: number
 ): Promise<void> {
-	// getRoomById hydrates the room's SubRooms from the subroom table (they no longer
-	// live in the room blob), so the Orientation scene resolves the same way match does.
-	const room = await getRoomById(env.DB, ORIENTATION_ROOM_ID)
+	// getRoomById/getRoomByName hydrate the room's SubRooms from the subroom table (they no
+	// longer live in the room blob), so the scene resolves the same way match does.
+	const social = await getRoomByName(env.DB, SOCIAL_ORIENTATION_ROOM_NAME)
+	const room = social ?? (await getRoomById(env.DB, ORIENTATION_ROOM_ID))
 	if (!room) return
+	const roomId = typeof room.RoomId === 'number' ? room.RoomId : ORIENTATION_ROOM_ID
 
-	const subRooms = room.SubRooms
-	const sub = (Array.isArray(subRooms) ? subRooms[0] : undefined) as
-		Record<string, unknown> | undefined
+	const subRooms = (Array.isArray(room.SubRooms) ? room.SubRooms : []) as Array<
+		Record<string, unknown>
+	>
+	const sub =
+		(social ? subRooms.find((s) => s.Name === SOCIAL_ORIENTATION_SUBROOM_NAME) : undefined) ??
+		subRooms[0]
 	const str = (v: unknown, fallback = '') => (typeof v === 'string' ? v : fallback)
 	const num = (v: unknown, fallback: number) => (typeof v === 'number' ? v : fallback)
 
 	const roomInstance = {
-		roomInstanceId: ORIENTATION_INSTANCE_ID,
-		roomId: ORIENTATION_ROOM_ID,
+		roomInstanceId: social ? SOCIAL_ORIENTATION_INSTANCE_ID : ORIENTATION_INSTANCE_ID,
+		roomId,
 		subRoomId: num(sub?.SubRoomId, 1),
 		roomInstanceType: RoomInstanceType.Public,
 		location: str(sub?.UnitySceneId),
@@ -378,7 +398,7 @@ async function placeNewPlayerInOrientation(
 		roomCode: '',
 		photonRegion: 'us',
 		photonRegionId: 'us',
-		photonRoomId: `rec.${ORIENTATION_ROOM_ID}`,
+		photonRoomId: `rec.${roomId}`,
 		name: `^${str(room.Name, 'Orientation')}`,
 		maxCapacity: num(sub?.MaxPlayers, 4),
 		isFull: false,
@@ -802,8 +822,8 @@ async function issueSession(
 }
 
 /**
- * The `identity_assertion` grant: sign into — or create — the account behind a platform
- * identity another worker has verified and signed for. See IDENTITY_ASSERTION_GRANT.
+ * The `identity_assertion` grant: sign into the account behind a platform identity another
+ * worker has verified and signed for. See IDENTITY_ASSERTION_GRANT.
  *
  * Handled before the password fallback and outside the version/rollout gates, like the
  * Studio device grant: nothing here posts a `ver`, and the credential is the assertion
@@ -811,16 +831,8 @@ async function issueSession(
  * there is none yet) is decided here, from the same table `cached_login` reads, so the
  * website can never choose an account id for itself.
  *
- * Creating an account when the identity opens none is deliberate — it is the Discord
- * sign-up — and takes the same guards `create_account` does for a verified platform
- * identity: the evasion arms (a banned player's next move is a new account), the per-IP
- * cap (`www` forwards the browser's real address over the service binding), the
- * per-identity cap, and the minimum account age (platform-age.ts: a Discord user made
- * under 30 days ago is refused). NOT the PASSWORD_SIGNUP switch: that exists because a password account
- * has no identity but its address, and this one has a Discord user Discord itself vouched
- * for, one account per user. The new account carries no `platform`/`platformId` on its
- * blob — only the link — so its DTO and token read like a password account's and the
- * Discord snowflake stays off the wire, exactly as the benefits claim keeps it.
+ * An identity that opens no account is refused rather than given a new one: accounts
+ * are made only by the game client's `create_account`, so the game controls signup.
  */
 async function identityAssertionGrant(c: Context<App>, body: Record<string, unknown>) {
 	const assertion = typeof body.assertion === 'string' ? body.assertion : ''
@@ -848,65 +860,10 @@ async function identityAssertionGrant(c: Context<App>, body: Record<string, unkn
 		return issueSession(c, links[0].accountId, IDENTITY_ASSERTION_GRANT)
 	}
 
-	// Nobody yet: the sign-up. Everything below mirrors create_account's platform path.
-	const clientIp = c.req.header('cf-connecting-ip') ?? ''
-	const blocked = await resolveBan(c.env.DB, null, {
-		identity: { ip: clientIp, platform: identity.platform, platformId: identity.platformId },
-		arms: banEvasionMatch(c.env.BAN_EVASION_MATCH),
-	})
-	if (blocked) {
-		logger.info('identity signup refused: player banned', {
-			via: blocked.via,
-			bannedAccountId: blocked.bannedAccountId,
-			ip: clientIp,
-			platform: identity.platform,
-		})
-		return oauthError(c, 'invalid_grant', BLOCKED_DESCRIPTION)
-	}
-	const maxPerPlatformId = intVar(
-		c.env.MAX_ACCOUNTS_PER_PLATFORM_ID,
-		DEFAULT_MAX_ACCOUNTS_PER_PLATFORM_ID
-	)
-	if (
-		maxPerPlatformId > 0 &&
-		(await countAccountsForPlatformIdentity(c.env.DB, identity.platform, identity.platformId)) >=
-			maxPerPlatformId
-	) {
-		logger.info('identity signup rejected: platform account limit', { platform: identity.platform })
-		return oauthError(c, 'invalid_grant', 'account limit reached for this platform account')
-	}
-	const maxPerIp = intVar(c.env.MAX_ACCOUNTS_PER_IP, DEFAULT_MAX_ACCOUNTS_PER_IP)
-	if (
-		maxPerIp > 0 &&
-		clientIp !== '' &&
-		(await countAccountsBySignupIp(c.env.DB, clientIp)) >= maxPerIp
-	) {
-		logger.info('identity signup rejected: per-IP account limit', { ip: clientIp })
-		return oauthError(c, 'invalid_grant', 'too many accounts created from this network')
-	}
-	const age = await checkPlatformAccountAge(c.env, identity.platform, identity.platformId)
-	if (!age.allowed) {
-		logger.info('identity signup rejected: platform account age', {
-			platform: identity.platform,
-			reason: age.reason,
-		})
-		return oauthError(c, 'invalid_grant', age.description)
-	}
-
-	const account = await createAccount(c.env.DB, {
-		platforms: 0,
-		lastLoginTime: new Date().toISOString(),
-		signupIp: clientIp || undefined,
-		lastLoginIp: clientIp || undefined,
-	})
-	await linkPlatformIdentity(c.env.DB, account.accountId, identity.platform, identity.platformId)
-	await placeNewPlayerInOrientation(c.env, account.accountId, 0)
-	logger.info('created an account from an identity assertion', {
-		accountId: account.accountId,
-		platform: identity.platform,
-		ip: clientIp,
-	})
-	return issueSession(c, account.accountId, IDENTITY_ASSERTION_GRANT, { created: true })
+	// Nobody yet. Signing in never makes an account: the game client creates it with its
+	// own `create_account`, and the player links this identity to it afterwards.
+	logger.info('identity sign-in refused: no linked account', { platform: identity.platform })
+	return oauthError(c, 'invalid_grant', NO_LINKED_ACCOUNT_DESCRIPTION)
 }
 
 async function decideDeviceCode(c: Context<App>, decide: typeof approveDeviceGrant) {
@@ -1347,12 +1304,10 @@ const app = new Hono<App>()
 				'Discord OAuth2 code exchange (it alone holds the client secret) and posts an',
 				'`assertion`: an HS256 token signed with the shared JWT_SECRET naming the platform',
 				'(`101`) and platform id it proved, good for a minute. The identity is resolved through',
-				'the same link table as `cached_login`: one linked account is signed into; none means a',
-				'NEW account is created and linked (the body then carries `created: true`), under the',
-				'evasion check and the per-IP and per-identity signup caps but NOT the PASSWORD_SIGNUP',
-				'switch — the Discord user is the identity a password account lacks. The new account',
-				'has no password until its owner sets one on the website; with one, it signs in',
-				'anywhere the `password` grant does. Several linked accounts is refused.',
+				'the same link table as `cached_login`: one linked account is signed into. None is',
+				'refused (`invalid_grant`) — signing in never creates an account; the game client',
+				'makes it with `create_account` and the player links Discord to it afterwards.',
+				'Several linked accounts is refused.',
 				'',
 				'**`password`** (the fallback for any unrecognised or absent `grant_type`) —',
 				'identifies the account by `username` or numeric `account_id` and requires the',
@@ -1805,6 +1760,10 @@ const app = new Hono<App>()
 					deviceClass: deviceId ? deviceClass : undefined,
 					signupIp: clientIp || undefined,
 					lastLoginIp: clientIp || undefined,
+					// A fresh game account starts on a placeholder birthday; reporting that is
+					// what sends the client through its "Welcome to Rec Room" account-creation
+					// flow. Cleared when the player enters their birthday there.
+					fakeJuniorBirthday: true,
 				})
 				accountId = String(account.accountId)
 				if (verifiedPlatformId !== null) {
@@ -2110,6 +2069,32 @@ const app = new Hono<App>()
 				// @kludge Why is this necessary? Who knows.
 				key: '8oQ+e+WQaOBPbEcakhqs3dwZZdOmmyDUmJSD9u4AHMY=',
 			})
+		}
+	)
+
+	// Whether the caller's account has a password. The game's account-creation flow asks
+	// this to decide whether to show its "create a password" screen, so a fresh account
+	// (no password yet) answers `false`. A bare JSON boolean, as the client deserializes it.
+	.get(
+		'/account/me/haspassword',
+		describeRoute({
+			tags: ['Account'],
+			summary: 'Whether the caller has a password',
+			description: [
+				'A bare JSON `true`/`false`. The game reads it during account creation to decide',
+				'whether to show its password screen.',
+			].join(' '),
+			security: [{ bearerAuth: [] }],
+			responses: {
+				200: { description: 'A JSON boolean' },
+				401: { description: 'Missing or invalid bearer token (empty body)' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return c.body(null, 401)
+			const hash = await getPasswordHash(c.env.DB, id)
+			return c.json(!!hash)
 		}
 	)
 

@@ -48,6 +48,10 @@ const AUTH_MESSAGES: Record<string, string> = {
 		'That platform cannot be verified — only Steam and Meta are supported.',
 	'no linked account for this platform identity':
 		'No account is linked to this platform sign-in yet. Sign in with your password once to link it.',
+	// The website's Discord sign-in found no account linked to the Discord user. Signing in
+	// never makes one: the game client creates accounts, and Discord is linked afterwards.
+	'no account is linked to this identity':
+		'No account is linked to that Discord yet. Create your account in the game first, then sign in here with your username and password and link your Discord from your account page.',
 	// The website's Discord sign-in found the Discord user on several accounts — a state the
 	// benefits claim never produces, so this is for an operator to untangle, not the player.
 	'platform identity is linked to more than one account':

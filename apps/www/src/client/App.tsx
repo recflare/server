@@ -1206,8 +1206,8 @@ function BenefitsPanel({ account, config }: { account: SelfAccount; config: Site
 							<p className="muted">
 								Removes your Discord from this account. Rec Room Plus and Rec Room Studio access
 								granted to this account are removed with it, your roles stop being read, and signing
-								in with that Discord afterwards will make a new account rather than open this one.
-								You can link again at any time.
+								in with that Discord afterwards will be refused until it is linked to an account
+								again. You can link again at any time.
 							</p>
 							<button
 								type="button"
