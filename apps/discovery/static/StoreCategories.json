@@ -70,5 +70,13 @@
 		"source": "UnifiedAlgorithmicList",
 		"sourceMetadata": "facialhairitems",
 		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Facial Hair\",\r\n    \"categoryDepth\":1,\r\n    \"categoryCarouselType\": 25,\r\n    \"categoryUriNames\": \"FacialHairItems\",\r\n    \"itemCount\": 5\r\n}"
+	},
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Roomie",
+		"sectionType": 4,
+		"sectionSubType": "Items_Roomie",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "roomieitems",
+		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Roomie\",\r\n    \"categoryDepth\":1,\r\n    \"categoryCarouselType\": 26,\r\n    \"categoryUriNames\": \"RoomieItems\",\r\n    \"itemCount\": 5\r\n}"
 	}
 ]

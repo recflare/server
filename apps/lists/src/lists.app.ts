@@ -407,7 +407,8 @@ async function randomCatalogIds(c: Context<App>, rule: StoreRowRule): Promise<nu
 /**
  * `RecRoom.Avatars.OutfitType`, the slot a custom avatar item is worn in — the members a store
  * row filters on. The full enum is documented beside the `custom_avatar_item` schema in `api`
- * (`custom-avatar-items-db.ts`); the Roomie slots start at 500.
+ * (`custom-avatar-items-db.ts`); the Roomie slots are 500–512, in the order of the store's
+ * `Roomie*Items` carousel types (27–39).
  */
 const OutfitType = {
 	Hat: 0,
@@ -424,6 +425,19 @@ const OutfitType = {
 	TeamWrist: 203,
 	Legs: 300,
 	Feet: 301,
+	RoomieHat: 500,
+	RoomieWaist: 501,
+	RoomieEye: 502,
+	RoomieMouth: 503,
+	RoomieEquipment: 504,
+	RoomieFace: 505,
+	RoomieWrist: 506,
+	RoomieTopper: 507,
+	RoomieEar: 508,
+	RoomieHair: 509,
+	RoomieMask: 510,
+	RoomieWings: 511,
+	RoomieNose: 512,
 } as const
 
 /** Where the Roomie's slots start. A Roomie's items are not something a player wears. */
@@ -448,6 +462,11 @@ const CUSTOM_ITEM_ROW_OUTFIT_TYPES: Record<string, number[]> = {
 	footwearitems: [OutfitType.Feet],
 	bottomsitems: [OutfitType.Legs],
 	shoulderitems: [OutfitType.Shoulder],
+	// The only row that offers the Roomie's slots (all of them), which every unnamed slug
+	// leaves out.
+	roomieitems: Object.entries(OutfitType)
+		.filter(([name]) => name.startsWith('Roomie'))
+		.map(([, slot]) => slot),
 }
 
 /**
@@ -920,8 +939,8 @@ const app = new Hono<App>()
 				'for these, and the SLUG picks the slot by `OutfitType`: `headwearitems` hats,',
 				'`topsitems` shirts and team jerseys, `handsitems` wrists, `hairitems` hair,',
 				'`facialhairitems` beards, `waistitems` waist, `accessoriesitems` ears/eyes/neck,',
-				'`footwearitems` feet, `bottomsitems` legs, `shoulderitems` shoulders. Any other slug',
-				'draws every slot but the Roomie’s.',
+				'`footwearitems` feet, `bottomsitems` legs, `shoulderitems` shoulders, `roomieitems`',
+				'every Roomie slot (500–512). Any other slug draws every slot but the Roomie’s.',
 				'`?type=4` (PurchasableItems) serves the `catalog` table instead, with BARE',
 				'`catalog_id`s: a typed row’s `Type` already says what its ids are, so only a Generic',
 				'row needs the prefix. There the SLUG picks what is drawn: `skinsitems` returns',
