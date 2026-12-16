@@ -124,6 +124,7 @@ import {
 	AccessibilityRequest,
 	AnticheatRequest,
 	AUTHED,
+	BakedUnityAssetBulkDto,
 	BakedUnityAssetBulkList,
 	BakedUnityAssetBulkRequest,
 	bannedPlayerIdParam,
@@ -209,6 +210,9 @@ import {
 	UNAUTHORIZED_ENVELOPE,
 	UNAUTHORIZED_RESPONSE,
 	UnbanBulkRequest,
+	unityAssetIdParam,
+	unityAssetTargetParam,
+	unityAssetVersionParam,
 	UnityAssetWithSourceDto,
 	VisitedRoomCount,
 	WarningRequest,
@@ -5875,6 +5879,42 @@ const app = new Hono<App>()
 			return c.json(
 				await getBakedUnityAssets(c.env.DB, ids, target, Number.isInteger(version) ? version : -1)
 			)
+		}
+	)
+
+	// One asset of the bulk lookup above, as Rec Room Studio asks for it: opening a room
+	// resolves each unity asset its inventions brought in, one GET per id, and downloads
+	// `Filename` from the CDN's `/room/`. The editor reads a 404 as "not baked yet" and
+	// requests a cloud build, so an asset that has a build must never answer one. No auth,
+	// like the bulk form.
+	.get(
+		'/unity_assets/:unityAssetId/:target{[0-9]+}/:version{[0-9]+}',
+		describeRoute({
+			tags: ['Subrooms'],
+			summary: 'The baked bundle for one unity asset',
+			description: [
+				'The stored build of one unity asset on `target`, as a bare',
+				'`{ UnityAssetId, Target, Version, Filename, Hash }` — an entry of',
+				'`POST /unity_assets/baked/bulk`. Rec Room Studio calls it for every asset an invention',
+				'brought into the room it is opening.',
+				'',
+				'`version` is a preference, not a filter, as it is there. 404 when the asset has no',
+				'build on that target, which the editor reads as “not baked yet”.',
+			].join(' '),
+			parameters: [unityAssetIdParam, unityAssetTargetParam, unityAssetVersionParam],
+			responses: {
+				200: json(BakedUnityAssetBulkDto, 'The baked bundle'),
+				404: { description: 'No stored build of this asset on this target' },
+			},
+		}),
+		async (c) => {
+			const [asset] = await getBakedUnityAssets(
+				c.env.DB,
+				[c.req.param('unityAssetId')],
+				Number.parseInt(c.req.param('target'), 10),
+				Number.parseInt(c.req.param('version'), 10)
+			)
+			return asset ? c.json(asset) : c.notFound()
 		}
 	)
 
