@@ -3261,9 +3261,8 @@ describe('staff login audit', () => {
 
 // The website's "Sign in with Discord". `www` proves the Discord user (it holds the client
 // secret) and posts an identity ASSERTION signed with the shared JWT_SECRET; this grant
-// resolves it through the link table like a cached_login, and refuses when there is none:
-// signing in never makes an account (the game client's create_account does). Everything
-// here mints the assertion the way www does, with the test key.
+// resolves it through the link table like a cached_login, or makes the account when there
+// is none. Everything here mints the assertion the way www does, with the test key.
 describe('identity_assertion grant', () => {
 	const SIGNING_KEY = 'test-signing-key'
 	const assertionFor = (platformId: string, platform = PlatformType.Discord) =>
@@ -3320,27 +3319,70 @@ describe('identity_assertion grant', () => {
 		expect((await redeem(session)).status).toBe(400)
 	})
 
-	test('refuses an identity that opens no account, and makes none', async () => {
+	test('creates and links an account when the identity opens none, once', async () => {
 		const discordId = '700000000000009401'
-		const before = await env.DB.prepare('SELECT COUNT(*) AS n FROM account').first<{ n: number }>()
-		const res = await redeem(await assertionFor(discordId), '198.51.100.77')
+		const first = await redeem(await assertionFor(discordId))
+		expect(first.status).toBe(200)
+		expect(first.json.created).toBe(true)
+		const accountId = Number(decodePayload(first.json.access_token as string).sub)
+		expect(accountId).toBeGreaterThan(0)
+
+		// Linked on the Discord platform, and ONLY there: the blob carries no platform
+		// identity (the snowflake stays off the DTO and the token), like a password account.
+		const links = await getLinksForAccount(env.DB, accountId)
+		expect(links.map((l) => [l.platform, l.platformId])).toEqual([
+			[PlatformType.Discord, discordId],
+		])
+		const row = await env.DB.prepare('SELECT data FROM account WHERE account_id = ?1')
+			.bind(accountId)
+			.first<{ data: string }>()
+		const blob = JSON.parse(row!.data) as Record<string, unknown>
+		expect(blob.platformId).toBeUndefined()
+		expect(blob.passwordHash).toBeUndefined()
+		// Placed in Orientation like any signup.
+		const presence = await env.DB.prepare('SELECT 1 AS ok FROM presence WHERE account_id = ?1')
+			.bind(accountId)
+			.first()
+		expect(presence).not.toBeNull()
+
+		// The same Discord again is a sign-IN to that account, not a second account.
+		const again = await redeem(await assertionFor(discordId))
+		expect(again.status).toBe(200)
+		expect(again.json).not.toHaveProperty('created')
+		expect(decodePayload(again.json.access_token as string).sub).toBe(String(accountId))
+		await expect(
+			countAccountsForPlatformIdentity(env.DB, PlatformType.Discord, discordId)
+		).resolves.toBe(1)
+	})
+
+	// The minimum-age gate (platform-age.ts): a Discord user made yesterday makes nothing.
+	test('refuses to create an account for a Discord user younger than 30 days', async () => {
+		const yesterday = BigInt(Date.now() - 86_400_000) - 1420070400000n
+		const discordId = ((yesterday << 22n) | 9405n).toString()
+		const res = await redeem(await assertionFor(discordId))
 		expect(res.status).toBe(400)
-		expect(res.json.error).toBe('invalid_grant')
-		expect(res.json.error_description).toBe('no account is linked to this identity')
-		expect(res.json.access_token).toBeUndefined()
+		expect(res.json.error_description).toBe('Discord account is too new to create an account')
 		await expect(
 			countAccountsForPlatformIdentity(env.DB, PlatformType.Discord, discordId)
 		).resolves.toBe(0)
-		const after = await env.DB.prepare('SELECT COUNT(*) AS n FROM account').first<{ n: number }>()
-		expect(after!.n).toBe(before!.n)
+	})
 
-		// Once the game has made the account and the Discord is linked to it, the same
-		// identity signs in.
-		await seedAccount(9401, 'GameMade')
-		await linkPlatformIdentity(env.DB, 9401, PlatformType.Discord, discordId, [])
-		const again = await redeem(await assertionFor(discordId))
-		expect(again.status).toBe(200)
-		expect(decodePayload(again.json.access_token as string).sub).toBe('9401')
+	// The stretch of the feature: a Discord-made account has no password, and a password is
+	// what signs it into the game (a sideloaded Quest has no Meta nonce to offer). The
+	// website's password form posts with an EMPTY old password the first time.
+	test('a Discord-made account can set a password and then sign in with it', async () => {
+		const created = await redeem(await assertionFor('700000000000009402'))
+		const accountId = decodePayload(created.json.access_token as string).sub as string
+		expect((await postToken(`account_id=${accountId}&password=hunter22`)).status).toBe(400)
+
+		const set = await changePassword(
+			'oldPassword=&newPassword=hunter22',
+			created.json.access_token as string
+		)
+		expect(set.status).toBe(200)
+		const login = await postToken(`grant_type=password&account_id=${accountId}&password=hunter22`)
+		expect(login.status).toBe(200)
+		expect(decodePayload(login.json.access_token as string).sub).toBe(accountId)
 	})
 
 	test('refuses an identity that opens several accounts rather than guessing', async () => {
@@ -3351,6 +3393,23 @@ describe('identity_assertion grant', () => {
 		const res = await redeem(await assertionFor('700000000000009403'))
 		expect(res.status).toBe(400)
 		expect(res.json.error_description).toBe('platform identity is linked to more than one account')
+	})
+
+	// The signup caps reach this path as they reach create_account — www forwards the
+	// browser's real address over the service binding, so the per-IP cap counts browsers.
+	test('the per-IP signup cap applies to accounts made this way', async () => {
+		const ip = '198.51.100.77'
+		for (let i = 0; i < 3; i++) {
+			const res = await redeem(await assertionFor(`70000000000000950${i}`), ip)
+			expect(res.status).toBe(200)
+			expect(res.json.created).toBe(true)
+		}
+		const fourth = await redeem(await assertionFor('700000000000009509'), ip)
+		expect(fourth.status).toBe(400)
+		expect(fourth.json.error_description).toBe('too many accounts created from this network')
+		// Signing IN from that network is untouched: the cap is on creation.
+		const existing = await redeem(await assertionFor('700000000000009500'), ip)
+		expect(existing.status).toBe(200)
 	})
 })
 

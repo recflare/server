@@ -428,9 +428,8 @@ const app = new Hono<App>()
 
 	/**
 	 * Redeem a Discord authorization code from the SIGN-IN consent (`/login/discord`), prove
-	 * who the Discord user is, and ask `auth` for a session on the account linked to them.
-	 * When there is none, `auth` refuses: accounts are created by the game client, never by
-	 * signing in here.
+	 * who the Discord user is, and ask `auth` for a session on the account linked to them —
+	 * or, when there is none, for a brand-new account linked to them.
 	 *
 	 * The browser sends ONLY the code, as it does for the claim, and for the same reason: the
 	 * exchange needs the client secret. What is different is what comes after. The claim acts
@@ -439,10 +438,12 @@ const app = new Hono<App>()
 	 * signed into an ASSERTION with the shared JWT_SECRET and posted to `auth`'s
 	 * `identity_assertion` grant, which resolves it through the link table exactly as
 	 * `cached_login` resolves a Steam ticket, and answers the ordinary token body. Resolving
-	 * the account stays `auth`'s: www never picks an account id.
+	 * the account — and minting one — stays `auth`'s: www never picks an account id.
 	 *
-	 * Posted over the service binding with the browser's real IP forwarded, like signup. The
-	 * token response is relayed verbatim.
+	 * Posted over the service binding with the browser's real IP forwarded, like signup, so
+	 * the per-IP cap on the sign-up path counts the browser and not Cloudflare. The token
+	 * response is relayed verbatim; `created: true` on it is the SPA's cue to say an account
+	 * was just made and that setting a password is what makes it usable in the game.
 	 */
 	.post('/api/login/discord', async (c) => {
 		const config = await discordConfig(c.env)
