@@ -3676,6 +3676,79 @@ async function settleInventionPurchase(
 
 // strict: false so trailing-slash routes (e.g. `/gifts/consume/`, which the client
 // posts with a trailing slash) match either form. Mirrors the `api` worker.
+/**
+ * `POST /api/avatar/v2/gifts/generate` and its v3 twin — the quest podium's gift. The 2026 client's
+ * current LocalRequestGiftPackage posts v3 (same `GiftContext`/`Message` form, same GiftPackage
+ * answer); v2 is the older overload. See the route for what it grants.
+ */
+const generateGift = async (c: Context<App>) => {
+	const id = await authedId(c)
+	if (id === null) return unauthorized(c)
+	const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+	const rawContext = typeof body.GiftContext === 'string' ? body.GiftContext.trim() : ''
+	const contextNumber = /^-?\d+$/.test(rawContext)
+		? Number.parseInt(rawContext, 10)
+		: (QUEST_RANK_CONTEXT_IDS[rawContext] ?? 0)
+	const message = typeof body.Message === 'string' ? body.Message : ''
+	const xp = typeof body.Xp === 'string' ? Number.parseInt(body.Xp, 10) || 0 : 0
+
+	const questKey = QUEST_RANK_BY_CONTEXT.get(contextNumber)
+	if (questKey !== undefined) {
+		const reward = await pickPodiumReward(c.env.DB, id, questKey)
+		const claimed =
+			reward === null
+				? null
+				: await claimReward(c.env.DB, id, PODIUM_REWARD_TYPE, String(contextNumber))
+		if (reward !== null && claimed !== null) {
+			const itemKey = reward.AvatarItemDesc || reward.EquipmentModificationGuid
+			const drop = toQuestRewardDrop(
+				reward,
+				itemKey ? await getCatalogItem(c.env.DB, itemKey) : null,
+				0
+			)
+			const granted = await grantGiftDrop(c, id, drop, message)
+			logger.info('quest podium reward granted', {
+				accountId: id,
+				quest: questKey,
+				giftId: granted.id,
+				avatarItemDesc: granted.drop.AvatarItemDesc,
+				equipmentModificationGuid: granted.drop.EquipmentModificationGuid,
+			})
+			return c.json(giftPackagePayload(granted, message, COACH_ACCOUNT_ID, contextNumber))
+		}
+		logger.info('quest podium paid tokens', {
+			accountId: id,
+			quest: questKey,
+			reason: reward === null ? 'owns every reward' : 'cooldown',
+		})
+	}
+
+	const currency =
+		GENERATED_GIFT_TOKEN_AMOUNTS[Math.floor(Math.random() * GENERATED_GIFT_TOKEN_AMOUNTS.length)] ??
+		10
+	return c.json({
+		Id: 0,
+		FromPlayerId: COACH_ACCOUNT_ID,
+		ConsumableItemDesc: '',
+		AvatarItemDesc: '',
+		FriendlyName: '',
+		// A token box holds no avatar item: null, or the client goes looking for type 0.
+		AvatarItemType: null,
+		EquipmentPrefabName: '',
+		EquipmentModificationGuid: '',
+		CurrencyType: CurrencyType.RecCenterTokens,
+		Currency: currency,
+		Xp: xp,
+		Level: 0,
+		Platform: -1,
+		PlatformsToSpawnOn: -1,
+		BalanceType: 0,
+		GiftContext: contextNumber,
+		GiftRarity: 20,
+		Message: message,
+	})
+}
+
 const app = new Hono<App>({ strict: false })
 	.use(
 		'*',
@@ -8953,74 +9026,27 @@ const app = new Hono<App>({ strict: false })
 				401: UNAUTHORIZED_RESPONSE,
 			},
 		}),
-		async (c) => {
-			const id = await authedId(c)
-			if (id === null) return unauthorized(c)
-			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
-			const rawContext = typeof body.GiftContext === 'string' ? body.GiftContext.trim() : ''
-			const contextNumber = /^-?\d+$/.test(rawContext)
-				? Number.parseInt(rawContext, 10)
-				: (QUEST_RANK_CONTEXT_IDS[rawContext] ?? 0)
-			const message = typeof body.Message === 'string' ? body.Message : ''
-			const xp = typeof body.Xp === 'string' ? Number.parseInt(body.Xp, 10) || 0 : 0
-
-			const questKey = QUEST_RANK_BY_CONTEXT.get(contextNumber)
-			if (questKey !== undefined) {
-				const reward = await pickPodiumReward(c.env.DB, id, questKey)
-				const claimed =
-					reward === null
-						? null
-						: await claimReward(c.env.DB, id, PODIUM_REWARD_TYPE, String(contextNumber))
-				if (reward !== null && claimed !== null) {
-					const itemKey = reward.AvatarItemDesc || reward.EquipmentModificationGuid
-					const drop = toQuestRewardDrop(
-						reward,
-						itemKey ? await getCatalogItem(c.env.DB, itemKey) : null,
-						0
-					)
-					const granted = await grantGiftDrop(c, id, drop, message)
-					logger.info('quest podium reward granted', {
-						accountId: id,
-						quest: questKey,
-						giftId: granted.id,
-						avatarItemDesc: granted.drop.AvatarItemDesc,
-						equipmentModificationGuid: granted.drop.EquipmentModificationGuid,
-					})
-					return c.json(giftPackagePayload(granted, message, COACH_ACCOUNT_ID, contextNumber))
-				}
-				logger.info('quest podium paid tokens', {
-					accountId: id,
-					quest: questKey,
-					reason: reward === null ? 'owns every reward' : 'cooldown',
-				})
-			}
-
-			const currency =
-				GENERATED_GIFT_TOKEN_AMOUNTS[
-					Math.floor(Math.random() * GENERATED_GIFT_TOKEN_AMOUNTS.length)
-				] ?? 10
-			return c.json({
-				Id: 0,
-				FromPlayerId: COACH_ACCOUNT_ID,
-				ConsumableItemDesc: '',
-				AvatarItemDesc: '',
-				FriendlyName: '',
-				// A token box holds no avatar item: null, or the client goes looking for type 0.
-				AvatarItemType: null,
-				EquipmentPrefabName: '',
-				EquipmentModificationGuid: '',
-				CurrencyType: CurrencyType.RecCenterTokens,
-				Currency: currency,
-				Xp: xp,
-				Level: 0,
-				Platform: -1,
-				PlatformsToSpawnOn: -1,
-				BalanceType: 0,
-				GiftContext: contextNumber,
-				GiftRarity: 20,
-				Message: message,
-			})
-		}
+		generateGift
+	)
+	.post(
+		'/api/avatar/v3/gifts/generate',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Generate an earned gift (quest podium)',
+			description: [
+				'A quest rank `GiftContext` (`Quest_Goblin_S`/4003, `Quest_Pirate1_X`/4104, …) grants one',
+				'of that rank’s own cosmetics the caller doesn’t own — falling back to the lower ranks’',
+				'items — in a stored box, at most once per rank per hour. Any other context, or none left',
+				'to give, answers an unstored token gift (`Id` 0). Forwarded from the `api` worker.',
+			].join(' '),
+			security: AUTHED,
+			requestBody: form(GenerateGiftRequest, 'Where the gift was earned'),
+			responses: {
+				200: json(GeneratedGift, 'The gift, as the client’s GiftPackage'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		generateGift
 	)
 
 	// The caller's room keys: every key they hold (`room_key_player`), across all rooms.

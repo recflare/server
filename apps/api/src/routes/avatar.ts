@@ -440,6 +440,31 @@ async function visibleInventions(c: Context<App>, ids: number[]): Promise<Listed
 // gift-box consume live in the `econ` worker, which the client calls on the econ host
 // — not here. Only the gift `generate` action remains on this worker.
 export const avatarRoutes = new Hono<App>({ strict: false })
+	// v3 is what the 2026 client's LocalRequestGiftPackage (the quest podium) posts; same form and
+	// answer as v2. Both are granted by `econ`.
+	.post(
+		'/api/avatar/v3/gifts/generate',
+		describeRoute({
+			tags: ['Avatar'],
+			summary: 'Generate a gift box (v3)',
+			description:
+				'The quest podium’s gift — v2’s form and answer. Forwarded to the `econ` worker (the ' +
+				'ECON binding); without the binding it is a 404, as before.',
+			security: AUTHED,
+			requestBody: form(GenerateGiftRequest, 'Where the gift was earned'),
+			responses: {
+				200: json(GeneratedGift, 'The generated gift'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			if (!c.env.ECON) return c.notFound()
+			const forwarded = await c.env.ECON.fetch(c.req.raw)
+			return new Response(forwarded.body, forwarded)
+		}
+	)
 	.post(
 		'/api/avatar/v2/gifts/generate',
 		describeRoute({

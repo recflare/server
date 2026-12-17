@@ -10109,6 +10109,7 @@ describe('econ endpoints', () => {
 			'POST /api/avatar/v1/lockeditems/bulk',
 			'POST /api/avatar/v2/gifts/consume',
 			'POST /api/avatar/v2/gifts/generate',
+			'POST /api/avatar/v3/gifts/generate',
 			'POST /api/avatar/v2/set',
 			'POST /api/avatar/v3/saved/set',
 			'POST /api/avatar/v4/saved/set',
