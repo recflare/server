@@ -98,6 +98,31 @@ describe('cdn endpoints', () => {
 		}
 	)
 
+	// The custom dorm template's saved scene ships in static/room-templates/, so a fresh
+	// deployment serves it at the DataBlob the rooms migration names — unless R2 has its own.
+	test('GET /room/templates/:name falls back to the bundled template save', async () => {
+		const bundled = await exports.default.fetch(
+			`${ORIGIN}/room/templates/customdormroomtemplate.room`
+		)
+		expect(bundled.status).toBe(200)
+		expect(bundled.headers.get('content-type')).toBe('application/octet-stream')
+		const bytes = new Uint8Array(await bundled.arrayBuffer())
+		// A PersistedRoomData blob: field 1 (varint 38) then the persistence views.
+		expect([...bytes.slice(0, 2)]).toEqual([0x08, 0x26])
+
+		await env.CDN_ASSETS.put('room/templates/customdormroomtemplate.room', new Uint8Array([9, 9]))
+		const fromR2 = await exports.default.fetch(
+			`${ORIGIN}/room/templates/customdormroomtemplate.room`
+		)
+		expect([...new Uint8Array(await fromR2.arrayBuffer())]).toEqual([9, 9])
+		await env.CDN_ASSETS.delete('room/templates/customdormroomtemplate.room')
+
+		expect((await exports.default.fetch(`${ORIGIN}/room/templates/nothing-here.room`)).status).toBe(
+			404
+		)
+		expect((await exports.default.fetch(`${ORIGIN}/room/not-a-template.room`)).status).toBe(404)
+	})
+
 	// Not everything in the directory is JSON: a config may be an opaque blob named by
 	// GUID, which is served as-is under its own name.
 	test('GET /config/:name serves an extension-less binary config', async () => {
