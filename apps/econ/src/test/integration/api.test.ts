@@ -9347,6 +9347,21 @@ describe('econ endpoints', () => {
 		expect(next.AvatarItemDesc).not.toBe(xOnly[0])
 		expect(descs('Quest_Pirate1_S')).toContain(next.AvatarItemDesc)
 
+		// Crescendo of the Blood Moon (reconstructed tables): S pays a Midnight/Amber piece, SS
+		// (posted by name) a piece of the Dracula set.
+		const sCrescendo = [...descs('Quest_Dracula1_S')].filter(
+			(d) => !descs('Quest_Dracula1_A').has(d)
+		)
+		expect(sCrescendo).toHaveLength(3)
+		const crescendoS = await generate('93', '4203')
+		expect(crescendoS).toMatchObject({ GiftContext: 4203 })
+		expect(sCrescendo).toContain(crescendoS.AvatarItemDesc)
+		const dracula = [...descs('Quest_Dracula1_SS')].filter((d) => !descs('Quest_Dracula1_S').has(d))
+		expect(dracula).toHaveLength(3)
+		const crescendoSS = await generate('93', 'Quest_Dracula1_SS', 'SS Rank!')
+		expect(crescendoSS).toMatchObject({ GiftContext: 4206 })
+		expect(dracula).toContain(crescendoSS.AvatarItemDesc)
+
 		// A context that isn't a quest rank keeps the token gift.
 		expect(await generate('91', '50', 'Level up')).toMatchObject({ Id: 0, AvatarItemDesc: '' })
 	})

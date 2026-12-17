@@ -3176,12 +3176,14 @@ async function offerRewardSelection(
 const isQuestRankContext = (giftContext: string) => giftContext.startsWith('Quest_')
 
 /** A quest's ranks, lowest first: each rank's table in `quest-rewards.json` is the one below plus its own items. */
-const QUEST_RANK_ORDER = ['C', 'B', 'A', 'S', 'X'] as const
+const QUEST_RANK_ORDER = ['C', 'B', 'A', 'S', 'SS', 'X'] as const
 
 /**
  * The client's `GiftContext` numbers for the quest ranks that have a reward table, by the
  * table's key — what the podium request posts as `GiftContext`. From the client's GiftContext
- * enum (Dracula has numbers but no table, so no entry).
+ * enum. Crescendo of the Blood Moon's (Quest_Dracula1_*) tables are a reconstruction — the
+ * Vampire Hunter colour per rank and the Dracula set at SS, as the MIT-licensed Radicade server's
+ * reward pools have them — since no original table survived.
  */
 const QUEST_RANK_CONTEXT_IDS: Record<string, number> = {
 	Quest_Goblin_A: 4000,
@@ -3201,6 +3203,11 @@ const QUEST_RANK_CONTEXT_IDS: Record<string, number> = {
 	Quest_SciFi_B: 4501,
 	Quest_SciFi_C: 4502,
 	Quest_SciFi_S: 4503,
+	Quest_Dracula1_A: 4200,
+	Quest_Dracula1_B: 4201,
+	Quest_Dracula1_C: 4202,
+	Quest_Dracula1_S: 4203,
+	Quest_Dracula1_SS: 4206,
 }
 
 /** {@link QUEST_RANK_CONTEXT_IDS} the other way round: context number → table key. */
@@ -3221,7 +3228,7 @@ const PODIUM_REWARD_TYPE = '$podium'
  */
 function questRankRows(key: string): { own: QuestReward[]; lower: QuestReward[] } {
 	const rows = QUEST_REWARDS[key] ?? []
-	const match = /^(.*)_([A-Z])$/.exec(key)
+	const match = /^(.*)_([A-Z]+)$/.exec(key)
 	const rankIndex = match
 		? QUEST_RANK_ORDER.indexOf(match[2] as (typeof QUEST_RANK_ORDER)[number])
 		: -1
