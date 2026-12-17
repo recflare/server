@@ -223,6 +223,9 @@ function toAccountDto(account: Account) {
 	}
 }
 
+/** An ISO 8601 date, with or without a time; a time must say its offset. */
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/
+
 /**
  * Project a stored account into the private self DTO (the /account/me shape) —
  * the public DTO plus owner-only fields. `juniorState`/`parentAccountId` are
@@ -1258,6 +1261,10 @@ const app = new Hono<App>()
 		(c) => c.json(nameGenOptions())
 	)
 
+	// The client posts `ToUniversalTime().ToString("o", InvariantCulture)` whatever its locale
+	// (`2000-12-17T05:00:00.0000000Z`), so only ISO 8601 is read. `Date.parse` alone would also
+	// take `05/04/2001` and guess which half is the month.
+	//
 	// The birthday entered in account creation. Ends the placeholder ("fake junior")
 	// birthday, so the account stops reporting `isFakeJuniorBirthday`.
 	.put(
@@ -1266,8 +1273,8 @@ const app = new Hono<App>()
 			tags: ['Self'],
 			summary: 'Set birthday',
 			description: [
-				'Form field `birthday`, a date the client formats from a DateTime. Stored, and the',
-				'account stops reporting `isFakeJuniorBirthday`. A value that does not parse is 400.',
+				'Form field `birthday`, ISO 8601 (the client posts UTC, `2000-12-17T05:00:00.0000000Z`).',
+				'Stored, and the account stops reporting `isFakeJuniorBirthday`. Anything else is 400.',
 			].join(' '),
 			security: AUTHED,
 			responses: {
@@ -1281,7 +1288,7 @@ const app = new Hono<App>()
 			if (id === null) return unauthorized(c)
 			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
 			const raw = typeof body.birthday === 'string' ? body.birthday.trim() : ''
-			const parsed = raw === '' ? Number.NaN : Date.parse(raw)
+			const parsed = ISO_DATE.test(raw) ? Date.parse(raw) : Number.NaN
 			if (Number.isNaN(parsed)) return c.body(null, 400)
 			const account = await updateAccount(c.env.DB, id, {
 				birthday: new Date(parsed).toISOString(),

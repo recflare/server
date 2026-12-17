@@ -24,6 +24,7 @@ import {
 	getPasswordHash,
 	getRoomById,
 	getRoomByName,
+	hasGameOnboarding,
 	hashPassword,
 	isRolloutGameVersion,
 	isSupportedGameVersion,
@@ -347,11 +348,14 @@ const ORIENTATION_INSTANCE_ID = -2
  * NAME, starting in its `LandingZone` subroom, and loads it offline as instance -3. When
  * the room exists, new players are seeded there instead: a seed pointing at the solo
  * Orientation room (-2) arrives while the client is joining -3, the two joins collide
- * ("data desync"), and the client logs out and falls back to the dorm.
+ * ("data desync"), and the client logs out and falls back to the dorm. Older builds load
+ * the solo room as -2, so they keep that seed.
  */
 const SOCIAL_ORIENTATION_ROOM_NAME = 'SocialOrientation'
 const SOCIAL_ORIENTATION_SUBROOM_NAME = 'LandingZone'
 const SOCIAL_ORIENTATION_INSTANCE_ID = -3
+/** The account that owns the stock rooms; a player's room of the same name is not ours. */
+const STOCK_ROOM_OWNER_ID = 1
 
 /**
  * Seed a freshly created account's match presence to the Orientation room. The
@@ -364,11 +368,15 @@ const SOCIAL_ORIENTATION_INSTANCE_ID = -3
 async function placeNewPlayerInOrientation(
 	env: App['Bindings'],
 	accountId: number,
-	deviceClass: number
+	deviceClass: number,
+	version?: string
 ): Promise<void> {
 	// getRoomById/getRoomByName hydrate the room's SubRooms from the subroom table (they no
 	// longer live in the room blob), so the scene resolves the same way match does.
-	const social = await getRoomByName(env.DB, SOCIAL_ORIENTATION_ROOM_NAME)
+	const named = hasGameOnboarding(version)
+		? await getRoomByName(env.DB, SOCIAL_ORIENTATION_ROOM_NAME)
+		: null
+	const social = named?.CreatorAccountId === STOCK_ROOM_OWNER_ID ? named : null
 	const room = social ?? (await getRoomById(env.DB, ORIENTATION_ROOM_ID))
 	if (!room) return
 	const roomId = typeof room.RoomId === 'number' ? room.RoomId : ORIENTATION_ROOM_ID
@@ -1823,8 +1831,9 @@ const app = new Hono<App>()
 					lastLoginIp: clientIp || undefined,
 					// A fresh game account starts on a placeholder birthday; reporting that is
 					// what sends the client through its "Welcome to Rec Room" account-creation
-					// flow. Cleared when the player enters their birthday there.
-					fakeJuniorBirthday: true,
+					// flow. Cleared when the player enters their birthday there. Only on the build
+					// that has the flow: another would never clear it.
+					fakeJuniorBirthday: hasGameOnboarding(version) ? true : undefined,
 				})
 				accountId = String(account.accountId)
 				if (verifiedPlatformId !== null) {
@@ -1841,7 +1850,7 @@ const app = new Hono<App>()
 					await setPasswordHash(c.env.DB, account.accountId, await hashPassword(password))
 				}
 				// Place the new player in Orientation (they don't explicitly matchmake into it).
-				await placeNewPlayerInOrientation(c.env, account.accountId, deviceClass)
+				await placeNewPlayerInOrientation(c.env, account.accountId, deviceClass, version)
 			} else if (grantType === 'refresh_token') {
 				const presented = typeof body.refresh_token === 'string' ? body.refresh_token : ''
 				const refreshed = presented ? await consumeRefreshToken(c.env.DB, presented) : null

@@ -777,15 +777,19 @@ describe('auth-gated endpoints', () => {
 		expect(mark.status).toBe(200)
 		expect((await me()).isFakeJuniorBirthday).toBe(true)
 
-		const bad = await exports.default.fetch(`${ORIGIN}/account/me/birthday`, {
-			...form({ birthday: 'not a date' }),
-			headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
-		})
-		expect(bad.status).toBe(400)
+		// Slashed dates are refused too: which half is the month depends on the locale.
+		for (const birthday of ['', 'not a date', '17/12/2000', '05/04/2001', '2001-13-45']) {
+			const bad = await exports.default.fetch(`${ORIGIN}/account/me/birthday`, {
+				...form({ birthday }),
+				headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
+			})
+			expect(bad.status, birthday).toBe(400)
+		}
 		expect((await me()).isFakeJuniorBirthday).toBe(true)
 
+		// The client's own format: .NET's round-trip "o", seven fraction digits, in UTC.
 		const set = await exports.default.fetch(`${ORIGIN}/account/me/birthday`, {
-			...form({ birthday: '2001-05-04T00:00:00Z' }),
+			...form({ birthday: '2001-05-04T00:00:00.0000000Z' }),
 			headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
 		})
 		expect(set.status).toBe(200)
