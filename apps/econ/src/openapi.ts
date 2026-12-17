@@ -1832,7 +1832,7 @@ export const GameRewardRequest = z.object({
 		.string()
 		.optional()
 		.describe(
-			'The activity it came from, e.g. `Soccer` — part of the cooldown key. A key of `quest-rewards.json` (`Dodgeball`, `Quest_Goblin_S`, …) also picks the prize from that activity’s table'
+			'The activity it came from, e.g. `Soccer` — part of the cooldown key. A key of `quest-rewards.json` (`Dodgeball`, `Paintball_River`, …) also picks the items offered; a quest’s (`Quest_Goblin_S`) come from its podium instead'
 		),
 })
 

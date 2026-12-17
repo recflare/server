@@ -223,7 +223,7 @@ import {
 	WishlistItemList,
 	WishlistItemRequest,
 } from './openapi'
-import { claimAllowance, claimReward, DAILY_REWARD_COOLDOWN_MS } from './reward-db'
+import { claimAllowance, claimReward, DAILY_REWARD_COOLDOWN_MS, releaseReward } from './reward-db'
 import {
 	createRewardSelection,
 	listRewardSelections,
@@ -2765,6 +2765,15 @@ const PLUS_GAME_REWARD_TOKEN_MULTIPLIER = 2
 const TOKEN_REWARD_TYPES = new Set(['PostGameActivity', 'PostQuestActivity'])
 
 /**
+ * The most activity "pick one of three" selections a player is offered in one rolling 24h
+ * window: the same five claims {@link GAME_REWARD_DAILY_TOKEN_CAP} pays, whatever the type or
+ * activity. The client names both, so the hourly cooldown alone would let it ask for every
+ * activity's items in turn. FirstActivityOfDay's is on top, its claim being once a day. The
+ * running count is the player's `$selections` row in `reward_status` (`claimAllowance`).
+ */
+const GAME_REWARD_DAILY_SELECTION_CAP = 5
+
+/**
  * The once-a-day bonus. Its claim is per PLAYER — keyed on the empty context whatever
  * activity asked — on a 24h cooldown, and it pays {@link GAME_REWARD_TOKENS} outside the
  * daily cap: the claim itself is what limits it, so it needs no allowance row.
@@ -2851,36 +2860,17 @@ interface QuestReward {
 const QUEST_REWARDS: Record<string, QuestReward[]> = questRewards
 
 /**
- * The reward an activity pays, when `giftContext` names an entry in `quest-rewards.json`:
- * one row drawn at random from that key's list, among the rows the player DOESN'T ALREADY
- * OWN — the table is "what this activity can give you", and handing over a duplicate gives
- * nothing (the inventory is a set). A currency row is never "owned", so it always stays in
- * the pool.
- *
- * Null for a context the table doesn't know (or one whose every reward the player already
- * has), which the caller pays as the plain XP box — the cooldown key is the same string
- * either way, so an unknown or exhausted context is still rate-limited.
+ * The currency an activity pays outright (Laser Tag's tickets), when `giftContext` names an
+ * entry in `quest-rewards.json` with such a row. ITEM rows are never paid here: they are only
+ * offered as a selection ({@link buildRewardSelection}), so a claim past the selection cap
+ * can't hand one over instead. Null is paid as the plain XP box.
  */
-async function pickQuestReward(
-	db: D1Database,
-	accountId: number,
-	giftContext: string
-): Promise<QuestReward | null> {
+function pickCurrencyReward(giftContext: string): QuestReward | null {
 	if (!Object.hasOwn(QUEST_REWARDS, giftContext) || isQuestRankContext(giftContext)) return null
-	const rows = QUEST_REWARDS[giftContext] ?? []
-	if (rows.length === 0) return null
-	const ownedItems = new Set((await getInventory(db, accountId)).map((i) => i.AvatarItemDesc))
-	const ownedGuids = new Set((await getEquipment(db, accountId)).map((e) => e.ModificationGuid))
-	const pool = rows.filter(
-		(r) =>
-			!(r.AvatarItemDesc !== '' && ownedItems.has(r.AvatarItemDesc)) &&
-			!(r.EquipmentModificationGuid !== '' && ownedGuids.has(r.EquipmentModificationGuid))
+	const rows = (QUEST_REWARDS[giftContext] ?? []).filter(
+		(r) => r.AvatarItemDesc === '' && r.EquipmentModificationGuid === ''
 	)
-	if (pool.length === 0) {
-		logger.info('quest rewards exhausted for player', { accountId, giftContext })
-		return null
-	}
-	return pool[Math.floor(Math.random() * pool.length)] ?? null
+	return rows[Math.floor(Math.random() * rows.length)] ?? null
 }
 
 /**
@@ -2916,7 +2906,7 @@ function toQuestRewardDrop(
 
 /**
  * The client's `Rewards.RewardType`, by the name it posts as `rewardType`. A selection carries
- * the number; a name the enum doesn't know falls back to PostGameActivity.
+ * the number; `request` pays nothing for a name the enum doesn't have.
  */
 const REWARD_TYPE_IDS: Record<string, number> = {
 	FirstActivityOfDay: 0,
@@ -2941,11 +2931,8 @@ const DAILY_SELECTION_RARITIES: ReadonlyArray<readonly [rarity: number, weight: 
 /** The rarity of a Rec Room Plus member's extra third option (`Subscriber_GiftDrop3`). */
 const SUBSCRIBER_SELECTION_RARITY = 50
 
-/** The rarity a quest's options are padded at when its own table has none to say. */
-const DEFAULT_QUEST_SELECTION_RARITY = 30
-
 /**
- * A `GiftDropId` for an option that has none of its own (a padding roll or token payout), or
+ * A `GiftDropId` for an option that has none of its own, or
  * whose own id another option in the same selection already uses. Far above any catalog id.
  */
 const SYNTHETIC_GIFT_DROP_ID_BASE = 2_000_000_000
@@ -2982,7 +2969,7 @@ function pickWeightedRarity(weights: ReadonlyArray<readonly [number, number]>): 
 		roll -= weight
 		if (roll < 0) return rarity
 	}
-	return weights[weights.length - 1]?.[0] ?? DEFAULT_QUEST_SELECTION_RARITY
+	return weights[weights.length - 1]?.[0] ?? 10
 }
 
 /** Shuffle a copy (Fisher–Yates). */
@@ -2996,8 +2983,8 @@ function shuffled<T>(items: readonly T[]): T[] {
 }
 
 /**
- * Rolls avatar items for a selection's options: each one the player doesn't own and that no
- * other option already holds, so three options are three different things. Like a level-up
+ * Rolls avatar items for a selection's options: each one not `excluded` (owned, or on offer in
+ * another open selection) and that no other option already holds, so three options are three different things. Like a level-up
  * prize it is clothing only (`avatarItemsOnly`), never an equipment skin. A tier with nothing
  * left steps DOWN a tier, then up, so a player who owns every 3-star item still gets an option.
  */
@@ -3006,13 +2993,8 @@ class SelectionRoller {
 
 	constructor(
 		private readonly catalog: StoreItem[],
-		private readonly owned: Set<string>
+		private readonly excluded: ReadonlySet<string>
 	) {}
-
-	/** Mark an item as already offered (a quest-table option), so no roll repeats it. */
-	take(avatarItemDesc: string): void {
-		if (avatarItemDesc !== '') this.taken.add(avatarItemDesc)
-	}
 
 	roll(rarity: number): StoreGiftDrop | null {
 		const tiers = [10, 20, 30, 50]
@@ -3025,11 +3007,13 @@ class SelectionRoller {
 			const pool = this.catalog.filter(({ GiftDrop: drop }) => {
 				if (drop.IsQuery === true || drop.Rarity !== tier) return false
 				const key = drop.AvatarItemDesc
-				return typeof key === 'string' && key !== '' && !this.owned.has(key) && !this.taken.has(key)
+				return (
+					typeof key === 'string' && key !== '' && !this.excluded.has(key) && !this.taken.has(key)
+				)
 			})
 			const drop = pool[Math.floor(Math.random() * pool.length)]?.GiftDrop
 			if (drop) {
-				this.take(drop.AvatarItemDesc)
+				this.taken.add(drop.AvatarItemDesc)
 				return drop
 			}
 		}
@@ -3054,20 +3038,62 @@ function finishSelectionOptions(options: Array<StoreGiftDrop | null>): Array<Sto
 	})
 }
 
+/** Whether the player already has the item a drop carries. A currency drop is never owned. */
+async function ownsDrop(db: D1Database, accountId: number, drop: StoreGiftDrop): Promise<boolean> {
+	if (drop.AvatarItemDesc) {
+		const items = await getInventory(db, accountId)
+		return items.some((i) => i.AvatarItemDesc === drop.AvatarItemDesc)
+	}
+	if (drop.EquipmentModificationGuid) {
+		const equipment = await getEquipment(db, accountId)
+		return equipment.some((e) => e.ModificationGuid === drop.EquipmentModificationGuid)
+	}
+	return false
+}
+
+/**
+ * Every item no new option may be, by avatar item desc or equipment guid: what the player owns,
+ * and what their other open selections already offer.
+ */
+async function selectionExclusions(db: D1Database, accountId: number): Promise<Set<string>> {
+	const [inventory, equipment, open] = await Promise.all([
+		getInventory(db, accountId),
+		getEquipment(db, accountId),
+		listRewardSelections<RewardSelectionData>(db, accountId),
+	])
+	const excluded = new Set([
+		...inventory.map((i) => i.AvatarItemDesc),
+		...equipment.map((e) => e.ModificationGuid),
+	])
+	for (const { data } of open) {
+		for (const option of [
+			data.GiftDrop1,
+			data.GiftDrop2,
+			data.GiftDrop3,
+			data.Subscriber_GiftDrop3,
+		]) {
+			const key = option?.AvatarItemDesc || option?.EquipmentModificationGuid
+			if (key) excluded.add(key)
+		}
+	}
+	return excluded
+}
+
 /**
  * Build the "pick one of three" a claimed game reward offers, or null when this claim offers
- * none (and is paid the old way):
+ * none:
  *
- * - **FirstActivityOfDay** — three avatar items the player doesn't own, rolled from the
- *   catalog at {@link DAILY_SELECTION_RARITIES}.
- * - **A quest/activity in `quest-rewards.json` with items** (`Quest_Goblin_S`, `Dodgeball`, …) —
- *   up to three of that activity's items the player lacks, padded with catalog rolls at the
- *   table's rarity when fewer are left. A table of currency rows only (Laser Tag's tickets)
- *   offers no selection; its payout stays direct.
+ * - **FirstActivityOfDay** — three avatar items rolled from the catalog at
+ *   {@link DAILY_SELECTION_RARITIES}. A Rec Room Plus member also gets `Subscriber_GiftDrop3`,
+ *   a 5-star roll: here only, so it is one a day.
+ * - **An activity in `quest-rewards.json` with items** (`Dodgeball`, `Paintball_River`, …) — up
+ *   to three of that activity's own items. Never topped up from the catalog: with fewer than
+ *   three left the other slots are null, which the client draws as option 1 again. A table of
+ *   currency rows only (Laser Tag's tickets) offers no selection; its payout stays direct.
  * - **Anything else** — no selection (the plain XP box, as before).
  *
- * A Rec Room Plus member also gets `Subscriber_GiftDrop3`: a 5-star roll. Null (no selection)
- * when nothing at all could be rolled — a player who owns the whole catalog.
+ * No option is an item the player owns or is already being offered in another open selection.
+ * Null when that leaves nothing.
  */
 async function buildRewardSelection(
 	c: Context<App>,
@@ -3078,57 +3104,49 @@ async function buildRewardSelection(
 	subscriber: boolean
 ): Promise<RewardSelectionData | null> {
 	const daily = rewardType === FIRST_ACTIVITY_OF_DAY
-	// A quest's item comes from its podium (see isQuestRankContext), never as a pick.
-	if (!daily && isQuestRankContext(giftContext)) return null
-	const questRows = Object.hasOwn(QUEST_REWARDS, giftContext)
-		? (QUEST_REWARDS[giftContext] ?? [])
-		: []
-	const itemRows = questRows.filter(
-		(r) => r.AvatarItemDesc !== '' || r.EquipmentModificationGuid !== ''
-	)
-	if (!daily && itemRows.length === 0) return null
-
-	const [catalog, inventory, equipment] = await Promise.all([
-		loadRollCatalog(c),
-		getInventory(c.env.DB, accountId),
-		getEquipment(c.env.DB, accountId),
-	])
-	const ownedItems = new Set(inventory.map((i) => i.AvatarItemDesc))
-	const ownedGuids = new Set(equipment.map((e) => e.ModificationGuid))
-	const roller = new SelectionRoller(catalog, ownedItems)
-
-	const options: Array<StoreGiftDrop | null> = []
+	const options: StoreGiftDrop[] = []
 	let context = GIFT_CONTEXT_GAME_REWARDS
-	let padRarity = DEFAULT_QUEST_SELECTION_RARITY
-	if (!daily) {
-		const unowned = itemRows.filter(
-			(r) =>
-				!(r.AvatarItemDesc !== '' && ownedItems.has(r.AvatarItemDesc)) &&
-				!(r.EquipmentModificationGuid !== '' && ownedGuids.has(r.EquipmentModificationGuid))
-		)
-		// The activity's own context on the selection, so its boxes read as that quest's.
+	let subscriberDrop: StoreGiftDrop | null = null
+	if (daily) {
+		const [catalog, excluded] = await Promise.all([
+			loadRollCatalog(c),
+			selectionExclusions(c.env.DB, accountId),
+		])
+		const roller = new SelectionRoller(catalog, excluded)
+		while (options.length < 3) {
+			const drop = roller.roll(pickWeightedRarity(DAILY_SELECTION_RARITIES))
+			if (drop === null) break
+			options.push(drop)
+		}
+		if (subscriber) subscriberDrop = roller.roll(SUBSCRIBER_SELECTION_RARITY)
+	} else {
+		// Only the two asks that follow an activity. A quest's item comes from its podium (see
+		// isQuestRankContext), never as a pick.
+		if (!TOKEN_REWARD_TYPES.has(rewardType) || isQuestRankContext(giftContext)) return null
+		const rows = Object.hasOwn(QUEST_REWARDS, giftContext) ? (QUEST_REWARDS[giftContext] ?? []) : []
+		const itemKey = (r: QuestReward) => r.AvatarItemDesc || r.EquipmentModificationGuid
+		const itemRows = rows.filter((r) => itemKey(r) !== '')
+		if (itemRows.length === 0) return null
+		const excluded = await selectionExclusions(c.env.DB, accountId)
+		// The activity's own context on the selection, so its boxes read as that activity's.
 		context = itemRows[0]?.Context ?? GIFT_CONTEXT_GAME_REWARDS
-		padRarity = itemRows[0]?.GiftRarity || DEFAULT_QUEST_SELECTION_RARITY
-		for (const row of shuffled(unowned).slice(0, 3)) {
-			const key = row.AvatarItemDesc || row.EquipmentModificationGuid
-			const catalogRow = key ? await getCatalogItem(c.env.DB, key) : null
-			roller.take(row.AvatarItemDesc)
+		for (const row of shuffled(itemRows.filter((r) => !excluded.has(itemKey(r)))).slice(0, 3)) {
+			const catalogRow = await getCatalogItem(c.env.DB, itemKey(row))
 			options.push({ ...toQuestRewardDrop(row, catalogRow, 0), GiftDropId: row.Id })
 		}
 	}
-	while (options.length < 3) {
-		const rarity = daily ? pickWeightedRarity(DAILY_SELECTION_RARITIES) : padRarity
-		const drop = roller.roll(rarity)
-		if (drop === null) break
-		options.push(drop)
-	}
 	if (options.length === 0) return null
-	const subscriberDrop = subscriber ? roller.roll(SUBSCRIBER_SELECTION_RARITY) : null
 
+	// Padded to three first, so the Plus option is always the fourth and never a normal slot.
 	const [GiftDrop1 = null, GiftDrop2 = null, GiftDrop3 = null, Subscriber_GiftDrop3 = null] =
-		finishSelectionOptions([...options, subscriberDrop])
+		finishSelectionOptions([
+			options[0] ?? null,
+			options[1] ?? null,
+			options[2] ?? null,
+			subscriberDrop,
+		])
 	return {
-		RewardType: REWARD_TYPE_IDS[rewardType] ?? REWARD_TYPE_IDS.PostGameActivity ?? 2,
+		RewardType: REWARD_TYPE_IDS[rewardType] ?? 2,
 		Message: message,
 		GiftContext: context,
 		GiftDrop1,
@@ -3712,10 +3730,11 @@ const generateGift = async (c: Context<App>) => {
 	const questKey = QUEST_RANK_BY_CONTEXT.get(contextNumber)
 	if (questKey !== undefined) {
 		const reward = await pickPodiumReward(c.env.DB, id, questKey)
+		const claimedAt = new Date()
 		const claimed =
 			reward === null
 				? null
-				: await claimReward(c.env.DB, id, PODIUM_REWARD_TYPE, String(contextNumber))
+				: await claimReward(c.env.DB, id, PODIUM_REWARD_TYPE, String(contextNumber), claimedAt)
 		if (reward !== null && claimed !== null) {
 			const itemKey = reward.AvatarItemDesc || reward.EquipmentModificationGuid
 			const drop = toQuestRewardDrop(
@@ -3723,7 +3742,17 @@ const generateGift = async (c: Context<App>) => {
 				itemKey ? await getCatalogItem(c.env.DB, itemKey) : null,
 				0
 			)
-			const granted = await grantGiftDrop(c, id, drop, message)
+			let granted: GrantedGift
+			try {
+				granted = await grantGiftDrop(c, id, drop, message)
+			} catch (err) {
+				// Nothing was handed over: give the hour back. Once the item is theirs the claim
+				// stands, or the retry would pay a second one.
+				if (!(await ownsDrop(c.env.DB, id, drop))) {
+					await releaseReward(c.env.DB, id, PODIUM_REWARD_TYPE, String(contextNumber), claimedAt)
+				}
+				throw err
+			}
 			logger.info('quest podium reward granted', {
 				accountId: id,
 				quest: questKey,
@@ -8739,10 +8768,12 @@ const app = new Hono<App>({ strict: false })
 	// the hour is not. An ask that sends no context keys on `''` — as FirstActivityOfDay always
 	// does, being the player's first activity of the day, not each activity's.
 	//
-	// It also picks the PRIZE: a context that is a key of `static/quest-rewards.json`
-	// (`Dodgeball`, `Quest_Goblin_S`, …) draws one of that activity's rewards — an avatar item
-	// granted into the inventory, or Laser Tag's ticket payout — and the box carries it, with
-	// the activity's own `GiftContext`. A context the table doesn't know gets the XP-only box.
+	// It also picks the PRIZE: a context that is an activity in `static/quest-rewards.json`
+	// (`Dodgeball`, `Paintball_River`, …) offers a pick of up to three of that activity's items,
+	// at most GAME_REWARD_DAILY_SELECTION_CAP offers per player per rolling 24h; Laser Tag's
+	// ticket payout rides in the box instead. FirstActivityOfDay offers three catalog rolls. A
+	// quest (`Quest_Goblin_S`) gives no item here — its podium does (`gifts/generate`) — and a
+	// context the table doesn't know gets the XP-only box.
 	//
 	// A `PostGameActivity`/`PostQuestActivity` claim also pays GAME_REWARD_TOKENS, up to
 	// GAME_REWARD_DAILY_TOKEN_CAP per player per rolling 24h across every activity, and a
@@ -8755,12 +8786,17 @@ const app = new Hono<App>({ strict: false })
 			tags: ['Econ'],
 			summary: 'Request a game reward',
 			description: [
-				'Claims one reward of `rewardType` in `giftContext` per hour per player, recorded in',
+				'Claims one reward of `rewardType` (a name the client’s enum has; others pay nothing) in `giftContext` per hour per player, recorded in',
 				'`reward_status`. The cooldown is per (type, activity), so a different activity is',
 				'owed another reward while the same one is not; an ask with no `giftContext` keys on',
-				'the empty context. A `giftContext` that names an activity in `quest-rewards.json`',
-				'(`Dodgeball`, `Quest_Goblin_S`, …) draws one of that activity’s rewards and grants it;',
-				'any other claim pays XP only. A `PostGameActivity` or `PostQuestActivity` claim also',
+				'the empty context. Every claim pays XP. A `giftContext` that names an activity in',
+				'`quest-rewards.json` (`Dodgeball`, `Paintball_River`, …) also offers a pick of up to',
+				'three of that activity’s items the player lacks, at most 5 offers per rolling 24 hours;',
+				'`FirstActivityOfDay` offers three catalog items, plus a 5-star one for Rec Room Plus. An',
+				'offer arrives as `RewardSelectionReceived` and is granted by',
+				'`/api/gamerewards/v1/select`. Laser Tag pays its tickets directly. A quest',
+				'(`Quest_Goblin_S`, …) gives no item here: its podium does, through',
+				'`/api/avatar/v3/gifts/generate`. A `PostGameActivity` or `PostQuestActivity` claim also',
 				'pays 250 tokens, in a box of its own, up to 1250 per player per rolling 24 hours',
 				'whatever the activity. `FirstActivityOfDay` is once per player per 24 hours, whatever',
 				'the `giftContext`, and pays 250 tokens outside that cap. Rec Room Plus (the token’s',
@@ -8780,8 +8816,9 @@ const app = new Hono<App>({ strict: false })
 			if (id === null) return unauthorized(c)
 			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
 			const rewardType = typeof body.rewardType === 'string' ? body.rewardType : ''
-			// No type, nothing to gate: don't write a row keyed on an empty string.
-			if (rewardType === '') return c.json([])
+			// Only the client's own reward types: the type is part of the cooldown key, so any other
+			// string would be a fresh claim.
+			if (!Object.hasOwn(REWARD_TYPE_IDS, rewardType)) return c.json([])
 			const giftContext = typeof body.giftContext === 'string' ? body.giftContext : ''
 			// FirstActivityOfDay is the player's, not the activity's: claimed on the empty context
 			// and a day's cooldown. Its prize is still picked from the activity that asked.
@@ -8809,7 +8846,7 @@ const app = new Hono<App>({ strict: false })
 			// one of three" instead of handing an item over: the options go out as a selection
 			// (RewardSelectionReceived) and the pick is granted by `select`. The XP still comes in
 			// its own box below.
-			const selection = await buildRewardSelection(
+			let selection = await buildRewardSelection(
 				c,
 				id,
 				rewardType,
@@ -8817,11 +8854,20 @@ const app = new Hono<App>({ strict: false })
 				message,
 				subscriber
 			)
-			// Otherwise an activity the reward table knows (Laser Tag's tickets) pays its reward
-			// directly — it rides in the box and is granted with it. Anything else gets the plain
+			// An activity's selection draws on the daily allowance, claimed only when there is
+			// something to offer. Past the cap the claim pays its XP and tokens alone.
+			if (
+				selection !== null &&
+				!daily &&
+				(await claimAllowance(c.env.DB, id, '$selections', 1, GAME_REWARD_DAILY_SELECTION_CAP)) ===
+					null
+			) {
+				selection = null
+			}
+			// Otherwise an activity whose table pays currency (Laser Tag's tickets) pays it
+			// directly — it rides in the box and is credited with it. Anything else gets the plain
 			// XP box.
-			const questReward =
-				selection === null ? await pickQuestReward(c.env.DB, id, giftContext) : null
+			const questReward = selection === null ? pickCurrencyReward(giftContext) : null
 			const itemKey = questReward?.AvatarItemDesc || questReward?.EquipmentModificationGuid
 			const drop =
 				questReward === null
@@ -8963,15 +9009,27 @@ const app = new Hono<App>({ strict: false })
 			if (taken === null) return fail('no open reward selection with that id')
 			const { data } = taken
 			const options = [data.GiftDrop1, data.GiftDrop2, data.GiftDrop3, data.Subscriber_GiftDrop3]
-			const picked = options.find((o) => o !== null && o.GiftDropId === giftDropId) ?? null
-			if (picked === null) {
+			const offered = options.find((o) => o !== null && o.GiftDropId === giftDropId) ?? null
+			if (offered === null) {
 				await restoreRewardSelection(c.env.DB, id, taken)
 				return fail('that option is not part of the selection')
 			}
+			let picked = offered
+			let rerolled = false
 			// Whether any of the pick has been paid yet: once it has, the selection stays closed so
 			// a retry can't pay it again.
 			let paid = false
 			try {
+				// Selections stay open, so the player may have got this item elsewhere since it was
+				// offered. Granting it again would give nothing: roll another of its rarity.
+				rerolled = await ownsDrop(c.env.DB, id, offered)
+				if (rerolled) {
+					const [catalog, excluded] = await Promise.all([
+						loadRollCatalog(c),
+						selectionExclusions(c.env.DB, id),
+					])
+					picked = new SelectionRoller(catalog, excluded).roll(offered.Rarity) ?? offered
+				}
 				// A currency option is credited here: `grantGiftDrop` grants items, not balances.
 				if (picked.Currency > 0 && picked.CurrencyType !== CurrencyType.Invalid) {
 					const startingTokens = intVar(c.env.STARTING_TOKENS, DEFAULT_STARTING_TOKENS)
@@ -9001,13 +9059,17 @@ const app = new Hono<App>({ strict: false })
 					accountId: id,
 					rewardSelectionId: selectionId,
 					giftDropId,
+					rerolled,
 					giftId: granted.id,
 					avatarItemDesc: granted.drop.AvatarItemDesc,
 					equipmentModificationGuid: granted.drop.EquipmentModificationGuid,
 				})
 			} catch (err) {
-				// Nothing was paid: reopen the selection so the pick can be retried.
-				if (!paid) await restoreRewardSelection(c.env.DB, id, taken)
+				// Nothing was paid: reopen the selection so the pick can be retried. An item that
+				// landed before its box failed counts as paid, or the retry would roll a second.
+				const landed =
+					paid || ((picked !== offered || !rerolled) && (await ownsDrop(c.env.DB, id, picked)))
+				if (!landed) await restoreRewardSelection(c.env.DB, id, taken)
 				throw err
 			}
 			return c.json({ Success: true, Error: null, error_id: null })

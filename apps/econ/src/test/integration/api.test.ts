@@ -9191,7 +9191,7 @@ describe('econ endpoints', () => {
 
 		// A reward the player already owns is never offered again: Dodgeball has three rows, so the
 		// first selection offers all three. Once one is picked, the next offers the other two and
-		// pads the third option with a catalog roll at the table's rarity — never a duplicate.
+		// leaves the third slot empty — never a duplicate, and nothing from outside the table.
 		const dodgeball = questRewards.Dodgeball.map((r) => r.AvatarItemDesc)
 		const claimDodgeball = async () => {
 			await env.DB.prepare(
@@ -9200,24 +9200,172 @@ describe('econ endpoints', () => {
 			expect((await request('rewardType=PostGameActivity&giftContext=Dodgeball')).status).toBe(200)
 			const offer = (await pendingSelections('83')).at(-1)
 			const opts = [offer?.GiftDrop1, offer?.GiftDrop2, offer?.GiftDrop3]
-			return { offer, opts, descs: opts.map((o) => o?.AvatarItemDesc as string) }
+			return { offer, opts, descs: opts.map((o) => o?.AvatarItemDesc) }
 		}
 		const first = await claimDodgeball()
 		expect(first.descs.toSorted()).toEqual(dodgeball.toSorted())
 		expect(first.offer?.GiftContext).toBe(8000)
+		// While that one is open all three are spoken for, so another claim offers nothing new —
+		// and doesn't hand an item over directly instead.
+		const itemBoxes = async () =>
+			(await giftBoxes('83')).filter((b) => dodgeball.includes(b.AvatarItemDesc))
+		expect((await claimDodgeball()).offer?.RewardSelectionId).toBe(first.offer?.RewardSelectionId)
+		expect(await pendingSelections('83')).toHaveLength(1)
+		expect(await itemBoxes()).toEqual([])
 		expect(
 			await selectReward('83', first.offer?.RewardSelectionId, first.opts[0]?.GiftDropId)
 		).toMatchObject({ Success: true })
 		const second = await claimDodgeball()
-		expect(new Set(second.descs).size).toBe(3)
-		expect(second.descs).not.toContain(first.descs[0])
-		expect(second.descs.filter((d) => dodgeball.includes(d)).toSorted()).toEqual(
-			first.descs.slice(1).toSorted()
-		)
-		const padding = second.opts.find((o) => !dodgeball.includes(o?.AvatarItemDesc as string))
-		expect(padding).toMatchObject({ Rarity: 10 })
+		expect(second.opts[2]).toBeNull()
+		expect(second.descs.slice(0, 2).toSorted()).toEqual(first.descs.slice(1).toSorted())
 		// Every option of one selection has its own GiftDropId.
-		expect(new Set(second.opts.map((o) => o?.GiftDropId)).size).toBe(3)
+		expect(new Set(second.opts.slice(0, 2).map((o) => o?.GiftDropId)).size).toBe(2)
+	})
+
+	/** `POST /api/gamerewards/v1/request` with a form body, as the client posts it. */
+	async function requestReward(auth: Record<string, string>, body: string) {
+		const res = await exports.default.fetch(`${ORIGIN}/api/gamerewards/v1/request`, {
+			method: 'POST',
+			headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
+			body,
+		})
+		expect(res.status).toBe(200)
+	}
+
+	test('activity selections stop at five a day, and only known reward types pay', async () => {
+		const auth = await bearer('192')
+		// A type the client's enum doesn't have: no claim is recorded and nothing is paid.
+		for (const type of ['Made_Up', '$podium', 'toString', 'postgameactivity']) {
+			await requestReward(auth, `rewardType=${encodeURIComponent(type)}&giftContext=Soccer`)
+		}
+		expect(await giftBoxes('192')).toEqual([])
+		expect(
+			await env.DB.prepare('SELECT COUNT(*) AS n FROM reward_status WHERE account_id = 192').first()
+		).toEqual({ n: 0 })
+		// A real type that doesn't follow an activity offers none of the activity's items.
+		await requestReward(auth, 'rewardType=Levelup&giftContext=Soccer')
+		expect(await pendingSelections('192')).toEqual([])
+
+		const activities = [
+			'Dodgeball',
+			'Discgolf_Lake',
+			'Charades',
+			'Paintball_Dam',
+			'Paintball_River',
+		]
+		for (const activity of activities) {
+			await requestReward(auth, `rewardType=PostGameActivity&giftContext=${activity}`)
+		}
+		expect(await pendingSelections('192')).toHaveLength(5)
+		// The sixth, under either type, offers nothing and hands no item over directly.
+		for (const type of ['PostGameActivity', 'PostQuestActivity']) {
+			await requestReward(auth, `rewardType=${type}&giftContext=Soccer`)
+		}
+		expect(await pendingSelections('192')).toHaveLength(5)
+		const soccer = questRewards.Soccer.map((r) => r.AvatarItemDesc)
+		for (const box of await giftBoxes('192')) expect(soccer).not.toContain(box.AvatarItemDesc)
+		// First Game of the Day is on top of the cap, and nothing is on offer twice.
+		await requestReward(auth, 'rewardType=FirstActivityOfDay')
+		const open = await pendingSelections('192')
+		expect(open).toHaveLength(6)
+		const offered = open
+			.flatMap((s) => [s.GiftDrop1, s.GiftDrop2, s.GiftDrop3])
+			.flatMap((o) => (o === null ? [] : [o.AvatarItemDesc || o.EquipmentModificationGuid]))
+		expect(new Set(offered).size).toBe(offered.length)
+
+		// A day later the allowance is back.
+		await env.DB.prepare(
+			"UPDATE reward_status SET granted_at = ?1 WHERE account_id = 192 AND reward_type = '$selections'"
+		)
+			.bind(new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString())
+			.run()
+		await requestReward(auth, 'rewardType=PostGameActivity&giftContext=Paintball_Quarry')
+		expect(await pendingSelections('192')).toHaveLength(7)
+	})
+
+	test('an activity short of items leaves slots empty, with no Plus option in them', async () => {
+		// Paddleball has two items. The 5-star Plus option is First Game of the Day's only.
+		await requestReward(
+			await plusBearer('193'),
+			'rewardType=PostGameActivity&giftContext=Paddleball'
+		)
+		const [offer] = await pendingSelections('193')
+		expect([offer?.GiftDrop1?.AvatarItemDesc, offer?.GiftDrop2?.AvatarItemDesc].toSorted()).toEqual(
+			questRewards.Paddleball.map((r) => r.AvatarItemDesc).toSorted()
+		)
+		expect(offer).toMatchObject({ GiftDrop3: null, Subscriber_GiftDrop3: null })
+	})
+
+	test('picking an item got elsewhere since it was offered gives another of its rarity', async () => {
+		await requestReward(await bearer('194'), 'rewardType=PostGameActivity&giftContext=Soccer')
+		const [offer] = await pendingSelections('194')
+		const desc = offer?.GiftDrop1?.AvatarItemDesc as string
+		await env.DB.prepare(
+			'INSERT INTO inventory (account_id, avatar_item_desc, data) VALUES (194, ?1, ?2)'
+		)
+			.bind(desc, JSON.stringify({ AvatarItemDesc: desc, FriendlyName: 'already mine' }))
+			.run()
+		expect(
+			await selectReward('194', offer?.RewardSelectionId, offer?.GiftDrop1?.GiftDropId)
+		).toMatchObject({ Success: true })
+		const box = (await giftBoxes('194')).at(-1)
+		expect(box?.AvatarItemDesc).not.toBe('')
+		expect(box?.AvatarItemDesc).not.toBe(desc)
+		expect(box?.GiftRarity).toBe(offer?.GiftDrop1?.Rarity)
+		// The one they had is untouched, and the new one is theirs.
+		const { results } = await env.DB.prepare(
+			'SELECT avatar_item_desc AS d, data FROM inventory WHERE account_id = 194'
+		).all<{ d: string; data: string }>()
+		expect(results.find((r) => r.d === desc)?.data).toContain('already mine')
+		expect(results.map((r) => r.d)).toContain(box?.AvatarItemDesc)
+	})
+
+	test('a podium grant that fails gives the hour back; one that landed does not', async () => {
+		const generate = async () =>
+			exports.default.fetch(`${ORIGIN}/api/avatar/v3/gifts/generate`, {
+				method: 'POST',
+				headers: {
+					...(await bearer('195')),
+					'Content-Type': 'application/x-www-form-urlencoded',
+				},
+				body: 'GiftContext=4003&Message=S',
+			})
+		const items = async () =>
+			(
+				await env.DB.prepare('SELECT COUNT(*) AS n FROM inventory WHERE account_id = 195').first<{
+					n: number
+				}>()
+			)?.n
+		const failInserts = (table: string) =>
+			env.DB.prepare(
+				`CREATE TRIGGER fail_195 BEFORE INSERT ON ${table} WHEN NEW.account_id = 195
+				 BEGIN SELECT RAISE(ABORT, 'test failure'); END`
+			).run()
+		const heal = () => env.DB.prepare('DROP TRIGGER IF EXISTS fail_195').run()
+		try {
+			await failInserts('inventory')
+			expect((await generate()).status).toBe(500)
+			expect(await items()).toBe(0)
+			await heal()
+			// The retry is paid at once, as a stored box.
+			const retry = (await (await generate()).json()) as { Id: number; AvatarItemDesc: string }
+			expect(retry.Id).toBeGreaterThan(0)
+			expect(retry.AvatarItemDesc).not.toBe('')
+			expect(await items()).toBe(1)
+
+			// The item lands but its box fails: the claim stands, so a retry gives no second item.
+			await env.DB.prepare(
+				"DELETE FROM reward_status WHERE account_id = 195 AND reward_type = '$podium'"
+			).run()
+			await failInserts('received_gift')
+			expect((await generate()).status).toBe(500)
+			await heal()
+			expect(await items()).toBe(2)
+			expect(await (await generate()).json()).toMatchObject({ Id: 0, AvatarItemDesc: '' })
+			expect(await items()).toBe(2)
+		} finally {
+			await heal()
+		}
 	})
 
 	test('First Game of the Day offers three rolled items; Rec Room Plus gets a 5-star extra option', async () => {
