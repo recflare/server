@@ -1837,6 +1837,59 @@ export const GameRewardRequest = z.object({
 })
 
 /**
+ * `POST /api/gamerewards/v1/select` form body: which offered option of which selection the
+ * player picked. Both arrive as form strings; the client sends the option's `GiftDropId`.
+ */
+export const GameRewardSelectRequest = z.object({
+	rewardSelectionId: z
+		.string()
+		.describe('The `RewardSelectionId` of the selection being picked from'),
+	giftDropId: z.string().describe('The `GiftDropId` of the option picked'),
+})
+
+/**
+ * `POST /api/avatar/v2/gifts/generate` form body — forwarded here by the `api` worker. A quest
+ * podium posts its rank's `GiftContext` (the number, or the enum name like `Quest_Goblin_S`).
+ */
+export const GenerateGiftRequest = z.object({
+	GiftContext: z
+		.string()
+		.optional()
+		.describe('Where the gift was earned: a number or a GiftContext name'),
+	Message: z.string().optional(),
+	Xp: z.string().optional(),
+})
+
+/** `POST /api/avatar/v2/gifts/generate`'s answer: the gift as the client's `GiftPackage`. */
+export const GeneratedGift = z
+	.object({
+		Id: z.int().describe('The box id — 0 for a token gift, which is not stored'),
+		FromPlayerId: z.int(),
+		ConsumableItemDesc: z.string(),
+		AvatarItemDesc: z.string(),
+		AvatarItemType: z.int().nullable(),
+		EquipmentPrefabName: z.string(),
+		EquipmentModificationGuid: z.string(),
+		CurrencyType: z.int(),
+		Currency: z.int(),
+		Xp: z.int(),
+		Level: z.int(),
+		Platform: z.int(),
+		PlatformsToSpawnOn: z.int(),
+		GiftContext: z.int(),
+		GiftRarity: z.int(),
+		Message: z.string(),
+	})
+	.loose()
+
+/** `POST /api/gamerewards/v1/select`'s answer: the client's RecNetResult status envelope. */
+export const GameRewardSelectResponse = z.object({
+	Success: z.boolean(),
+	Error: z.string().nullable(),
+	error_id: z.null().describe('Always null. Present as a key, and lowercase'),
+})
+
+/**
  * `POST /api/objectives/v1/updateobjective` JSON body — one objective's state as the
  * client now sees it. `Index`/`Group` identify it within `myprogress`; the rest is the
  * progress it wants persisted.

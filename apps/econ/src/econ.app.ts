@@ -143,6 +143,10 @@ import {
 	ErrorResponse,
 	form,
 	GameRewardRequest,
+	GameRewardSelectRequest,
+	GameRewardSelectResponse,
+	GeneratedGift,
+	GenerateGiftRequest,
 	GrantRoomBadgeRequest,
 	GrantRoomBadgeResponse,
 	HeldRoomKeyDto,
@@ -220,6 +224,12 @@ import {
 	WishlistItemRequest,
 } from './openapi'
 import { claimAllowance, claimReward, DAILY_REWARD_COOLDOWN_MS } from './reward-db'
+import {
+	createRewardSelection,
+	listRewardSelections,
+	restoreRewardSelection,
+	takeRewardSelection,
+} from './reward-selection-db'
 import {
 	awardRoomConsumable,
 	consumeRoomConsumable,
@@ -304,6 +314,7 @@ import type { ConsumeResult } from './consumables-db'
 import type { App, Env } from './context'
 import type { Equipment } from './equipment-db'
 import type { AvatarItem } from './inventory-db'
+import type { StoredRewardSelection } from './reward-selection-db'
 import type { RoomConsumable, RoomConsumableInventoryItem } from './room-consumable-db'
 import type { RoomCurrency, RoomCurrencyPurchaseOffer } from './room-currency-db'
 import type { PlayerRoomInventoryItem, RoomInventoryItem } from './room-inventory-item-db'
@@ -1763,9 +1774,28 @@ async function pushGiftReceived(
 	gift: GrantedGift,
 	message: string,
 	fromPlayerId: number,
-	giftContext: number | null = null
+	giftContext: number | null = null,
+	frame: GiftFrameType = NotificationType.GiftPackageReceivedImmediate
 ): Promise<void> {
-	await sendGiftReceivedFrame(c, accountId, {
+	await sendGiftReceivedFrame(
+		c,
+		accountId,
+		giftPackagePayload(gift, message, fromPlayerId, giftContext),
+		frame
+	)
+}
+
+/**
+ * A created box as the client's `GiftPackage` — what the gift frames carry, and what the podium's
+ * `gifts/generate` answers with.
+ */
+function giftPackagePayload(
+	gift: GrantedGift,
+	message: string,
+	fromPlayerId: number,
+	giftContext: number | null = null
+) {
+	return {
 		Id: gift.id,
 		FromGiftDropId: 0,
 		FromPlayerId: fromPlayerId,
@@ -1785,7 +1815,7 @@ async function pushGiftReceived(
 		GiftContext: giftContext ?? gift.drop.Context,
 		GiftRarity: gift.drop.Rarity,
 		Message: message,
-	})
+	}
 }
 
 /**
@@ -1823,20 +1853,31 @@ async function pushCustomGiftReceived(
 	})
 }
 
-/** Send one GiftPackageReceivedImmediate frame, best-effort (see {@link pushGiftReceived}). */
+/**
+ * The gift-package frames a box can be announced on — all three carry the same payload. A
+ * picked reward-selection option arrives on GiftPackageRewardSelectionReceived; everything
+ * else on GiftPackageReceivedImmediate.
+ */
+type GiftFrameType =
+	| typeof NotificationType.GiftPackageReceivedImmediate
+	| typeof NotificationType.GiftPackageRewardSelectionReceived
+
+/** Send one gift-package frame (Immediate by default), best-effort (see {@link pushGiftReceived}). */
 async function sendGiftReceivedFrame(
 	c: Context<App>,
 	accountId: number,
-	payload: Record<string, unknown> & { Id: number }
+	payload: Record<string, unknown> & { Id: number },
+	frame: GiftFrameType = NotificationType.GiftPackageReceivedImmediate
 ): Promise<void> {
 	try {
 		await c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayer(
 			accountId,
-			NotificationType.GiftPackageReceivedImmediate,
+			frame,
 			payload
 		)
 	} catch (err) {
-		logger.error('failed to push GiftPackageReceivedImmediate notification', {
+		logger.error('failed to push gift package notification', {
+			frame,
 			accountId,
 			giftId: payload.Id,
 			error: err instanceof Error ? err.message : String(err),
@@ -2794,6 +2835,8 @@ function toGameRewardDrop(xp: number): StoreGiftDrop {
  * reads them. Untyped fields (`Id`, `Level`, `Message`) are carried but unused.
  */
 interface QuestReward {
+	/** The reward's own id in the live table — used as the option's `GiftDropId` in a selection. */
+	Id?: number
 	AvatarItemDesc: string
 	ConsumableItemDesc: string
 	EquipmentPrefabName: string
@@ -2823,7 +2866,7 @@ async function pickQuestReward(
 	accountId: number,
 	giftContext: string
 ): Promise<QuestReward | null> {
-	if (!Object.hasOwn(QUEST_REWARDS, giftContext)) return null
+	if (!Object.hasOwn(QUEST_REWARDS, giftContext) || isQuestRankContext(giftContext)) return null
 	const rows = QUEST_REWARDS[giftContext] ?? []
 	if (rows.length === 0) return null
 	const ownedItems = new Set((await getInventory(db, accountId)).map((i) => i.AvatarItemDesc))
@@ -2868,6 +2911,367 @@ function toQuestRewardDrop(
 		Xp: xp,
 	}
 }
+
+// ---- Reward selections ("pick one of three") -----------------------------------------------
+
+/**
+ * The client's `Rewards.RewardType`, by the name it posts as `rewardType`. A selection carries
+ * the number; a name the enum doesn't know falls back to PostGameActivity.
+ */
+const REWARD_TYPE_IDS: Record<string, number> = {
+	FirstActivityOfDay: 0,
+	DailyChallengesComplete: 1,
+	PostGameActivity: 2,
+	PostQuestActivity: 3,
+	WeeklyCompleteButHaveSkin: 4,
+	Levelup: 5,
+	ReferralReward: 6,
+}
+
+/**
+ * The rarities a First Game of the Day option rolls at, with their weights: mostly 1-star,
+ * now and then 3-star. The roll catalog publishes 10/20/30/50 (no 40).
+ */
+const DAILY_SELECTION_RARITIES: ReadonlyArray<readonly [rarity: number, weight: number]> = [
+	[10, 50],
+	[20, 35],
+	[30, 15],
+]
+
+/** The rarity of a Rec Room Plus member's extra third option (`Subscriber_GiftDrop3`). */
+const SUBSCRIBER_SELECTION_RARITY = 50
+
+/** The rarity a quest's options are padded at when its own table has none to say. */
+const DEFAULT_QUEST_SELECTION_RARITY = 30
+
+/**
+ * A `GiftDropId` for an option that has none of its own (a padding roll or token payout), or
+ * whose own id another option in the same selection already uses. Far above any catalog id.
+ */
+const SYNTHETIC_GIFT_DROP_ID_BASE = 2_000_000_000
+
+/**
+ * A reward selection as stored and as the client reads it (`Rewards.RewardSelection`), less the
+ * id and creation time, which come off the row. Each option is a full gift-drop with its own
+ * `GiftDropId` — what `select` posts back. `Subscriber_GiftDrop3` is null for a non-subscriber.
+ */
+interface RewardSelectionData {
+	RewardType: number
+	Message: string
+	GiftContext: number
+	GiftDrop1: StoreGiftDrop | null
+	GiftDrop2: StoreGiftDrop | null
+	GiftDrop3: StoreGiftDrop | null
+	Subscriber_GiftDrop3: StoreGiftDrop | null
+}
+
+/** The selection as the client is sent it: `RewardSelectionReceived` and `pending`. */
+function toRewardSelectionPayload(selection: StoredRewardSelection<RewardSelectionData>) {
+	return {
+		RewardSelectionId: selection.id,
+		...selection.data,
+		CreatedAt: selection.createdAt,
+	}
+}
+
+/** Pick one rarity from a weighted list. */
+function pickWeightedRarity(weights: ReadonlyArray<readonly [number, number]>): number {
+	const total = weights.reduce((sum, [, w]) => sum + w, 0)
+	let roll = Math.random() * total
+	for (const [rarity, weight] of weights) {
+		roll -= weight
+		if (roll < 0) return rarity
+	}
+	return weights[weights.length - 1]?.[0] ?? DEFAULT_QUEST_SELECTION_RARITY
+}
+
+/** Shuffle a copy (Fisher–Yates). */
+function shuffled<T>(items: readonly T[]): T[] {
+	const out = [...items]
+	for (let i = out.length - 1; i > 0; i--) {
+		const j = Math.floor(Math.random() * (i + 1))
+		;[out[i], out[j]] = [out[j] as T, out[i] as T]
+	}
+	return out
+}
+
+/**
+ * Rolls avatar items for a selection's options: each one the player doesn't own and that no
+ * other option already holds, so three options are three different things. Like a level-up
+ * prize it is clothing only (`avatarItemsOnly`), never an equipment skin. A tier with nothing
+ * left steps DOWN a tier, then up, so a player who owns every 3-star item still gets an option.
+ */
+class SelectionRoller {
+	private readonly taken = new Set<string>()
+
+	constructor(
+		private readonly catalog: StoreItem[],
+		private readonly owned: Set<string>
+	) {}
+
+	/** Mark an item as already offered (a quest-table option), so no roll repeats it. */
+	take(avatarItemDesc: string): void {
+		if (avatarItemDesc !== '') this.taken.add(avatarItemDesc)
+	}
+
+	roll(rarity: number): StoreGiftDrop | null {
+		const tiers = [10, 20, 30, 50]
+		const order = [
+			rarity,
+			...tiers.filter((t) => t < rarity).reverse(),
+			...tiers.filter((t) => t > rarity),
+		]
+		for (const tier of order) {
+			const pool = this.catalog.filter(({ GiftDrop: drop }) => {
+				if (drop.IsQuery === true || drop.Rarity !== tier) return false
+				const key = drop.AvatarItemDesc
+				return typeof key === 'string' && key !== '' && !this.owned.has(key) && !this.taken.has(key)
+			})
+			const drop = pool[Math.floor(Math.random() * pool.length)]?.GiftDrop
+			if (drop) {
+				this.take(drop.AvatarItemDesc)
+				return drop
+			}
+		}
+		return null
+	}
+}
+
+/**
+ * Give every option of a selection a `GiftDropId` that is unique within it — its own when it
+ * has one nobody else uses, a synthetic one otherwise — and strip what is ours rather than the
+ * client's (`Xp`, `QueryRedirectRarity`). `select` matches the posted `giftDropId` against these.
+ */
+function finishSelectionOptions(options: Array<StoreGiftDrop | null>): Array<StoreGiftDrop | null> {
+	const used = new Set<number>()
+	return options.map((drop, slot) => {
+		if (drop === null) return null
+		const { Xp: _xp, QueryRedirectRarity: _redirect, ...rest } = drop
+		let id = typeof drop.GiftDropId === 'number' && drop.GiftDropId > 0 ? drop.GiftDropId : 0
+		if (id === 0 || used.has(id)) id = SYNTHETIC_GIFT_DROP_ID_BASE + slot + 1
+		used.add(id)
+		return { ...rest, GiftDropId: id }
+	})
+}
+
+/**
+ * Build the "pick one of three" a claimed game reward offers, or null when this claim offers
+ * none (and is paid the old way):
+ *
+ * - **FirstActivityOfDay** — three avatar items the player doesn't own, rolled from the
+ *   catalog at {@link DAILY_SELECTION_RARITIES}.
+ * - **A quest/activity in `quest-rewards.json` with items** (`Quest_Goblin_S`, `Dodgeball`, …) —
+ *   up to three of that activity's items the player lacks, padded with catalog rolls at the
+ *   table's rarity when fewer are left. A table of currency rows only (Laser Tag's tickets)
+ *   offers no selection; its payout stays direct.
+ * - **Anything else** — no selection (the plain XP box, as before).
+ *
+ * A Rec Room Plus member also gets `Subscriber_GiftDrop3`: a 5-star roll. Null (no selection)
+ * when nothing at all could be rolled — a player who owns the whole catalog.
+ */
+async function buildRewardSelection(
+	c: Context<App>,
+	accountId: number,
+	rewardType: string,
+	giftContext: string,
+	message: string,
+	subscriber: boolean
+): Promise<RewardSelectionData | null> {
+	const daily = rewardType === FIRST_ACTIVITY_OF_DAY
+	// A quest's item comes from its podium (see isQuestRankContext), never as a pick.
+	if (!daily && isQuestRankContext(giftContext)) return null
+	const questRows = Object.hasOwn(QUEST_REWARDS, giftContext)
+		? (QUEST_REWARDS[giftContext] ?? [])
+		: []
+	const itemRows = questRows.filter(
+		(r) => r.AvatarItemDesc !== '' || r.EquipmentModificationGuid !== ''
+	)
+	if (!daily && itemRows.length === 0) return null
+
+	const [catalog, inventory, equipment] = await Promise.all([
+		loadRollCatalog(c),
+		getInventory(c.env.DB, accountId),
+		getEquipment(c.env.DB, accountId),
+	])
+	const ownedItems = new Set(inventory.map((i) => i.AvatarItemDesc))
+	const ownedGuids = new Set(equipment.map((e) => e.ModificationGuid))
+	const roller = new SelectionRoller(catalog, ownedItems)
+
+	const options: Array<StoreGiftDrop | null> = []
+	let context = GIFT_CONTEXT_GAME_REWARDS
+	let padRarity = DEFAULT_QUEST_SELECTION_RARITY
+	if (!daily) {
+		const unowned = itemRows.filter(
+			(r) =>
+				!(r.AvatarItemDesc !== '' && ownedItems.has(r.AvatarItemDesc)) &&
+				!(r.EquipmentModificationGuid !== '' && ownedGuids.has(r.EquipmentModificationGuid))
+		)
+		// The activity's own context on the selection, so its boxes read as that quest's.
+		context = itemRows[0]?.Context ?? GIFT_CONTEXT_GAME_REWARDS
+		padRarity = itemRows[0]?.GiftRarity || DEFAULT_QUEST_SELECTION_RARITY
+		for (const row of shuffled(unowned).slice(0, 3)) {
+			const key = row.AvatarItemDesc || row.EquipmentModificationGuid
+			const catalogRow = key ? await getCatalogItem(c.env.DB, key) : null
+			roller.take(row.AvatarItemDesc)
+			options.push({ ...toQuestRewardDrop(row, catalogRow, 0), GiftDropId: row.Id })
+		}
+	}
+	while (options.length < 3) {
+		const rarity = daily ? pickWeightedRarity(DAILY_SELECTION_RARITIES) : padRarity
+		const drop = roller.roll(rarity)
+		if (drop === null) break
+		options.push(drop)
+	}
+	if (options.length === 0) return null
+	const subscriberDrop = subscriber ? roller.roll(SUBSCRIBER_SELECTION_RARITY) : null
+
+	const [GiftDrop1 = null, GiftDrop2 = null, GiftDrop3 = null, Subscriber_GiftDrop3 = null] =
+		finishSelectionOptions([...options, subscriberDrop])
+	return {
+		RewardType: REWARD_TYPE_IDS[rewardType] ?? REWARD_TYPE_IDS.PostGameActivity ?? 2,
+		Message: message,
+		GiftContext: context,
+		GiftDrop1,
+		GiftDrop2,
+		GiftDrop3,
+		Subscriber_GiftDrop3,
+	}
+}
+
+/**
+ * Store a selection and announce it with `RewardSelectionReceived`, which is what makes the
+ * client show the three boxes. The push is best-effort: the selection is stored either way, and
+ * the client's `pending` read finds it.
+ */
+async function offerRewardSelection(
+	c: Context<App>,
+	accountId: number,
+	data: RewardSelectionData
+): Promise<StoredRewardSelection<RewardSelectionData>> {
+	const stored = await createRewardSelection(c.env.DB, accountId, data)
+	try {
+		await c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayer(
+			accountId,
+			NotificationType.RewardSelectionReceived,
+			toRewardSelectionPayload(stored)
+		)
+	} catch (err) {
+		logger.error('failed to push RewardSelectionReceived notification', {
+			accountId,
+			rewardSelectionId: stored.id,
+			error: err instanceof Error ? err.message : String(err),
+		})
+	}
+	return stored
+}
+
+// ---- Quest podium rewards --------------------------------------------------------------------
+
+/**
+ * Whether a `giftContext` names a QUEST rank (`Quest_Goblin_S`, `Quest_Pirate1_X`, …). A quest
+ * pays its item on the podium in its final room (`POST /api/avatar/v2/gifts/generate`), so the
+ * game reward asked for after it (`request`) offers no item of its own: no selection, no direct
+ * prize — just its XP and tokens.
+ */
+const isQuestRankContext = (giftContext: string) => giftContext.startsWith('Quest_')
+
+/** A quest's ranks, lowest first: each rank's table in `quest-rewards.json` is the one below plus its own items. */
+const QUEST_RANK_ORDER = ['C', 'B', 'A', 'S', 'X'] as const
+
+/**
+ * The client's `GiftContext` numbers for the quest ranks that have a reward table, by the
+ * table's key — what the podium request posts as `GiftContext`. From the client's GiftContext
+ * enum (Dracula has numbers but no table, so no entry).
+ */
+const QUEST_RANK_CONTEXT_IDS: Record<string, number> = {
+	Quest_Goblin_A: 4000,
+	Quest_Goblin_B: 4001,
+	Quest_Goblin_C: 4002,
+	Quest_Goblin_S: 4003,
+	Quest_Cauldron_A: 4010,
+	Quest_Cauldron_B: 4011,
+	Quest_Cauldron_C: 4012,
+	Quest_Cauldron_S: 4013,
+	Quest_Pirate1_A: 4100,
+	Quest_Pirate1_B: 4101,
+	Quest_Pirate1_C: 4102,
+	Quest_Pirate1_S: 4103,
+	Quest_Pirate1_X: 4104,
+	Quest_SciFi_A: 4500,
+	Quest_SciFi_B: 4501,
+	Quest_SciFi_C: 4502,
+	Quest_SciFi_S: 4503,
+}
+
+/** {@link QUEST_RANK_CONTEXT_IDS} the other way round: context number → table key. */
+const QUEST_RANK_BY_CONTEXT = new Map(
+	Object.entries(QUEST_RANK_CONTEXT_IDS).map(([key, id]) => [id, key] as const)
+)
+
+/**
+ * The `reward_status` type a podium claim is rate-limited under, per rank context. `$`-prefixed
+ * like the allowances, so a client-sent reward type can't forge it.
+ */
+const PODIUM_REWARD_TYPE = '$podium'
+
+/**
+ * A rank's table split into what is the rank's OWN (in its table but not in the rank below —
+ * an S-rank run's S cosmetics, Isle of Lost Skulls' single X item) and everything else in it
+ * (the lower ranks' items, which an S run can also win).
+ */
+function questRankRows(key: string): { own: QuestReward[]; lower: QuestReward[] } {
+	const rows = QUEST_REWARDS[key] ?? []
+	const match = /^(.*)_([A-Z])$/.exec(key)
+	const rankIndex = match
+		? QUEST_RANK_ORDER.indexOf(match[2] as (typeof QUEST_RANK_ORDER)[number])
+		: -1
+	const belowKey = match
+		? QUEST_RANK_ORDER.slice(0, Math.max(rankIndex, 0))
+				.toReversed()
+				.map((r) => `${match[1]}_${r}`)
+				.find((k) => Object.hasOwn(QUEST_REWARDS, k))
+		: undefined
+	const itemKey = (r: QuestReward) => r.AvatarItemDesc || r.EquipmentModificationGuid
+	const below = new Set((belowKey ? (QUEST_REWARDS[belowKey] ?? []) : []).map(itemKey))
+	return {
+		own: rows.filter((r) => !below.has(itemKey(r))),
+		lower: rows.filter((r) => below.has(itemKey(r))),
+	}
+}
+
+/**
+ * The item a quest's podium hands over for finishing at a rank: one of the RANK'S OWN cosmetics
+ * the player doesn't have yet, or — every one of those owned — one of the lower ranks' items they
+ * lack. Null when they own the whole table (the podium then falls back to a token box).
+ */
+async function pickPodiumReward(
+	db: D1Database,
+	accountId: number,
+	key: string
+): Promise<QuestReward | null> {
+	const [inventory, equipment] = await Promise.all([
+		getInventory(db, accountId),
+		getEquipment(db, accountId),
+	])
+	const ownedItems = new Set(inventory.map((i) => i.AvatarItemDesc))
+	const ownedGuids = new Set(equipment.map((e) => e.ModificationGuid))
+	const unowned = (rows: QuestReward[]) =>
+		rows.filter(
+			(r) =>
+				(r.AvatarItemDesc !== '' || r.EquipmentModificationGuid !== '') &&
+				!(r.AvatarItemDesc !== '' && ownedItems.has(r.AvatarItemDesc)) &&
+				!(r.EquipmentModificationGuid !== '' && ownedGuids.has(r.EquipmentModificationGuid))
+		)
+	const { own, lower } = questRankRows(key)
+	for (const pool of [unowned(own), unowned(lower)]) {
+		const pick = pool[Math.floor(Math.random() * pool.length)]
+		if (pick) return pick
+	}
+	return null
+}
+
+/** The token amounts a generated gift that isn't a quest podium's draws from (the old fallback). */
+const GENERATED_GIFT_TOKEN_AMOUNTS = [10, 25, 50, 100, 250, 500]
 
 /**
  * The box a CLOTHING level-up hands over: a query drop at the level's own tier, rolled from
@@ -8204,9 +8608,22 @@ const app = new Hono<App>({ strict: false })
 		}
 	)
 
-	// Pending game rewards. Returns "[]".
-	.get('/api/gamerewards/v1/pending', listRoute('Pending game rewards', 'Empty for now'), (c) =>
-		c.json([])
+	// The caller's open reward selections — offered by `request`, not yet picked — oldest first,
+	// as the client's `List<RewardSelection>`. The client reads it at startup to show a pick it
+	// missed (offline when the RewardSelectionReceived frame went out, or relogged before
+	// picking). Anonymous gets `[]`, as before there were selections to list.
+	.get(
+		'/api/gamerewards/v1/pending',
+		listRoute(
+			'Pending game rewards',
+			'The caller’s open reward selections, oldest first; `[]` without a token'
+		),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return c.json([])
+			const open = await listRewardSelections<RewardSelectionData>(c.env.DB, id)
+			return c.json(open.map(toRewardSelectionPayload))
+		}
 	)
 
 	// Request a game reward. [Authorize]. The client asks whenever it thinks one is due,
@@ -8297,9 +8714,24 @@ const app = new Hono<App>({ strict: false })
 			// Bank the XP first: it is the reward, and the box is the wrapper the client shows.
 			// A failure here must not leave a box promising XP that was never credited.
 			const gained = xp > 0 ? await addXp(c.env.DB, id, xp) : null
-			// An activity the reward table knows pays one of ITS rewards the player lacks — the
-			// item rides in the box and is granted with it. Anything else gets the plain XP box.
-			const questReward = await pickQuestReward(c.env.DB, id, giftContext)
+			const subscriber = await isSubscriber(c)
+			// First Game of the Day, and an activity whose reward table has items, offer a "pick
+			// one of three" instead of handing an item over: the options go out as a selection
+			// (RewardSelectionReceived) and the pick is granted by `select`. The XP still comes in
+			// its own box below.
+			const selection = await buildRewardSelection(
+				c,
+				id,
+				rewardType,
+				giftContext,
+				message,
+				subscriber
+			)
+			// Otherwise an activity the reward table knows (Laser Tag's tickets) pays its reward
+			// directly — it rides in the box and is granted with it. Anything else gets the plain
+			// XP box.
+			const questReward =
+				selection === null ? await pickQuestReward(c.env.DB, id, giftContext) : null
 			const itemKey = questReward?.AvatarItemDesc || questReward?.EquipmentModificationGuid
 			const drop =
 				questReward === null
@@ -8332,13 +8764,15 @@ const app = new Hono<App>({ strict: false })
 				await pushGiftReceived(c, id, granted, message, COACH_ACCOUNT_ID)
 				rewardGiftId = granted.id
 			}
+			const rewardSelectionId =
+				selection === null ? null : (await offerRewardSelection(c, id, selection)).id
 			// The tokens ride in a second box — after the reward's own, so the player sees the
 			// reward they asked for first — while the player's daily allowance has room. Same
 			// order as the currency reward above: balance first, then the box that shows it.
 			let tokensGiftId: number | null = null
 			let tokensToday: number | null = null
 			// Plus doubles both the payout and the cap.
-			const tokenMultiplier = (await isSubscriber(c)) ? PLUS_GAME_REWARD_TOKEN_MULTIPLIER : 1
+			const tokenMultiplier = subscriber ? PLUS_GAME_REWARD_TOKEN_MULTIPLIER : 1
 			const rewardTokens = GAME_REWARD_TOKENS * tokenMultiplier
 			if (TOKEN_REWARD_TYPES.has(rewardType)) {
 				tokensToday = await claimAllowance(
@@ -8383,11 +8817,209 @@ const app = new Hono<App>({ strict: false })
 				levelsGained: gained?.levelsGained,
 				levelXp: gained?.progression.XP,
 				giftId: rewardGiftId,
+				rewardSelectionId,
 				tokens: tokensGiftId === null ? 0 : rewardTokens,
 				tokensToday,
 				tokensGiftId,
 			})
 			return c.json([])
+		}
+	)
+
+	// Pick an option of an open reward selection. [Authorize]. The client posts the selection's
+	// id and the picked option's `GiftDropId` (form fields `rewardSelectionId`, `giftDropId`) —
+	// or option 1's, when the player let `Rewards.SelectionTimeout` run out. The selection is
+	// TAKEN (deleted) in the same statement that reads it, so a pick is paid once however many
+	// times it is posted; the option is then granted like any gift-drop and its box announced
+	// on GiftPackageRewardSelectionReceived. `Subscriber_GiftDrop3` is only on a selection made
+	// for a Rec Room Plus member, so only they can pick it.
+	//
+	// Answers the client's RecNetResult envelope: `Success: false` (still 200) for a selection
+	// that isn't the caller's open one, or an id that isn't one of its options — the
+	// selection is left open in that case.
+	.post(
+		'/api/gamerewards/v1/select',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Pick a reward selection option',
+			description: [
+				'Grants the option whose `GiftDropId` is `giftDropId` from the caller’s open selection',
+				'`rewardSelectionId` and closes the selection; its box arrives on',
+				'GiftPackageRewardSelectionReceived. A selection that is not the caller’s, already',
+				'picked, or an id that is not one of its options answers `Success: false`.',
+			].join(' '),
+			security: AUTHED,
+			requestBody: form(GameRewardSelectRequest, 'The selection and the option picked'),
+			responses: {
+				200: json(GameRewardSelectResponse, 'The outcome'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			const field = (name: string) => {
+				const v = body[name] ?? c.req.query(name)
+				return typeof v === 'string' ? Number(v) : Number.NaN
+			}
+			const selectionId = field('rewardSelectionId')
+			const giftDropId = field('giftDropId')
+			const fail = (error: string) => c.json({ Success: false, Error: error, error_id: null })
+			if (!Number.isSafeInteger(selectionId) || !Number.isSafeInteger(giftDropId)) {
+				return fail('rewardSelectionId and giftDropId are required')
+			}
+			const taken = await takeRewardSelection<RewardSelectionData>(c.env.DB, id, selectionId)
+			if (taken === null) return fail('no open reward selection with that id')
+			const { data } = taken
+			const options = [data.GiftDrop1, data.GiftDrop2, data.GiftDrop3, data.Subscriber_GiftDrop3]
+			const picked = options.find((o) => o !== null && o.GiftDropId === giftDropId) ?? null
+			if (picked === null) {
+				await restoreRewardSelection(c.env.DB, id, taken)
+				return fail('that option is not part of the selection')
+			}
+			// Whether any of the pick has been paid yet: once it has, the selection stays closed so
+			// a retry can't pay it again.
+			let paid = false
+			try {
+				// A currency option is credited here: `grantGiftDrop` grants items, not balances.
+				if (picked.Currency > 0 && picked.CurrencyType !== CurrencyType.Invalid) {
+					const startingTokens = intVar(c.env.STARTING_TOKENS, DEFAULT_STARTING_TOKENS)
+					await ensureStartingBalances(c.env.DB, id, startingTokens)
+					const balance = await creditCurrency(
+						c.env.DB,
+						id,
+						picked.CurrencyType,
+						picked.Currency,
+						startingTokens
+					)
+					paid = true
+					await pushBalanceUpdate(c, id, picked.CurrencyType, balance)
+				}
+				const granted = await grantGiftDrop(c, id, picked, data.Message)
+				paid = true
+				await pushGiftReceived(
+					c,
+					id,
+					granted,
+					data.Message,
+					COACH_ACCOUNT_ID,
+					data.GiftContext,
+					NotificationType.GiftPackageRewardSelectionReceived
+				)
+				logger.info('reward selection picked', {
+					accountId: id,
+					rewardSelectionId: selectionId,
+					giftDropId,
+					giftId: granted.id,
+					avatarItemDesc: granted.drop.AvatarItemDesc,
+					equipmentModificationGuid: granted.drop.EquipmentModificationGuid,
+				})
+			} catch (err) {
+				// Nothing was paid: reopen the selection so the pick can be retried.
+				if (!paid) await restoreRewardSelection(c.env.DB, id, taken)
+				throw err
+			}
+			return c.json({ Success: true, Error: null, error_id: null })
+		}
+	)
+
+	// Generate the gift a player earned in a room — above all a QUEST PODIUM's: after the boss the
+	// client asks for a box under its rank's GiftContext (`Quest_Goblin_S` = 4003 for an S-rank
+	// Golden Trophy, `Quest_Pirate1_X` = 4104 for a fully completed Isle of Lost Skulls) and spawns
+	// what comes back on the podium. Called on the `api` host, which forwards it here: the box is
+	// granted and stored like any other reward, so the item is owned and the box can be consumed.
+	//
+	// A quest rank pays one of that RANK'S OWN cosmetics the player lacks (see pickPodiumReward),
+	// once per rank per hour (`$podium` in reward_status — the request is client-driven, so
+	// without it the S cosmetics could be farmed by asking). Anything else — another context, the
+	// cooldown, or a player who owns the whole table — gets the old token gift: a random amount,
+	// unstored (`Id` 0), as this endpoint always answered.
+	.post(
+		'/api/avatar/v2/gifts/generate',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Generate an earned gift (quest podium)',
+			description: [
+				'A quest rank `GiftContext` (`Quest_Goblin_S`/4003, `Quest_Pirate1_X`/4104, …) grants one',
+				'of that rank’s own cosmetics the caller doesn’t own — falling back to the lower ranks’',
+				'items — in a stored box, at most once per rank per hour. Any other context, or none left',
+				'to give, answers an unstored token gift (`Id` 0). Forwarded from the `api` worker.',
+			].join(' '),
+			security: AUTHED,
+			requestBody: form(GenerateGiftRequest, 'Where the gift was earned'),
+			responses: {
+				200: json(GeneratedGift, 'The gift, as the client’s GiftPackage'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			const rawContext = typeof body.GiftContext === 'string' ? body.GiftContext.trim() : ''
+			const contextNumber = /^-?\d+$/.test(rawContext)
+				? Number.parseInt(rawContext, 10)
+				: (QUEST_RANK_CONTEXT_IDS[rawContext] ?? 0)
+			const message = typeof body.Message === 'string' ? body.Message : ''
+			const xp = typeof body.Xp === 'string' ? Number.parseInt(body.Xp, 10) || 0 : 0
+
+			const questKey = QUEST_RANK_BY_CONTEXT.get(contextNumber)
+			if (questKey !== undefined) {
+				const reward = await pickPodiumReward(c.env.DB, id, questKey)
+				const claimed =
+					reward === null
+						? null
+						: await claimReward(c.env.DB, id, PODIUM_REWARD_TYPE, String(contextNumber))
+				if (reward !== null && claimed !== null) {
+					const itemKey = reward.AvatarItemDesc || reward.EquipmentModificationGuid
+					const drop = toQuestRewardDrop(
+						reward,
+						itemKey ? await getCatalogItem(c.env.DB, itemKey) : null,
+						0
+					)
+					const granted = await grantGiftDrop(c, id, drop, message)
+					logger.info('quest podium reward granted', {
+						accountId: id,
+						quest: questKey,
+						giftId: granted.id,
+						avatarItemDesc: granted.drop.AvatarItemDesc,
+						equipmentModificationGuid: granted.drop.EquipmentModificationGuid,
+					})
+					return c.json(giftPackagePayload(granted, message, COACH_ACCOUNT_ID, contextNumber))
+				}
+				logger.info('quest podium paid tokens', {
+					accountId: id,
+					quest: questKey,
+					reason: reward === null ? 'owns every reward' : 'cooldown',
+				})
+			}
+
+			const currency =
+				GENERATED_GIFT_TOKEN_AMOUNTS[
+					Math.floor(Math.random() * GENERATED_GIFT_TOKEN_AMOUNTS.length)
+				] ?? 10
+			return c.json({
+				Id: 0,
+				FromPlayerId: COACH_ACCOUNT_ID,
+				ConsumableItemDesc: '',
+				AvatarItemDesc: '',
+				FriendlyName: '',
+				// A token box holds no avatar item: null, or the client goes looking for type 0.
+				AvatarItemType: null,
+				EquipmentPrefabName: '',
+				EquipmentModificationGuid: '',
+				CurrencyType: CurrencyType.RecCenterTokens,
+				Currency: currency,
+				Xp: xp,
+				Level: 0,
+				Platform: -1,
+				PlatformsToSpawnOn: -1,
+				BalanceType: 0,
+				GiftContext: contextNumber,
+				GiftRarity: 20,
+				Message: message,
+			})
 		}
 	)
 

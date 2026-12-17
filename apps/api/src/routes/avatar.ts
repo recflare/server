@@ -446,10 +446,10 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			tags: ['Avatar'],
 			summary: 'Generate a gift box',
 			description:
-				'Mint the gift box a player earned (levelling up, a room reward). With no ' +
-				'EarnableRewards catalog wired up this always falls back to a token gift of a ' +
-				'random amount, and the box is not persisted — its `Id` is 0 and it cannot be ' +
-				'opened through the `econ` worker’s consume endpoint.',
+				'Mint the gift box a player earned — a quest podium’s, above all. Forwarded to the ' +
+				'`econ` worker (the ECON binding), which grants a quest rank’s own cosmetic in a ' +
+				'stored box and answers anything else with a token gift of a random amount that is ' +
+				'not persisted (`Id` 0). Without the binding, this worker answers the token gift itself.',
 			security: AUTHED,
 			requestBody: form(GenerateGiftRequest, 'Where the gift was earned'),
 			responses: {
@@ -461,6 +461,17 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
 
+			// `econ` grants it: a quest podium's rank cosmetic is an item, owned and boxed like any
+			// other reward (see econ's route of the same path). Forwarded untouched — the bearer and
+			// the form body ride along.
+			// The response is re-wrapped: one from a service binding has immutable headers, which
+			// the middleware after this handler (CORS, logging) needs to set.
+			if (c.env.ECON) {
+				const forwarded = await c.env.ECON.fetch(c.req.raw)
+				return new Response(forwarded.body, forwarded)
+			}
+
+			// Unbound (a local setup without econ): the old token gift.
 			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
 			const giftContext =
 				typeof body.GiftContext === 'string' ? Number.parseInt(body.GiftContext, 10) || 0 : 0

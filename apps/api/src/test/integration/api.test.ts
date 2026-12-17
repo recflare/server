@@ -5491,6 +5491,29 @@ describe('account', () => {
 })
 
 describe('auth-gated endpoints', () => {
+	// The quest podium's gift is granted by `econ`: this worker checks the token and forwards the
+	// request untouched (the ECON binding is a stub that echoes what it got).
+	test('POST /api/avatar/v2/gifts/generate is forwarded to econ, bearer and body intact', async () => {
+		const anon = await exports.default.fetch(`${ORIGIN}/api/avatar/v2/gifts/generate`, {
+			method: 'POST',
+		})
+		expect(anon.status).toBe(401)
+		const auth = await bearer('42')
+		const res = await exports.default.fetch(`${ORIGIN}/api/avatar/v2/gifts/generate`, {
+			method: 'POST',
+			headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: 'GiftContext=4003&Message=S%20Rank',
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({
+			forwardedTo: 'econ',
+			method: 'POST',
+			path: '/api/avatar/v2/gifts/generate',
+			authorization: auth.Authorization,
+			body: 'GiftContext=4003&Message=S%20Rank',
+		})
+	})
+
 	test('401 without a bearer token', async () => {
 		const res = await exports.default.fetch(`${ORIGIN}/api/consumables/v2/getUnlocked`)
 		expect(res.status).toBe(401)
