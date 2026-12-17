@@ -38,6 +38,7 @@ import {
 	SCHEMA_DDL as REPORTS_SCHEMA_DDL,
 } from '../../../../api/src/reports-db'
 import { PLATFORM_SCHEMA_DDL } from '../../../../auth/src/platform-db'
+import { ChatThreadType, createThread, THREAD_SCHEMA_DDL } from '../../../../chat/src/thread-db'
 import { scheduled } from '../../match.app'
 
 import type { Env } from '../../context'
@@ -139,6 +140,25 @@ const TEST_ROOMS = [
 			{ SubRoomId: 34, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 10 },
 			{ SubRoomId: 35, UnitySceneId: SECOND_SUBROOM_SCENE, MaxPlayers: 6 },
 		],
+	},
+	{
+		// Interchangeable arenas: a matchmake naming no subroom joins the busiest one.
+		RoomId: 120,
+		Name: 'Paintball',
+		IsDorm: false,
+		Accessibility: 1,
+		SubRooms: [
+			{ SubRoomId: 120, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 10, Accessibility: 1 },
+			{ SubRoomId: 121, UnitySceneId: SECOND_SUBROOM_SCENE, MaxPlayers: 8, Accessibility: 1 },
+		],
+	},
+	{
+		// Five seats, used only by the party-capacity test.
+		RoomId: 130,
+		Name: 'PartyRoom',
+		IsDorm: false,
+		Accessibility: 1,
+		SubRooms: [{ SubRoomId: 130, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 5 }],
 	},
 	{
 		// Public, 10 seats, used only by the popularity test — so its instance counts are
@@ -329,6 +349,9 @@ beforeAll(async () => {
 	// Platform identity links (owned by the auth worker) — a ban also reaches the
 	// accounts sharing a proven identity with the banned one.
 	for (const stmt of PLATFORM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// Chat threads (owned by the chat worker) — a party is a party thread, and
+	// `ShouldKeepPlayerWithParty` looks its members up there.
+	for (const stmt of THREAD_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Custom avatar items (owned by the api worker) — every room read joins the published
 	// room badges from this table.
 	for (const stmt of CUSTOM_AVATAR_ITEM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -967,6 +990,52 @@ describe('public endpoints', () => {
 					.bind(row.data, row.sub_room_id)
 					.run()
 		}
+	})
+
+	test('^Paintball with no subroom named joins its busiest arena, not the first', async () => {
+		const matchmake = async (path: string, player: string) => {
+			const res = await exports.default.fetch(ORIGIN + path, {
+				method: 'POST',
+				headers: { ...(await bearer(player)), 'Content-Type': 'application/json' },
+				body: JSON.stringify({ JoinMode: 0 }),
+			})
+			expect(res.status).toBe(200)
+			const body = (await res.json()) as {
+				ErrorCode: number
+				RoomInstance: {
+					RoomInstanceId: number
+					SubRoomId: number
+					Location: string
+					MaxCapacity: number
+				}
+			}
+			expect(body.ErrorCode).toBe(0)
+			return body.RoomInstance
+		}
+
+		// Nobody playing anywhere: the default entrance, as for any room.
+		const lone = await matchmake('/matchmake/v2/room/Paintball', '12001')
+		expect(lone.SubRoomId).toBe(120)
+
+		// Two players head into the second arena by name...
+		const arena = await matchmake('/matchmake/v2/room/120/121', '12002')
+		expect((await matchmake('/matchmake/v2/room/120/121', '12003')).RoomInstanceId).toBe(
+			arena.RoomInstanceId
+		)
+
+		// ...so the next player naming no arena joins them there, with that arena's scene.
+		const joined = await matchmake('/matchmake/v2/room/120', '12004')
+		expect(joined).toMatchObject({
+			RoomInstanceId: arena.RoomInstanceId,
+			SubRoomId: 121,
+			Location: SECOND_SUBROOM_SCENE,
+			MaxCapacity: 8,
+		})
+
+		// An explicitly named arena is still authoritative.
+		expect((await matchmake('/matchmake/v2/room/120/120', '12005')).RoomInstanceId).toBe(
+			lone.RoomInstanceId
+		)
 	})
 
 	test('the /matchmake/v2 routes take a JSON body and answer the PascalCase envelope', async () => {
@@ -4723,6 +4792,115 @@ describe('auth-gated endpoints', () => {
 			})
 		).json()) as { ErrorCode: number }
 		expect(bySender.ErrorCode).toBe(0)
+	})
+
+	test('AutoFollow sends no party invites; ShouldKeepPlayerWithParty joins a party member', async () => {
+		type Sent = { playerId: number }
+		const hub = () => env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+		await hub().fetch('http://do/all', { method: 'DELETE' })
+		const matchmake = async (path: string, player: string, body: Record<string, unknown>) => {
+			const res = await exports.default.fetch(ORIGIN + path, {
+				method: 'POST',
+				headers: { ...(await bearer(player)), 'Content-Type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+			expect(res.status).toBe(200)
+			const json = (await res.json()) as {
+				ErrorCode: number
+				RoomInstance: { RoomInstanceId: number; SubRoomId: number; IsPrivate: boolean }
+			}
+			expect(json.ErrorCode).toBe(0)
+			return json.RoomInstance
+		}
+
+		// 9870 and 9871 are a party: a party chat thread with the two of them on it.
+		await createThread(env.DB, [9870, 9871], null, undefined, ChatThreadType.Party)
+
+		// The leader heads into a private session of subroom 35 with the party auto-following:
+		// the member's game matchmakes on its own, so nobody is sent an invite.
+		const leader = await matchmake('/matchmake/v2/room/77/35', '9870', {
+			AdditionalPlayersAutoFollow: true,
+			AdditionalPlayerIds: [9871],
+			JoinMode: 2,
+		})
+		const frames = (await (await hub().fetch('http://do/all')).json()) as Sent[]
+		expect(frames.filter((f) => f.playerId === 9871)).toEqual([])
+
+		// The member's own matchmake, kept with the party, joins the leader — private session
+		// and all — even naming no subroom.
+		expect(
+			await matchmake('/matchmake/v2/room/77', '9871', {
+				ShouldKeepPlayerWithParty: true,
+				JoinMode: 2,
+			})
+		).toMatchObject({ RoomInstanceId: leader.RoomInstanceId, SubRoomId: 35, IsPrivate: true })
+
+		// Not in the party: the flag finds nobody, and the private matchmake gets its own.
+		const stranger = await matchmake('/matchmake/v2/room/77/35', '9872', {
+			ShouldKeepPlayerWithParty: true,
+			JoinMode: 2,
+		})
+		expect(stranger.RoomInstanceId).not.toBe(leader.RoomInstanceId)
+
+		// Without the flag a party member matchmakes as normal too.
+		await env.DB.prepare('DELETE FROM presence WHERE account_id = 9871').run()
+		const unflagged = await matchmake('/matchmake/v2/room/77/35', '9871', { JoinMode: 2 })
+		expect(unflagged.RoomInstanceId).not.toBe(leader.RoomInstanceId)
+
+		// A room no party member is in: matchmake as normal.
+		expect(
+			(await matchmake('/matchmake/v2/room/2', '9871', { ShouldKeepPlayerWithParty: true }))
+				.RoomInstanceId
+		).toBeGreaterThan(0)
+
+		// The form encoding's `True` counts too.
+		const form = await exports.default.fetch(`${ORIGIN}/matchmake/room/77`, {
+			method: 'POST',
+			headers: {
+				...(await bearer('9871')),
+				'Content-Type': 'application/x-www-form-urlencoded',
+			},
+			body: 'ShouldKeepPlayerWithParty=True&JoinMode=2',
+		})
+		expect(
+			((await form.json()) as { roomInstance: { roomInstanceId: number } }).roomInstance
+		).toMatchObject({ roomInstanceId: leader.RoomInstanceId })
+	})
+
+	test('a party with nobody in the room is placed where the whole party fits', async () => {
+		const matchmake = async (player: string, keepWithParty = false) => {
+			const res = await exports.default.fetch(`${ORIGIN}/matchmake/v2/room/130`, {
+				method: 'POST',
+				headers: { ...(await bearer(player)), 'Content-Type': 'application/json' },
+				body: JSON.stringify({ JoinMode: 0, ShouldKeepPlayerWithParty: keepWithParty }),
+			})
+			const json = (await res.json()) as {
+				ErrorCode: number
+				RoomInstance: { RoomInstanceId: number }
+			}
+			expect(json.ErrorCode).toBe(0)
+			return json.RoomInstance.RoomInstanceId
+		}
+
+		// Three strangers fill instance A to 3 of 5: two seats left.
+		const a = await matchmake('13001')
+		expect(await matchmake('13002')).toBe(a)
+		expect(await matchmake('13003')).toBe(a)
+
+		// A party of three, nobody in the room yet: A can't take all of them, so a fresh
+		// instance is opened instead of splitting the party.
+		await createThread(env.DB, [13010, 13011, 13012], null, undefined, ChatThreadType.Party)
+		const b = await matchmake('13010', true)
+		expect(b).not.toBe(a)
+		// The rest of the party then finds their member there.
+		expect(await matchmake('13011', true)).toBe(b)
+
+		// A lone player without the flag still joins the busiest instance, seats permitting.
+		expect(await matchmake('13004')).toBe(a) // A: 4 of 5
+
+		// A party of two skips A (one seat) for B (three seats).
+		await createThread(env.DB, [13020, 13021], null, undefined, ChatThreadType.Party)
+		expect(await matchmake('13020', true)).toBe(b)
 	})
 
 	test('POST /matchmake/invite/:id lands the invitee in the inviter’s instance', async () => {

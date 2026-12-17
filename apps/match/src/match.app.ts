@@ -28,6 +28,8 @@ import {
 	getJoinableInstance,
 	getLatestRoomInviteBetween,
 	getMostActiveClubhouses,
+	getMostFilledJoinableInstance,
+	getPartyMemberInstance,
 	getPlayerDormRoom,
 	getPlayerIdsInRoom,
 	getPlayerRoomFlags,
@@ -107,6 +109,7 @@ import {
 import { censorSwears, removeUnrenderableText } from '../../api/src/sanitize'
 // Value import of the notify worker's NotificationType enum (its bundle has no runtime
 // deps), so /invite sends a typed MessageReceived frame instead of a magic number.
+import { getPartyMemberIds } from '../../chat/src/thread-db'
 import { NotificationType } from '../../notify/src/notification-types'
 import {
 	ActiveClubhouseDto,
@@ -1367,6 +1370,34 @@ function instanceFieldsFromRoom(room: Room, subRoomId?: number) {
 }
 
 /**
+ * Rooms whose subrooms are interchangeable lobbies of one game, compared without the `^`
+ * instance prefix and case-insensitively. A matchmake into one that names no subroom
+ * joins the busiest of them (see {@link resolveRoomInstance}) instead of the first.
+ */
+const FILL_FIRST_ROOMS = new Set(['paintball', 'lasertag'])
+
+function isFillFirstRoom(room: Room): boolean {
+	return (
+		typeof room.Name === 'string' &&
+		FILL_FIRST_ROOMS.has(room.Name.replace(/^\^/, '').toLowerCase())
+	)
+}
+
+/**
+ * The subrooms a matchmake naming none may land in: the public ones, the same entrances
+ * {@link instanceFieldsFromRoom} defaults to — or only the first subroom when none is
+ * public, as there the first one is the entrance.
+ */
+function entrySubRooms(room: Room): Array<Record<string, unknown>> {
+	const subRooms = (Array.isArray(room.SubRooms) ? room.SubRooms : []) as Array<
+		Record<string, unknown>
+	>
+	const valid = subRooms.filter((s) => typeof s.SubRoomId === 'number')
+	const entrances = valid.filter((s) => s.Accessibility === Accessibility.Public)
+	return entrances.length > 0 ? entrances : valid.slice(0, 1)
+}
+
+/**
  * Build the client instance wire shape from a stored room plus the live instance's
  * id + Photon room id (both come from the `room_instance` table so joiners of the
  * same instance share them).
@@ -1547,6 +1578,16 @@ function fieldInt(fields: Record<string, unknown>, name: string): number | undef
 }
 
 /**
+ * A field as a boolean — JSON sends `true`/`false`, the form encoding `True`/`False`.
+ * Anything else (absent, garbage) reads as false.
+ */
+function fieldBool(fields: Record<string, unknown>, name: string): boolean {
+	const value = field(fields, name)
+	if (typeof value === 'boolean') return value
+	return typeof value === 'string' && value.trim().toLowerCase() === 'true'
+}
+
+/**
  * The `CorrelationId` the client tagged this matchmake with. The client generates one
  * per matchmake attempt and refuses the session ("Unable to connect to game session")
  * unless the response carries the same GUID back, so this is echoed on EVERY matchmake
@@ -1669,16 +1710,26 @@ async function readJoinMode(c: Context<App>): Promise<number> {
 }
 
 /**
- * Read the room-matchmake body once: `JoinMode` (2 = private) plus the party members to
- * pull along (`AdditionalPlayerIds`). The 2023 client posts its party on a room matchmake
+ * Read the room-matchmake body once: `JoinMode` (2 = private), the party members to
+ * pull along (`AdditionalPlayerIds`), and the two party flags.
+ *
+ * - `AdditionalPlayersAutoFollow`: the client will send those members after the caller
+ *   ITSELF — each of their games issues its own matchmake — so no invite is sent.
+ * - `ShouldKeepPlayerWithParty`: the caller wants to land with their party (their party
+ *   chat thread), so an instance of the room one of them is already in is joined first.
+ *
+ * `AdditionalPlayerIds`: the 2023 client posts its party on a room matchmake
  * so they can be invited into the instance the leader lands in; there it's a REPEATED form
  * field (one id each, never comma-separated), while the v2 client sends a JSON array — or
  * `null` when the player is alone, which is not an empty array and must not parse as one
  * bad id. Ids are parsed defensively, de-duplicated, and non-positive/garbage dropped.
  */
-async function readMatchmakeBody(
-	c: Context<App>
-): Promise<{ joinMode: number; additionalPlayerIds: number[] }> {
+async function readMatchmakeBody(c: Context<App>): Promise<{
+	joinMode: number
+	additionalPlayerIds: number[]
+	autoFollow: boolean
+	keepWithParty: boolean
+}> {
 	const body = await readRequestFields(c)
 	const joinMode = fieldInt(body, 'JoinMode') ?? 0
 
@@ -1700,7 +1751,12 @@ async function readMatchmakeBody(
 				.filter((n) => Number.isFinite(n) && n > 0)
 		),
 	]
-	return { joinMode, additionalPlayerIds }
+	return {
+		joinMode,
+		additionalPlayerIds,
+		autoFollow: fieldBool(body, 'AdditionalPlayersAutoFollow'),
+		keepWithParty: fieldBool(body, 'ShouldKeepPlayerWithParty'),
+	}
 }
 
 /**
@@ -1864,7 +1920,9 @@ async function resolveRoomInstance(
 	requestedSubRoomId?: number,
 	gateOnAccessibility: AccessibilityGate = false,
 	eventId = 0,
-	hosts?: () => Promise<readonly number[]>
+	hosts?: () => Promise<readonly number[]>,
+	/** `ShouldKeepPlayerWithParty`: join an instance a party member is in before anything else. */
+	keepWithParty = false
 ): Promise<ResolvedInstance> {
 	const id = Number.parseInt(roomKey, 10)
 	const requested = Number.isNaN(id)
@@ -1874,7 +1932,7 @@ async function resolveRoomInstance(
 
 	const { room, subRoomId } = await substituteRoom(c, requested, requestedSubRoomId)
 
-	const f = instanceFieldsFromRoom(room, subRoomId)
+	let f = instanceFieldsFromRoom(room, subRoomId)
 	// An event's instances are named after the event: the 2026 client's profile and friends
 	// status shows only the instance's name, so this is how "in <event>" reaches it.
 	if (eventId > 0) {
@@ -1968,9 +2026,10 @@ async function resolveRoomInstance(
 	// session of an unpublished room — need the read; a private matchmake into a
 	// published room always gets a fresh instance.)
 	const reusesInstance = unpublished || !privateInstance
-	const currentInstanceId = reusesInstance
-		? (await getPresence<RoomInstance>(c.env.DB, ownerId))?.roomInstance?.roomInstanceId
-		: undefined
+	const currentInstanceId =
+		reusesInstance || keepWithParty
+			? (await getPresence<RoomInstance>(c.env.DB, ownerId))?.roomInstance?.roomInstanceId
+			: undefined
 	// The same BUILD (the date, with the client's point release dropped), with GAME_VERSION
 	// standing in for a token that names none. It scopes the search below and is stamped on
 	// the instance when one is created, which is what keeps a session to a single client
@@ -1986,14 +2045,62 @@ async function resolveRoomInstance(
 	// An event's sessions are its own: an event matchmake reuses only an instance stamped
 	// with that event (and stamps the one it creates), and a room matchmake — `eventId` 0
 	// — never reuses an event's.
-	let instance = unpublished
+	//
+	// A game room whose subrooms are interchangeable arenas (^Paintball, ^LaserTag), entered
+	// with no subroom named, first looks across ALL its entry subrooms and joins the busiest
+	// one — otherwise everyone is funnelled into the first arena while a game is waiting for
+	// players in the next. Its subroom then decides the instance's scene, capacity and blob.
+	//
+	// Before any of that, a caller asking to be kept with their party (their party chat
+	// thread) joins the instance of this room the most of them are already in — private,
+	// in progress or not, since a party member isn't a stranger those keep out. A named
+	// subroom still scopes it. A party with nobody here matchmakes as normal, but TOGETHER: the ordinary search below only
+	// takes an instance with a free slot for every one of them (the caller included), and
+	// when none has, a fresh instance is opened for the party.
+	const partyMemberIds = keepWithParty ? await getPartyMemberIds(c.env.DB, ownerId) : []
+	const seats = partyMemberIds.length + 1
+	let instance = keepWithParty
+		? await getPartyMemberInstance(
+				c.env.DB,
+				f.roomId,
+				gameVersion,
+				partyMemberIds,
+				eventId,
+				subRoomId,
+				currentInstanceId
+			)
+		: null
+	// The session the caller lands in decides whether it reads as private, and its subroom
+	// what scene, capacity and blob they're served.
+	let joinedPrivate = privateInstance
+	if (instance) {
+		joinedPrivate = instance.isPrivate
+		f = { ...instanceFieldsFromRoom(room, instance.subRoomId), name: f.name }
+	}
+	instance ??=
+		subRoomId === undefined && !privateInstance && eventId === 0 && isFillFirstRoom(room)
+			? await getMostFilledJoinableInstance(
+					c.env.DB,
+					f.roomId,
+					gameVersion,
+					entrySubRooms(room).map((s) => ({
+						subRoomId: s.SubRoomId as number,
+						joinInProgress: s.SupportsJoinInProgress === true,
+					})),
+					currentInstanceId,
+					seats
+				)
+			: null
+	if (instance) f = { ...instanceFieldsFromRoom(room, instance.subRoomId), name: f.name }
+	instance ??= unpublished
 		? await getSharedPrivateInstance(
 				c.env.DB,
 				f.roomId,
 				gameVersion,
 				f.subRoomId,
 				currentInstanceId,
-				eventId
+				eventId,
+				seats
 			)
 		: privateInstance
 			? null
@@ -2004,7 +2111,8 @@ async function resolveRoomInstance(
 					f.subRoomId,
 					currentInstanceId,
 					eventId,
-					f.supportsJoinInProgress
+					f.supportsJoinInProgress,
+					seats
 				)
 	if (!instance) {
 		instance = await createRoomInstance(c.env.DB, {
@@ -2028,7 +2136,7 @@ async function resolveRoomInstance(
 		instance: roomInstanceFromRoom(
 			c.env,
 			room,
-			privateInstance,
+			joinedPrivate,
 			instance.roomInstanceId,
 			instance.photonRoomId,
 			f.subRoomId,
@@ -2063,7 +2171,7 @@ async function resolveRoomInstance(
 async function matchmakeIntoRoom(c: Context<App>) {
 	const id = await authedId(c)
 	if (id === null) return unauthorized(c)
-	const { joinMode, additionalPlayerIds } = await readMatchmakeBody(c)
+	const { joinMode, additionalPlayerIds, autoFollow, keepWithParty } = await readMatchmakeBody(c)
 	const rawSubRoomId = c.req.param('subRoomId')
 	const subRoomId = rawSubRoomId === undefined ? undefined : Number.parseInt(rawSubRoomId, 10)
 	const roles = await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get())
@@ -2076,12 +2184,16 @@ async function matchmakeIntoRoom(c: Context<App>) {
 		subRoomId,
 		// Named by id, so the room's own accessibility is the gate (canEnterRoom): an
 		// unpublished room refuses everyone but its people, its invitees and staff with 25.
-		staff ? 'staff' : true
+		staff ? 'staff' : true,
+		0,
+		undefined,
+		keepWithParty
 	)
 	if (!instance) return matchmakeResult(c, errorCode, null)
 	await enterRoom(c, id, instance)
-	// Pull the caller's party (AdditionalPlayerIds) into the instance they landed in.
-	await inviteParty(c, id, additionalPlayerIds, instance)
+	// Pull the caller's party (AdditionalPlayerIds) into the instance they landed in —
+	// unless their games follow on their own (AutoFollow), matchmaking after the caller.
+	if (!autoFollow) await inviteParty(c, id, additionalPlayerIds, instance)
 	return matchmakeResult(c, 0, instance)
 }
 
@@ -3031,7 +3143,8 @@ const app = new Hono<App>()
 				return matchmakeResult(c, EVENT_IS_PRIVATE, null)
 			}
 
-			const { joinMode, additionalPlayerIds } = await readMatchmakeBody(c)
+			const { joinMode, additionalPlayerIds, autoFollow, keepWithParty } =
+				await readMatchmakeBody(c)
 			// The event id scopes the session: the caller joins an instance already stamped
 			// with this event, or opens one that is — never the room's ordinary instances.
 			const { instance, errorCode } = await resolveRoomInstance(
@@ -3044,11 +3157,12 @@ const app = new Hono<App>()
 				eventId,
 				// An event in an unpublished room is open to its guests only if the event's
 				// creator has standing on that room (see resolveRoomInstance).
-				async () => [event.CreatorPlayerId]
+				async () => [event.CreatorPlayerId],
+				keepWithParty
 			)
 			if (!instance) return matchmakeResult(c, errorCode, null)
 			await enterRoom(c, id, instance)
-			await inviteParty(c, id, additionalPlayerIds, instance)
+			if (!autoFollow) await inviteParty(c, id, additionalPlayerIds, instance)
 			return matchmakeResult(c, 0, instance)
 		}
 	)
