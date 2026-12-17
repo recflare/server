@@ -9288,6 +9288,14 @@ describe('econ endpoints', () => {
 		expect((await drainFrames()).map((f) => f.notificationType)).not.toContain(
 			NotificationType.RewardSelectionReceived
 		)
+		// Stunt Runner's manager is a quest manager: its run ends on the podium too, so no pick.
+		const stunt = await exports.default.fetch(`${ORIGIN}/api/gamerewards/v1/request`, {
+			method: 'POST',
+			headers: { ...(await bearer('89')), 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: 'rewardType=PostQuestActivity&giftContext=StuntRunner_TheMainEvent_S',
+		})
+		expect(stunt.status).toBe(200)
+		expect(await pendingSelections('89')).toEqual([])
 	})
 
 	test('the quest podium (gifts/generate) pays the rank’s own cosmetic, once per rank per hour', async () => {
@@ -9361,6 +9369,24 @@ describe('econ endpoints', () => {
 		const crescendoSS = await generate('93', 'Quest_Dracula1_SS', 'SS Rank!')
 		expect(crescendoSS).toMatchObject({ GiftContext: 4206 })
 		expect(dracula).toContain(crescendoSS.AvatarItemDesc)
+
+		// Stunt Runner ends on the same podium: S pays a Stunt Green/Red piece, SS (by name) the
+		// Feathered Hair.
+		const sStunt = [...descs('StuntRunner_TheMainEvent_S')].filter(
+			(d) => !descs('StuntRunner_TheMainEvent_A').has(d)
+		)
+		expect(sStunt).toHaveLength(4)
+		const stuntS = await generate('191', '11004')
+		expect(stuntS).toMatchObject({ GiftContext: 11004 })
+		expect(sStunt).toContain(stuntS.AvatarItemDesc)
+		const feathered = [...descs('StuntRunner_TheMainEvent_SS')].filter(
+			(d) => !descs('StuntRunner_TheMainEvent_S').has(d)
+		)
+		expect(feathered).toHaveLength(1)
+		expect(await generate('191', 'StuntRunner_TheMainEvent_SS', 'SS Rank!')).toMatchObject({
+			AvatarItemDesc: feathered[0],
+			GiftContext: 11007,
+		})
 
 		// A context that isn't a quest rank keeps the token gift.
 		expect(await generate('91', '50', 'Level up')).toMatchObject({ Id: 0, AvatarItemDesc: '' })

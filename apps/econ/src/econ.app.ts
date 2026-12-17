@@ -3168,22 +3168,27 @@ async function offerRewardSelection(
 // ---- Quest podium rewards --------------------------------------------------------------------
 
 /**
- * Whether a `giftContext` names a QUEST rank (`Quest_Goblin_S`, `Quest_Pirate1_X`, …). A quest
+ * Whether a `giftContext` names a QUEST rank (`Quest_Goblin_S`, `Quest_Pirate1_X`, …, and Stunt
+ * Runner's `StuntRunner_TheMainEvent_S`, whose manager is a quest manager). A quest
  * pays its item on the podium in its final room (`POST /api/avatar/v2/gifts/generate`), so the
  * game reward asked for after it (`request`) offers no item of its own: no selection, no direct
  * prize — just its XP and tokens.
  */
-const isQuestRankContext = (giftContext: string) => giftContext.startsWith('Quest_')
+const isQuestRankContext = (giftContext: string) =>
+	giftContext.startsWith('Quest_') || giftContext.startsWith('StuntRunner_')
 
 /** A quest's ranks, lowest first: each rank's table in `quest-rewards.json` is the one below plus its own items. */
-const QUEST_RANK_ORDER = ['C', 'B', 'A', 'S', 'SS', 'X'] as const
+const QUEST_RANK_ORDER = ['D', 'C', 'B', 'A', 'S', 'SS', 'X'] as const
 
 /**
  * The client's `GiftContext` numbers for the quest ranks that have a reward table, by the
  * table's key — what the podium request posts as `GiftContext`. From the client's GiftContext
  * enum. Crescendo of the Blood Moon's (Quest_Dracula1_*) tables are a reconstruction — the
  * Vampire Hunter colour per rank and the Dracula set at SS, as the MIT-licensed Radicade server's
- * reward pools have them — since no original table survived.
+ * reward pools have them — since no original table survived. So are Stunt Runner's
+ * (StuntRunnerManager is a QuestManager, so it ends on the same podium request: the rank picks
+ * the item, the 1st-4th place only where the box spawns): Runner Green/Yellow (C) and
+ * Purple/Black (B), Stunt Fuchsia/Blue (A) and Green/Red (S), Feathered Hair at SS.
  */
 const QUEST_RANK_CONTEXT_IDS: Record<string, number> = {
 	Quest_Goblin_A: 4000,
@@ -3208,6 +3213,11 @@ const QUEST_RANK_CONTEXT_IDS: Record<string, number> = {
 	Quest_Dracula1_C: 4202,
 	Quest_Dracula1_S: 4203,
 	Quest_Dracula1_SS: 4206,
+	StuntRunner_TheMainEvent_A: 11000,
+	StuntRunner_TheMainEvent_B: 11001,
+	StuntRunner_TheMainEvent_C: 11002,
+	StuntRunner_TheMainEvent_S: 11004,
+	StuntRunner_TheMainEvent_SS: 11007,
 }
 
 /** {@link QUEST_RANK_CONTEXT_IDS} the other way round: context number → table key. */
