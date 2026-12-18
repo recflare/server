@@ -217,6 +217,28 @@ export interface PaidTokenGift extends TokenGift {
 	giftId: number
 }
 
+/** Compose a positive token grant with another mutation in one D1 transaction. */
+export function tokenGiftStatements(db: D1Database, gift: TokenGift, startingTokens: number) {
+	if (!Number.isSafeInteger(gift.amount) || gift.amount <= 0) throw new Error('Invalid token grant')
+	return [
+		db
+			.prepare(
+				'INSERT OR IGNORE INTO balance (account_id, currency_type, amount) VALUES (?1, ?2, ?3)'
+			)
+			.bind(gift.accountId, CurrencyType.RecCenterTokens, startingTokens),
+		db
+			.prepare(
+				'UPDATE balance SET amount = amount + ?3 WHERE account_id = ?1 AND currency_type = ?2 RETURNING amount'
+			)
+			.bind(gift.accountId, CurrencyType.RecCenterTokens, gift.amount),
+		db
+			.prepare(
+				'INSERT INTO received_gift (account_id, data, created_at) VALUES (?1, ?2, ?3) RETURNING id'
+			)
+			.bind(gift.accountId, JSON.stringify(gift.content), new Date().toISOString()),
+	]
+}
+
 /**
  * How many accounts one round of {@link payTokenGifts} writes at once. Every statement
  * binds three values per account, and D1 allows 100 bound parameters a statement.
