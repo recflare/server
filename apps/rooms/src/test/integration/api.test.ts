@@ -7311,6 +7311,29 @@ describe('rooms endpoints', () => {
 			expect(await (await post(`target=win&version=227&id=${A}`)).json()).toEqual([])
 			expect(await (await post('')).json()).toEqual([])
 		})
+
+		// Rec Room Studio's form of the lookup, made per invention asset as it opens a room.
+		it('GET /unity_assets/:id/:target/:version answers one bare entry', async () => {
+			const one = (path: string) => SELF.fetch(`${ORIGIN}/unity_assets/${path}`)
+			const res = await one(`${B.toUpperCase()}/0/5`)
+			expect(res.status).toBe(200)
+			expect(await res.json()).toEqual({
+				UnityAssetId: B,
+				Target: 0,
+				Version: 5,
+				Filename: '2026-10-05/b-v5',
+				Hash: 'b-v5-hash',
+			})
+			// The editor always asks for version 5; a build at another version still answers.
+			expect(await (await one(`${A}/0/5`)).json()).toMatchObject({ Target: 0, Version: 227 })
+			expect(await (await one(`${A}/2/5`)).json()).toMatchObject({
+				Filename: '2026-10-05/quest-a',
+			})
+			// No build at all, none on this target, or a target that isn't a number.
+			expect((await one(`${C}/0/5`)).status).toBe(404)
+			expect((await one(`${B}/2/5`)).status).toBe(404)
+			expect((await one(`${A}/win/5`)).status).toBe(404)
+		})
 	})
 
 	it('GET /openapi.json documents every route', async () => {
@@ -7383,6 +7406,7 @@ describe('rooms endpoints', () => {
 			'GET /rooms/{roomId}/subrooms/{subRoomId}/unityasset',
 			'GET /roomserver/rooms/createdby/me',
 			'GET /showcase/{playerId}',
+			'GET /unity_assets/{unityAssetId}/{target}/{version}',
 			'POST /rooms/bulk',
 			'POST /rooms/create',
 			'POST /rooms/{roomId}/bans',

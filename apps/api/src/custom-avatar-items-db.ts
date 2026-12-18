@@ -156,7 +156,8 @@ export const TOKEN_PURCHASABLE = `json_extract(data, '$.PurchaseCurrencyType') =
  * avatar item the client can make. The enum (unobfuscated in the client) is banded by body
  * region: head None -1, Hat 0, Hair 2, Ear 3, Eye 10, Beard 20; torso Shoulder 100, Shirt 101,
  * Waist 102, Neck 103, TeamJersey 104, CustomShirt 105; arms Wrist 200, TeamWrist 203; legs
- * Legs 300, Feet 301; Roomie_Hat 500, Roomie_Waist 501, Roomie_Eye 502. It reaches the search
+ * Legs 300, Feet 301; Roomie 500–512 (Hat, Waist, Eye, Mouth, Equipment, Face, Wrist, Topper,
+ * Ear, Hair, Mask, Wings, Nose, in that order). It reaches the search
  * as a bare `IEnumerable<int>` — nothing on the wire ties 105 to the name.
  *
  * This is what the store's user-generated-content tab searches for, ALONE

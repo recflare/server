@@ -86,6 +86,27 @@ export const subRoomIdParam = idParam('subRoomId', 'Subroom id (globally unique,
 /** The `:saveId` path parameter — a `subroom_save` id (globally unique, not per-subroom). */
 export const saveIdParam = idParam('saveId', 'The save’s id, as `…/saves` lists it')
 
+/** The `:unityAssetId` path parameter, a GUID. */
+export const unityAssetIdParam: OpenAPIV3_1.ParameterObject = {
+	name: 'unityAssetId',
+	in: 'path',
+	required: true,
+	description: 'The unity asset GUID (matched case-insensitively)',
+	schema: { type: 'string', format: 'uuid' },
+}
+
+/** The `:target` path parameter of the single baked-bundle lookup. */
+export const unityAssetTargetParam = idParam(
+	'target',
+	'The build target wanted: 0 Windows, 2 Android/Quest'
+)
+
+/** The `:version` path parameter of the single baked-bundle lookup. */
+export const unityAssetVersionParam = idParam(
+	'version',
+	'The asset version wanted — preferred when an asset has several builds'
+)
+
 /** The `:playerId` path parameter (an account id). */
 export const playerIdParam = idParam('playerId', 'The account whose list to read')
 

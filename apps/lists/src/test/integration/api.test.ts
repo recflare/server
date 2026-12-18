@@ -994,6 +994,8 @@ it('filters the GENERIC store category rows by OutfitType', async () => {
 	expect(await names('handsitems')).toEqual(['Karate Wrist Wrap'])
 	expect(await names('bottomsitems')).toEqual(['Barista Pants'])
 	expect(await names('footwearitems')).toEqual(['Flower Sandals'])
+	// The Roomie's slots, which no other row offers, have a row of their own.
+	expect(await names('roomieitems')).toEqual(["Roomie's Cape"])
 	expect(await names('HeadwearItems')).toEqual(['Top Hat'])
 
 	// Tops are shirts AND team jerseys, still under the row size and still without the draft,
