@@ -1140,6 +1140,45 @@ describe('auth worker routes', () => {
 		expect(bad.status).toBe(400)
 	})
 
+	/** Run with the 2026 build open to everyone, so `create_account` on it is not refused. */
+	async function withOpenRollout<T>(run: () => Promise<T>): Promise<T> {
+		const original = env.ROLLOUT_GAME_VERSIONS
+		env.ROLLOUT_GAME_VERSIONS = 'off'
+		try {
+			return await run()
+		} finally {
+			if (original === undefined) delete env.ROLLOUT_GAME_VERSIONS
+			else env.ROLLOUT_GAME_VERSIONS = original
+		}
+	}
+
+	// The game's account-creation flow: a fresh account is on a placeholder birthday (which
+	// is what makes the client show "Welcome to Rec Room"), and it asks whether a password
+	// exists before offering to create one.
+	test('create_account on the 2026 build starts on a placeholder birthday; GET /account/me/haspassword', async () => {
+		const created = await withOpenRollout(() =>
+			postToken('grant_type=create_account&platform_id=steam-onboard&ver=20260323.14')
+		)
+		expect(created.status).toBe(200)
+		const token = created.json.access_token as string
+		const sub = decodePayload(token).sub as string
+		const row = await env.DB.prepare('SELECT data FROM account WHERE account_id = ?1')
+			.bind(Number(sub))
+			.first<{ data: string }>()
+		expect((JSON.parse(row!.data) as { fakeJuniorBirthday?: boolean }).fakeJuniorBirthday).toBe(
+			true
+		)
+
+		const hasPassword = (t?: string) =>
+			exports.default.fetch(`${ORIGIN}/account/me/haspassword`, {
+				headers: t ? { Authorization: `Bearer ${t}` } : {},
+			})
+		expect((await hasPassword()).status).toBe(401)
+		expect(await (await hasPassword(token)).json()).toBe(false)
+		expect((await changePassword('oldPassword=&newPassword=hunter22', token)).status).toBe(200)
+		expect(await (await hasPassword(token)).json()).toBe(true)
+	})
+
 	test('POST /connect/token logs in by username (RecRoom password grant)', async () => {
 		// The RecRoom client posts the username, not the account_id — case-insensitively
 		// and with a trailing space, both of which must still resolve account 42.
@@ -1839,6 +1878,71 @@ describe('auth worker routes', () => {
 			roomId: 13,
 			location: ORIENTATION_SCENE,
 			name: '^Orientation',
+		})
+	})
+
+	// With a SocialOrientation room present, the 20260323 client loads it (offline, as -3,
+	// starting in LandingZone); a seed pointing at the solo room would collide with that join.
+	// Older builds load the solo room as -2, and a player's own room of that name is not ours.
+	test('create_account seeds SocialOrientation/LandingZone on the 2026 build only, and only the stock room', async () => {
+		const LANDING_ZONE_SCENE = 'e0fc5b83-d9d9-428d-b318-dbbf1b35ca6d'
+		const seedRoom = (creator: number) =>
+			seedRoomWithSubRooms(env.DB, {
+				RoomId: 9045,
+				Name: 'SocialOrientation',
+				CreatorAccountId: creator,
+				IsDorm: false,
+				SubRooms: [
+					{ SubRoomId: 9450, Name: 'Home', UnitySceneId: LANDING_ZONE_SCENE, MaxPlayers: 8 },
+					{ SubRoomId: 9451, Name: 'LandingZone', UnitySceneId: LANDING_ZONE_SCENE, MaxPlayers: 8 },
+				],
+			})
+		const dropRoom = async () => {
+			await env.DB.prepare('DELETE FROM subroom WHERE room_id = 9045').run()
+			await env.DB.prepare("DELETE FROM room WHERE json_extract(data, '$.RoomId') = 9045").run()
+		}
+		const create = async (tag: string, ver?: string) => {
+			const payload = await tokenFor(
+				`grant_type=create_account&platform_id=steam-social-${tag}${ver ? `&ver=${ver}` : ''}`
+			)
+			const id = Number(payload.sub)
+			const presence = await env.DB.prepare('SELECT data FROM presence WHERE account_id = ?1')
+				.bind(id)
+				.first<{ data: string }>()
+			const account = await env.DB.prepare('SELECT data FROM account WHERE account_id = ?1')
+				.bind(id)
+				.first<{ data: string }>()
+			return {
+				roomInstance: (JSON.parse(presence!.data) as { roomInstance: unknown }).roomInstance,
+				fakeJuniorBirthday: (JSON.parse(account!.data) as { fakeJuniorBirthday?: boolean })
+					.fakeJuniorBirthday,
+			}
+		}
+		const SOLO = { roomInstanceId: -2, roomId: 13, name: '^Orientation' }
+		await withOpenRollout(async () => {
+			try {
+				await seedRoom(1)
+				const onboarded = await create('2026', '20260323.14')
+				expect(onboarded.roomInstance).toMatchObject({
+					roomInstanceId: -3,
+					roomId: 9045,
+					subRoomId: 9451,
+					name: '^SocialOrientation',
+				})
+				expect(onboarded.fakeJuniorBirthday).toBe(true)
+				// Every other build, and a grant naming none, keeps the solo room and no flag.
+				for (const ver of [undefined, GAME_VERSION, '20250718.01']) {
+					const older = await create(`older-${ver ?? 'none'}`, ver)
+					expect(older.roomInstance, ver).toMatchObject(SOLO)
+					expect(older.fakeJuniorBirthday, ver).toBeUndefined()
+				}
+				// The name taken by a player's room: not the stock one, so not used.
+				await dropRoom()
+				await seedRoom(42)
+				expect((await create('taken', '20260323.14')).roomInstance).toMatchObject(SOLO)
+			} finally {
+				await dropRoom()
+			}
 		})
 	})
 
@@ -2734,6 +2838,7 @@ describe('auth worker routes', () => {
 		expect([...documented].sort()).toEqual([
 			'DELETE /cachedlogin/current',
 			'GET /account/me/2fa',
+			'GET /account/me/haspassword',
 			'GET /cachedlogin/forplatformid/{platform}/{id}',
 			'GET /eac/challenge',
 			'GET /oculus/nonce',

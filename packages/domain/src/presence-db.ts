@@ -191,6 +191,18 @@ export function isRolloutGameVersion(
 	return build !== null && builds.includes(build)
 }
 
+/**
+ * The build whose client runs the game's own new-player flow: it creates the account itself,
+ * shows the "Welcome to Rec Room" screens and loads SocialOrientation. Every other build keeps
+ * manual sign-up and the solo Orientation room. A build, so every point release of it counts.
+ */
+export const GAME_ONBOARDING_BUILD = '20260323'
+
+/** Whether a client-supplied version is a {@link GAME_ONBOARDING_BUILD} client. */
+export function hasGameOnboarding(version: string | null | undefined): boolean {
+	return gameBuild(version) === GAME_ONBOARDING_BUILD
+}
+
 /** Schema DDL (mirror of migrations/0006_presence.sql). */
 export const PRESENCE_SCHEMA_DDL: string[] = [
 	`CREATE TABLE IF NOT EXISTS presence (
