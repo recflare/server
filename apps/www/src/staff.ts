@@ -1,5 +1,8 @@
 import {
+	accountHasRole,
 	addUsernameChange,
+	addWebScreenAccount,
+	addWebSite,
 	addXp,
 	clearAccountIps,
 	clearDormSaveBlob,
@@ -10,6 +13,7 @@ import {
 	CURATED_ROW_STYLES,
 	CURATED_ROW_TYPE,
 	CURATED_ROWS,
+	deleteWebScreen,
 	getAccount,
 	getAccountByUsername,
 	getAccountRoles,
@@ -25,8 +29,15 @@ import {
 	listAccountIpsFor,
 	listRoleAccounts,
 	listSandboxAccounts,
+	listWebScreenAccounts,
+	listWebScreenFlags,
+	listWebScreens,
+	listWebSites,
 	markPlayerImagesDeleted,
 	movePlayerToDorm,
+	normalizeWebSite,
+	removeWebScreenAccount,
+	removeWebSite,
 	setListItems,
 	setRole,
 	updateAccount,
@@ -2511,4 +2522,95 @@ export async function setCuratedRowHandler(c: Context<App>) {
 		...(await curatedRowView(c.env.DB, list.ItemIds)),
 		style,
 	})
+}
+
+// ---- In-game Browser whitelists (packages/domain/src/web-screens-db.ts) -----
+
+/** Both whitelists, the registered screens and the refused attempts, with names resolved. */
+export async function webScreensHandler(c: Context<App>) {
+	const [sites, allowed, screens, flags] = await Promise.all([
+		listWebSites(c.env.DB),
+		listWebScreenAccounts(c.env.DB),
+		listWebScreens(c.env.DB),
+		listWebScreenFlags(c.env.DB),
+	])
+	const ids = [
+		...new Set([...allowed, ...screens.map((s) => s.accountId), ...flags.map((f) => f.accountId)]),
+	]
+	const accounts = await getAccountsByIds(c.env.DB, ids)
+	const names = new Map(accounts.map((a) => [a.accountId, a.username]))
+	const named = <T extends { accountId: number }>(row: T) => ({
+		...row,
+		username: names.get(row.accountId) ?? null,
+	})
+	return c.json({
+		sites,
+		accounts: allowed.map((accountId) => named({ accountId })),
+		screens: screens.map(named),
+		flags: flags.map(named),
+	})
+}
+
+export async function addWebSiteHandler(c: Context<App>) {
+	const body: { site?: unknown } = await c.req.json().catch(() => ({}))
+	const site = typeof body.site === 'string' ? normalizeWebSite(body.site) : null
+	if (site === null) return c.json({ error: 'Enter a public website, like example.com' }, 400)
+	await addWebSite(c.env.DB, site, staffId(c))
+	await writeAuditLog(c.env.DB, {
+		playerId: staffId(c),
+		action: 'web_screen_site_add',
+		data: { site },
+	})
+	return c.json({ site })
+}
+
+export async function removeWebSiteHandler(c: Context<App>) {
+	const site = c.req.param('site') ?? ''
+	await removeWebSite(c.env.DB, site)
+	await writeAuditLog(c.env.DB, {
+		playerId: staffId(c),
+		action: 'web_screen_site_remove',
+		data: { site },
+	})
+	return c.json({ site })
+}
+
+export async function addWebScreenAccountHandler(c: Context<App>) {
+	const body: { username?: unknown } = await c.req.json().catch(() => ({}))
+	const username = typeof body.username === 'string' ? body.username.trim().replace(/^@/, '') : ''
+	const account = username ? await getAccountByUsername(c.env.DB, username) : null
+	if (!account) return c.json({ error: 'No player has that username' }, 404)
+	if (!(await accountHasRole(c.env.DB, account.accountId, 'developer'))) {
+		return c.json({ error: 'That player is not a developer' }, 400)
+	}
+	await addWebScreenAccount(c.env.DB, account.accountId, staffId(c))
+	await writeAuditLog(c.env.DB, {
+		playerId: staffId(c),
+		action: 'web_screen_account_add',
+		data: { accountId: account.accountId },
+	})
+	return c.json({ accountId: account.accountId })
+}
+
+export async function removeWebScreenAccountHandler(c: Context<App>) {
+	const accountId = Number(c.req.param('id'))
+	if (!Number.isInteger(accountId)) return c.json({ error: 'Bad account id' }, 400)
+	await removeWebScreenAccount(c.env.DB, accountId)
+	await writeAuditLog(c.env.DB, {
+		playerId: staffId(c),
+		action: 'web_screen_account_remove',
+		data: { accountId },
+	})
+	return c.json({ accountId })
+}
+
+export async function removeWebScreenHandler(c: Context<App>) {
+	const screenId = c.req.param('id') ?? ''
+	await deleteWebScreen(c.env.DB, screenId)
+	await writeAuditLog(c.env.DB, {
+		playerId: staffId(c),
+		action: 'web_screen_remove',
+		data: { screenId },
+	})
+	return c.json({ screenId })
 }

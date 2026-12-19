@@ -60,6 +60,8 @@ import { privacyPage } from './privacy'
 import { setShowcaseHandler } from './showcase'
 import {
 	addUsernameChangeHandler,
+	addWebScreenAccountHandler,
+	addWebSiteHandler,
 	banReportHandler,
 	bansInForceHandler,
 	clearDormHandler,
@@ -83,6 +85,9 @@ import {
 	listStaffRolesHandler,
 	markImagesInvisibleHandler,
 	playerHistoryHandler,
+	removeWebScreenAccountHandler,
+	removeWebScreenHandler,
+	removeWebSiteHandler,
 	requirePermission,
 	requireStaff,
 	runDiscordRoleGiftHandler,
@@ -94,6 +99,7 @@ import {
 	setStaffRoleHandler,
 	syncDiscordRolesHandler,
 	topReportedHandler,
+	webScreensHandler,
 } from './staff'
 import {
 	grantStudioAccessHandler,
@@ -1110,6 +1116,38 @@ const app = new Hono<App>()
 	.get('/api/staff/lists', requirePermission(PERMISSIONS.LISTS_MANAGE), listCuratedRowsHandler)
 	.get('/api/staff/lists/:slug', requirePermission(PERMISSIONS.LISTS_MANAGE), getCuratedRowHandler)
 	.put('/api/staff/lists/:slug', requirePermission(PERMISSIONS.LISTS_MANAGE), setCuratedRowHandler)
+
+	// The in-game Browser: which sites it may show and which developers may place one.
+	.get(
+		'/api/staff/web-screens',
+		requirePermission(PERMISSIONS.WEB_SCREENS_MANAGE),
+		webScreensHandler
+	)
+	.post(
+		'/api/staff/web-screens/sites',
+		requirePermission(PERMISSIONS.WEB_SCREENS_MANAGE),
+		addWebSiteHandler
+	)
+	.delete(
+		'/api/staff/web-screens/sites/:site',
+		requirePermission(PERMISSIONS.WEB_SCREENS_MANAGE),
+		removeWebSiteHandler
+	)
+	.post(
+		'/api/staff/web-screens/accounts',
+		requirePermission(PERMISSIONS.WEB_SCREENS_MANAGE),
+		addWebScreenAccountHandler
+	)
+	.delete(
+		'/api/staff/web-screens/accounts/:id',
+		requirePermission(PERMISSIONS.WEB_SCREENS_MANAGE),
+		removeWebScreenAccountHandler
+	)
+	.delete(
+		'/api/staff/web-screens/screens/:id',
+		requirePermission(PERMISSIONS.WEB_SCREENS_MANAGE),
+		removeWebScreenHandler
+	)
 
 	// ---- Privacy policy -----------------------------------------------------
 	// Server-rendered rather than a SPA route so the page has real text without

@@ -79,6 +79,8 @@ export const PERMISSIONS = {
 	STUDIO_ACCESS_MANAGE: 'studio-access:manage',
 	/** Edit the hand-curated discovery lists. */
 	LISTS_MANAGE: 'lists:manage',
+	/** Edit the in-game Browser's site and account whitelists, and remove its screens. */
+	WEB_SCREENS_MANAGE: 'web-screens:manage',
 	/** Opt oneself into the sandbox voice servers. */
 	SANDBOX_USE: 'sandbox:use',
 	/** List and set account flags (moderators, influencers, sandbox players). */
@@ -130,6 +132,7 @@ export const RBAC_ROLES: Roles = {
 			P.BADGE_EMPLOYEE,
 			P.STUDIO_ACCESS_MANAGE,
 			P.LISTS_MANAGE,
+			P.WEB_SCREENS_MANAGE,
 			P.SANDBOX_USE,
 			P.ACCOUNT_FLAGS_MANAGE,
 			P.GRANT_MODERATOR,

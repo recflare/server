@@ -4,6 +4,7 @@ import { useWorkersLogger } from 'workers-tagged-logger'
 
 import {
 	Accessibility,
+	addWebScreenFlag,
 	areFriends,
 	canManageRoom,
 	clearNowPlaying,
@@ -11,6 +12,7 @@ import {
 	countOnlinePlayers,
 	createRoomInstance,
 	createRoomInvite,
+	createWebScreen,
 	currentSong,
 	deleteEmptyRoomInstances,
 	deleteExpiredPresence,
@@ -43,6 +45,7 @@ import {
 	getRoomInvite,
 	getSharedPrivateInstance,
 	getStoredRoomInstance,
+	getWebScreen,
 	hasRoomInviteTo,
 	InviteMode,
 	isClubMember,
@@ -50,9 +53,12 @@ import {
 	isPlayerBannedFromRoom,
 	isPlayerDorm,
 	isRolloutGameVersion,
+	listWebSites,
 	MatchmakingErrorCode,
+	mayMakeWebScreens,
 	MessageType,
 	MOST_ACTIVE_CLUBHOUSE_LIMIT,
+	normalizeWebUrl,
 	parseGameBuilds,
 	putPlayerSettingsIfChanged,
 	readPlayerSettings,
@@ -71,6 +77,7 @@ import {
 	setRoomInstancePrivate,
 	subRoomDataBlob,
 	takeRateLimit,
+	webSiteAllows,
 	withDatabase,
 	writeAuditLog,
 } from '@repo/domain'
@@ -443,6 +450,9 @@ async function authedId(c: Context<App>): Promise<number | null> {
 const MAX_SONG_TITLE = 100
 const MAX_SONG_SECONDS = 6 * 60 * 60
 const NOW_PLAYING_PER_MINUTE = 30
+const WEB_SCREENS_PER_MINUTE = 10
+// A room can hold several Browsers, and each client re-asks now and then.
+const WEB_VIEWS_PER_MINUTE = 120
 
 /**
  * A shared song title as it is safe to show on someone else's screen: the client renders
@@ -2936,6 +2946,93 @@ const app = new Hono<App>()
 			return c.body(null, 200)
 		}
 	)
+	// The patched client's in-game Browser (see web-screens-db.ts for the rules). Registering is
+	// for listed developers; anyone in the screen's room may ask what it shows. Both lists are
+	// re-read every time, so removing a developer or a site takes effect within seconds.
+	.post(
+		'/webscreen',
+		describeRoute({
+			tags: ['Web screens'],
+			summary: 'Register an in-game Browser',
+			description: [
+				'Records a web page for the room the caller is in and answers the id to store on the',
+				'screen. The caller must hold the developer role and be on the Browser account list',
+				'(a refusal is flagged), and the page must be on the Browser site list.',
+			].join(' '),
+			security: AUTHED,
+			responses: {
+				200: { description: '`{ id, url, sites }`' },
+				400: { description: 'Not a public web address' },
+				401: UNAUTHORIZED_RESPONSE,
+				403: { description: 'Not allowed to make Browsers, or the site is not listed' },
+				409: { description: 'The caller is not in a room' },
+				429: { description: 'Too many requests' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const limit = await takeRateLimit(c.env.DB, `webscreen:${id}`, WEB_SCREENS_PER_MINUTE, 60)
+			if (!limit.allowed) {
+				c.header('Retry-After', String(limit.retryAfter))
+				return c.body(null, 429)
+			}
+			const body: { url?: unknown } = await c.req.json().catch(() => ({}))
+			const written = typeof body.url === 'string' ? body.url : ''
+			if (!(await mayMakeWebScreens(c.env.DB, id))) {
+				await addWebScreenFlag(c.env.DB, { accountId: id, reason: 'not_allowed', url: written })
+				logger.warn('refused a Browser from an account that may not make them', { accountId: id })
+				return c.json({ error: 'not_allowed' }, 403)
+			}
+			const url = normalizeWebUrl(written)
+			if (url === null) return c.json({ error: 'bad_address' }, 400)
+			const sites = await listWebSites(c.env.DB)
+			if (!webSiteAllows(sites, url)) return c.json({ error: 'site_not_listed' }, 403)
+			const presence = await getPresence<{ roomId?: number }>(c.env.DB, id)
+			const roomId = presence?.roomInstance?.roomId
+			if (!roomId) return c.json({ error: 'not_in_room' }, 409)
+			const screen = await createWebScreen(c.env.DB, { url, accountId: id, roomId })
+			return c.json({ id: screen.screenId, url: screen.url, sites })
+		}
+	)
+	.get(
+		'/webscreen/:id',
+		describeRoute({
+			tags: ['Web screens'],
+			summary: 'What an in-game Browser shows',
+			description: [
+				'The page of a registered screen and the site list the client must keep it to. 404 for',
+				'an unknown screen, one whose maker may no longer make Browsers, one whose site was',
+				'removed, or a caller who is not in the screen’s room.',
+			].join(' '),
+			security: AUTHED,
+			responses: {
+				200: { description: '`{ url, sites }`' },
+				401: UNAUTHORIZED_RESPONSE,
+				404: { description: 'Nothing to show' },
+				429: { description: 'Too many requests' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const limit = await takeRateLimit(c.env.DB, `webscreen-view:${id}`, WEB_VIEWS_PER_MINUTE, 60)
+			if (!limit.allowed) {
+				c.header('Retry-After', String(limit.retryAfter))
+				return c.body(null, 429)
+			}
+			const screen = await getWebScreen(c.env.DB, c.req.param('id'))
+			if (!screen || !(await mayMakeWebScreens(c.env.DB, screen.accountId))) {
+				return c.body(null, 404)
+			}
+			const sites = await listWebSites(c.env.DB)
+			if (!webSiteAllows(sites, screen.url)) return c.body(null, 404)
+			const presence = await getPresence<{ roomId?: number }>(c.env.DB, id)
+			if (presence?.roomInstance?.roomId !== screen.roomId) return c.body(null, 404)
+			return c.json({ url: screen.url, sites })
+		}
+	)
+
 	// The caller's "avoid juniors" preference. It's asked of this worker because it's a
 	// matchmaking question, but it isn't matchmaking state: the setting is written by the
 	// client through the `playersettings` worker, so this reads that worker's KV map
