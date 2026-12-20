@@ -3156,7 +3156,7 @@ function StaffPlayerActions({
 									setConfirmingIps(false)
 									return res.cleared === 0
 										? `@${account.username} had no IPs on record.`
-										: `Cleared ${res.cleared} IP${res.cleared === 1 ? '' : 's'} from @${account.username}'s history.`
+										: `Cleared ${res.cleared} IP${res.cleared === 1 ? '' : 's'} from @${account.username}.`
 								})
 							}
 						>
@@ -3195,9 +3195,9 @@ function StaffPlayerActions({
 				one stays in the dorm&apos;s save history and can be restored.
 			</p>
 			<p className="hint">
-				<strong>Clear IPs:</strong> Deletes every address this account has been seen from, which
-				ban-evasion matching uses. It can&apos;t be undone. Their signup and last-login IPs stay,
-				and their current address is recorded again the next time they sign in.
+				<strong>Clear IPs:</strong> Deletes every address this account has been seen from, its
+				signup and last-login IPs included, which ban-evasion matching uses. It can&apos;t be
+				undone. Their current address is recorded again the next time they sign in.
 			</p>
 			{usernameChange.error && <p className="error">{usernameChange.error}</p>}
 			{usernameChange.done && <p className="ok">{usernameChange.done}</p>}

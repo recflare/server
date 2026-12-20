@@ -120,7 +120,7 @@ export interface Account {
 	deviceClass?: number
 	/**
 	 * The client IP the account was CREATED from (Cloudflare's CF-Connecting-IP).
-	 * Immutable once set — it's what a "how many accounts came from this IP" signup
+	 * Immutable once set (only staff's `clearAccountIps` removes it) — it's what a "how many accounts came from this IP" signup
 	 * cap counts, so refreshing it on login would let an abuser hop IPs to reset
 	 * their own count. Empty when the header is absent (e.g. in tests).
 	 */

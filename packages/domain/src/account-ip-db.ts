@@ -20,7 +20,7 @@
  * Rows are never deleted by the system — not on account deletion either: the point of
  * recording the address is that it outlives the account it was recorded on, which is exactly
  * what a deleted-then-recreated evader relies on it not doing. The one exception is a staff
- * member clearing an account's history by hand ({@link clearAccountIps}).
+ * member clearing an account's addresses by hand ({@link clearAccountIps}).
  *
  * An IP is personal data and a coarse identity (households and carrier networks share one),
  * so this is a moderation record, read by staff and by the evasion arm, and nothing on the
@@ -160,15 +160,31 @@ export async function listAccountIpsFor(
 }
 
 /**
- * Forget every address `accountId` has been seen from, answering how many rows went — the
- * staff panel's "Clear IPs", for an account an IP match keeps wrongly tying to someone
- * else's ban. Only this table: the blob's `signupIp` and `lastLoginIp` are untouched, and
- * the account's next token grant records its current address again.
+ * Forget every address `accountId` has been seen from, answering how many distinct ones
+ * went — the staff panel's "Clear IPs", for an account an IP match keeps wrongly tying to
+ * someone else's ban. Clears this table AND the account blob's `signupIp`/`lastLoginIp`,
+ * since the evasion arm matches on all three. Without a `signupIp` the account no longer
+ * counts toward its address's signup cap. The next token grant records the current address
+ * here again, and the next login sets `lastLoginIp`; `signupIp` stays gone.
  */
 export async function clearAccountIps(db: D1Database, accountId: number): Promise<number> {
-	const result = await db
-		.prepare('DELETE FROM account_ip WHERE account_id = ?1')
-		.bind(accountId)
-		.run()
-	return result.meta.changes
+	const [counted] = await db.batch<{ n: number }>([
+		// UNION dedupes: the blob's addresses are normally in the history too.
+		db
+			.prepare(
+				`SELECT COUNT(*) AS n FROM (
+					SELECT ip FROM account_ip WHERE account_id = ?1
+					UNION SELECT signup_ip FROM account WHERE account_id = ?1 AND signup_ip <> ''
+					UNION SELECT last_login_ip FROM account WHERE account_id = ?1 AND last_login_ip <> ''
+				)`
+			)
+			.bind(accountId),
+		db.prepare('DELETE FROM account_ip WHERE account_id = ?1').bind(accountId),
+		db
+			.prepare(
+				"UPDATE account SET data = json_remove(data, '$.signupIp', '$.lastLoginIp') WHERE account_id = ?1"
+			)
+			.bind(accountId),
+	])
+	return counted?.results[0]?.n ?? 0
 }

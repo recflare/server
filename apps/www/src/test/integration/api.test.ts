@@ -2915,26 +2915,36 @@ it('clears a player’s password so they can set a new one in game', async () =>
 	expect((await staffPost('/api/staff/players/8397/clear-password', 8110, {})).status).toBe(404)
 })
 
-it('clears a player’s IP history and nobody else’s', async () => {
-	await updateAccount(env.DB, 8330, { username: 'Roamer', lastLoginIp: '203.0.113.30' })
+it('clears a player’s IPs — history, signup and last login — and nobody else’s', async () => {
+	await updateAccount(env.DB, 8330, {
+		username: 'Roamer',
+		signupIp: '192.0.2.30',
+		lastLoginIp: '203.0.113.30',
+	})
+	await updateAccount(env.DB, 8331, { username: 'Roommate', signupIp: '203.0.113.30' })
 	await recordAccountIp(env.DB, 8330, '203.0.113.30')
 	await recordAccountIp(env.DB, 8330, '198.51.100.30')
 	await recordAccountIp(env.DB, 8331, '203.0.113.30')
 
 	let res = await staffPost('/api/staff/players/8330/clear-ips', 8110, {})
 	expect(res.status).toBe(200)
-	expect(await res.json()).toEqual({ playerId: 8330, cleared: 2 })
+	expect(await res.json()).toEqual({ playerId: 8330, cleared: 3 })
 	expect(await listAccountIps(env.DB, 8330)).toEqual([])
-	// Another account on the same address keeps its row, and the blob's address stays.
+	// Both of the blob's addresses go too, and nothing else on the account does.
+	const account = await getAccount(env.DB, 8330)
+	expect(account).toMatchObject({ accountId: 8330, username: 'Roamer' })
+	expect(account).not.toHaveProperty('signupIp')
+	expect(account).not.toHaveProperty('lastLoginIp')
+	// Another account on the same address keeps its own.
 	expect((await listAccountIps(env.DB, 8331)).map((r) => r.ip)).toEqual(['203.0.113.30'])
-	expect((await getAccount(env.DB, 8330))?.lastLoginIp).toBe('203.0.113.30')
+	expect((await getAccount(env.DB, 8331))?.signupIp).toBe('203.0.113.30')
 
 	// Clearing it again is harmless, and says there was nothing to clear.
 	res = await staffPost('/api/staff/players/8330/clear-ips', 8110, {})
 	expect(await res.json()).toEqual({ playerId: 8330, cleared: 0 })
 
 	expect(await auditRows('clear_ips', 8330)).toEqual([
-		{ actor: 8110, data: { playerId: 8330, cleared: 2 } },
+		{ actor: 8110, data: { playerId: 8330, cleared: 3 } },
 		{ actor: 8110, data: { playerId: 8330, cleared: 0 } },
 	])
 	expect((await staffPost('/api/staff/players/8395/clear-ips', 8110, {})).status).toBe(404)

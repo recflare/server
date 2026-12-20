@@ -1044,7 +1044,7 @@ const app = new Hono<App>()
 		requirePermission(PERMISSIONS.PLAYERS_FIX),
 		clearDormHandler
 	)
-	// Deletes the player's `account_ip` history, which the ban-evasion IP arm matches on.
+	// Forgets the player's IPs (history, signup, last login), which ban evasion matches on.
 	.post(
 		'/api/staff/players/:id/clear-ips',
 		requirePermission(PERMISSIONS.PLAYERS_FIX),
