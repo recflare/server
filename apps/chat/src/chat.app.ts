@@ -113,13 +113,16 @@ async function formMessageCount(c: Context<App>, fallback: number): Promise<numb
 /**
  * What a chat action reports back to the client — the reference's ChatResult, usually
  * alongside a payload but sometimes (the DM privacy check) as the whole body. Only these
- * five of the enum's twenty values are reachable here; `ChatResult` in openapi.ts records
+ * eight of the enum's twenty values are reachable here; `ChatResult` in openapi.ts records
  * the rest, including the 15/16 privacy refusals nothing on this server can answer.
  */
 const CHAT_SUCCESS = 0
 const CHAT_INVALID_ARGUMENTS = 1
+const CHAT_THREAD_NOT_FOUND = 2
 const CHAT_MEMBERSHIP_NOT_FOUND = 3
 const CHAT_PLAYER_ALREADY_ON_THREAD = 4
+const CHAT_THREAD_TOO_LARGE = 8
+const CHAT_INVALID_THREAD_JOIN_TYPE = 13
 const CHAT_PLAYER_BANNED = 14
 
 /**
@@ -130,8 +133,9 @@ const CHAT_PLAYER_BANNED = 14
 const PARTY_INVITE_LIFETIME_MINUTES = 60
 
 /**
- * Whether a party is still open to newcomers — `GET /thread/party` joins the caller only
- * inside this window, measured from the thread's `created_at`.
+ * Whether a party is still open to newcomers — `GET /thread/party` and
+ * `POST /thread/{id}/joinpartychat` join the caller only inside this window, measured from
+ * the thread's `created_at`.
  *
  * It is the invite lifetime above, deliberately the same number rather than a second one:
  * a player joins a party by holding its id in `LatestPartyChat`, which is what an invite
@@ -331,6 +335,40 @@ async function announceJoin(
 		contents: joinedChatContents(playerId),
 	})
 	await pushChatMessage(c, notice)
+}
+
+/**
+ * Take a player off a thread: post the `Player <@U…> left` notice and push it, then drop
+ * the membership. In that order, so the leaver is still in the fan-out — the push is what
+ * tells their own client the thread is gone.
+ */
+async function leaveThread(c: Context<App>, chatThreadId: number, playerId: number): Promise<void> {
+	const notice = await postMessage(c.env.DB, {
+		chatThreadId,
+		senderPlayerId: SYSTEM_SENDER_ID,
+		contents: leftChatContents(playerId),
+	})
+	await pushChatMessage(c, notice)
+	await removeThreadMember(c.env.DB, chatThreadId, playerId)
+}
+
+/**
+ * Make a party the player is on their CURRENT one. "Current" is the newest party thread
+ * they hold a row on (`getPartyThreadForPlayer`, which matchmaking reads the same way), so
+ * any newer party would go on shadowing this one: leave those, and point `LatestPartyChat`
+ * here. Older parties can't shadow it and are left alone, as opening a new party does.
+ */
+async function switchToParty(
+	c: Context<App>,
+	chatThreadId: number,
+	playerId: number
+): Promise<void> {
+	let current = await getPartyThreadForPlayer(c.env.DB, playerId)
+	while (current !== null && current.chatThreadId > chatThreadId) {
+		await leaveThread(c, current.chatThreadId, playerId)
+		current = await getPartyThreadForPlayer(c.env.DB, playerId)
+	}
+	await mergePlayerSettings(c.env, playerId, { [LATEST_PARTY_CHAT_KEY]: String(chatThreadId) })
 }
 
 /**
@@ -1367,14 +1405,7 @@ const app = new Hono<App>()
 				return c.json(CHAT_MEMBERSHIP_NOT_FOUND)
 			}
 
-			const notice = await postMessage(c.env.DB, {
-				chatThreadId,
-				senderPlayerId: SYSTEM_SENDER_ID,
-				contents: leftChatContents(id),
-			})
-			await pushChatMessage(c, notice)
-
-			await removeThreadMember(c.env.DB, chatThreadId, id)
+			await leaveThread(c, chatThreadId, id)
 			return c.json(CHAT_SUCCESS)
 		}
 	)
@@ -1513,6 +1544,58 @@ const app = new Hono<App>()
 			// Everyone hears about it — the existing members because the roster changed under
 			// them, the new one because this is what puts the conversation on their screen.
 			await announceJoin(c, chatThreadId, playerId)
+			return c.json(CHAT_SUCCESS)
+		}
+	)
+
+	// Join a party by id (`/thread/57612/joinpartychat`) — the caller adds THEMSELVES, where
+	// the add-member route above needs someone already inside. No query params and no body.
+	//
+	// The response is the bare ChatResult integer, with no envelope. Same gates as the join
+	// in `GET /thread/party`: a real thread, a party, and inside the invite window. A party
+	// past the window answers 2, the same as one that is gone. 7 (RecentlyLeftThread) is in
+	// the client's enum but never answered: nothing records when a player left.
+	.post(
+		'/thread/:id{[0-9]+}/joinpartychat',
+		chatResultRoute(
+			'Join a party thread',
+			[
+				'Adds the caller to a party they are not on yet. No query params and no body. Answers a',
+				'bare ChatResult integer. Only party threads can be joined, and only within the',
+				'60-minute invite lifetime; an older party answers 2, like one that doesn’t exist. The',
+				'joined party becomes the caller’s current one: it is recorded as their',
+				'`LatestPartyChat`, and they leave any newer party, which would otherwise keep being',
+				'served instead. A join posts a "Player <@U…> joined" notice and pushes it to the party.',
+			].join(' '),
+			{
+				successDescription:
+					'0 success · 2 no such party, or past the invite window · 4 caller already on it · 8 party full · 13 not a party · 14 caller banned',
+			}
+		),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return c.body(null, 401)
+
+			// Joining pushes a notice to the whole party, so a banned player can't.
+			if (await isPlayerBanned(c.env.DB, id)) return c.json(CHAT_PLAYER_BANNED)
+
+			const chatThreadId = Number.parseInt(c.req.param('id'), 10)
+			const meta = await getThreadMeta(c.env.DB, chatThreadId)
+			if (meta === null) return c.json(CHAT_THREAD_NOT_FOUND)
+			if (meta.chatThreadType !== ChatThreadType.Party) return c.json(CHAT_INVALID_THREAD_JOIN_TYPE)
+
+			// Before the age gate, which is on joining: a member of an old party is still on it.
+			const members = await getThreadMemberIds(c.env.DB, chatThreadId)
+			if (members.includes(id)) {
+				await switchToParty(c, chatThreadId, id)
+				return c.json(CHAT_PLAYER_ALREADY_ON_THREAD)
+			}
+			if (!isPartyJoinable(meta.createdAt)) return c.json(CHAT_THREAD_NOT_FOUND)
+			if (members.length >= MAX_THREAD_MEMBERS) return c.json(CHAT_THREAD_TOO_LARGE)
+
+			await addThreadMember(c.env.DB, chatThreadId, id)
+			await switchToParty(c, chatThreadId, id)
+			await announceJoin(c, chatThreadId, id)
 			return c.json(CHAT_SUCCESS)
 		}
 	)

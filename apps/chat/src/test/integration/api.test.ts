@@ -2000,6 +2000,97 @@ describe('POST /thread/:id/member/:playerId', () => {
 	})
 })
 
+describe('POST /thread/:id/joinpartychat', () => {
+	async function openParty(host: number): Promise<number> {
+		return createThread(env.DB, [host], null, undefined, ChatThreadType.Party)
+	}
+
+	async function join(chatThreadId: number, player: number): Promise<unknown> {
+		const res = await SELF.fetch(`${ORIGIN}/thread/${chatThreadId}/joinpartychat`, {
+			method: 'POST',
+			headers: await bearer(player),
+		})
+		expect(res.status).toBe(200)
+		return res.json()
+	}
+
+	async function currentParty(player: number): Promise<number> {
+		const res = await SELF.fetch(`${ORIGIN}/thread/party`, { headers: await bearer(player) })
+		return ((await res.json()) as { ChatThreadId: number }).ChatThreadId
+	}
+
+	it('joins the caller, answering a bare 0 and posting the notice', async () => {
+		const party = await openParty(886001)
+		expect(await join(party, 886002)).toBe(0)
+
+		const thread = await getThreadForPlayer(env.DB, party, 886001)
+		expect(thread?.playerIds).toEqual([886001, 886002])
+		expect(thread?.latestMessage?.contents).toContain('<@U886002> joined')
+		expect(
+			await env.RECFLARE_PLAYER_SETTINGS.get<Record<string, string>>('player:886002', 'json')
+		).toEqual({ LatestPartyChat: String(party) })
+	})
+
+	it('answers 4 for a caller already on the party, without a second notice', async () => {
+		const party = await openParty(886003)
+		expect(await join(party, 886003)).toBe(4)
+		expect((await getThreadForPlayer(env.DB, party, 886003))?.latestMessage).toBeNull()
+	})
+
+	it('leaves a newer party, which would otherwise shadow the joined one', async () => {
+		const older = await openParty(886004)
+		const own = await openParty(886005)
+		expect(await join(older, 886005)).toBe(0)
+		expect(await isThreadMember(env.DB, own, 886005)).toBe(false)
+		expect(await currentParty(886005)).toBe(older)
+	})
+
+	it('answers 2 for a missing or expired party, joining nobody', async () => {
+		expect(await join(99999999, 886006)).toBe(2)
+
+		const party = await openParty(886007)
+		await env.DB.prepare('UPDATE message_thread SET created_at = ?2 WHERE chat_thread_id = ?1')
+			.bind(party, new Date(Date.now() - 61 * 60_000).toISOString())
+			.run()
+		expect(await join(party, 886006)).toBe(2)
+		expect(await isThreadMember(env.DB, party, 886006)).toBe(false)
+	})
+
+	it('answers 13 for a thread that isn’t a party', async () => {
+		const dm = await createThread(env.DB, [886008, 886009])
+		expect(await join(dm, 886010)).toBe(13)
+		expect(await isThreadMember(env.DB, dm, 886010)).toBe(false)
+	})
+
+	it('answers 8 for a full party', async () => {
+		const party = await createThread(
+			env.DB,
+			Array.from({ length: 50 }, (_, i) => 886100 + i),
+			null,
+			undefined,
+			ChatThreadType.Party
+		)
+		expect(await join(party, 886011)).toBe(8)
+		expect(await isThreadMember(env.DB, party, 886011)).toBe(false)
+	})
+
+	it('answers 14 for a banned caller', async () => {
+		const party = await openParty(886012)
+		await env.DB.prepare(
+			'INSERT INTO report (reporter_player_id, reported_player_id, banned, created_at) VALUES (?1, ?2, 1, ?3)'
+		)
+			.bind(886012, 886013, new Date().toISOString())
+			.run()
+		expect(await join(party, 886013)).toBe(14)
+		expect(await isThreadMember(env.DB, party, 886013)).toBe(false)
+	})
+
+	it('401s without a token', async () => {
+		const res = await SELF.fetch(`${ORIGIN}/thread/1/joinpartychat`, { method: 'POST' })
+		expect(res.status).toBe(401)
+	})
+})
+
 describe('renaming and leaving a thread', () => {
 	async function post(caller: number, path: string, body?: string, method = 'POST') {
 		return SELF.fetch(`${ORIGIN}${path}`, {
@@ -2251,6 +2342,7 @@ describe('openapi', () => {
 			'POST /thread/withmembers',
 			'POST /thread/{id}',
 			'POST /thread/{id}/favorite',
+			'POST /thread/{id}/joinpartychat',
 			'POST /thread/{id}/leave',
 			'POST /thread/{id}/member/{playerId}',
 			'POST /thread/{id}/message',
