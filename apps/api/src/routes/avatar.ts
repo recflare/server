@@ -2604,6 +2604,11 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				referencedUnityAssetIds,
 				tags,
 			})
+			if (updated === null) {
+				return c.json(
+					inventionSaveV9Failure('This invention was updated at the same time. Try again.')
+				)
+			}
 			return c.json(
 				toSaveResultV9(
 					updated,

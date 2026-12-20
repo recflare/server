@@ -2894,6 +2894,50 @@ describe('public endpoints', () => {
 		expect(((await versions.json()) as unknown[]).length).toBe(1)
 	})
 
+	test('deleting an invention drops its versions, so a reused id starts clean', async () => {
+		const headers = { ...(await bearer('5164')), 'Content-Type': 'application/json' }
+		const save = async (file: string) =>
+			((await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+					method: 'POST',
+					headers,
+					body: JSON.stringify({ inventionDataFilename: file }),
+				})
+			).json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const id = await save('2026-12-20/old-1.inv')
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '2026-12-20/old-2.inv' }),
+		})
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ InventionId: id }),
+		})
+
+		// It was the newest, so the next save reuses its id (MAX(id) + 1).
+		const reused = await save('2026-12-20/new-1.inv')
+		expect(reused).toBe(id)
+		// Updating it archives ITS version 1; a leftover row would win that insert.
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionId: reused, inventionDataFilename: '2026-12-20/new-2.inv' }),
+		})
+		const versions = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${reused}`
+		)
+		expect(
+			((await versions.json()) as Array<{ BlobName: string }>).map((v) => v.BlobName)
+		).toEqual(['2026-12-20/new-1.inv', '2026-12-20/new-2.inv'])
+		const first = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/version?inventionId=${reused}&version=1`
+		)
+		expect(((await first.json()) as { BlobName: string }).BlobName).toBe('2026-12-20/new-1.inv')
+	})
+
 	test('POST /api/inventions/v2/updateprice answers the v9 envelope', async () => {
 		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
 			method: 'POST',

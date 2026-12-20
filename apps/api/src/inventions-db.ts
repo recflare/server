@@ -1222,6 +1222,9 @@ export async function deleteInvention(
 	await db.batch([
 		db.prepare('DELETE FROM invention WHERE id = ?1').bind(inventionId),
 		db.prepare('DELETE FROM invention_interaction WHERE invention_id = ?1').bind(inventionId),
+		// Ids are reused (MAX(id) + 1), so history left behind would be served as the next
+		// invention's, and would win over its own archive (INSERT OR IGNORE).
+		db.prepare('DELETE FROM invention_version WHERE invention_id = ?1').bind(inventionId),
 	])
 	return invention
 }
@@ -1519,6 +1522,8 @@ export interface NewInventionVersion {
  * `v1/versions` can still serve it. Everything about the invention that isn't the
  * version — id, creator, price, published state, counters — is kept.
  *
+ * Returns null when another update made a new version first; nothing is changed then.
+ *
  * Costs default to the previous version's when omitted, since an omitted cost is the
  * client not saying, not the cost becoming 0. References are replaced when sent: a new
  * build can drop a sub-invention the old one had.
@@ -1528,7 +1533,7 @@ export async function addInventionVersion(
 	bucket: R2Bucket,
 	invention: SavedInvention,
 	input: NewInventionVersion
-): Promise<SavedInvention> {
+): Promise<SavedInvention | null> {
 	const previous = invention.CurrentVersion
 	const now = new Date().toISOString()
 	const blobName = inventionBlobName(input.inventionDataFilename)
@@ -1565,12 +1570,14 @@ export async function addInventionVersion(
 	// invention rather than the version (see `getInventionVersion`).
 	const archived: InventionVersion = {
 		...previous,
-		CreatedAt: previous.CreatedAt ?? invention.ModifiedAt,
+		// Only a version 1 saved before addversion lacks it; it was minted with the invention.
+		CreatedAt: previous.CreatedAt ?? invention.CreatedAt,
 		ReferencedInventions: invention.ReferencedInventions,
 		ReferencedUnityAssetIds: invention.ReferencedUnityAssetIds ?? [],
 	}
 	// Guarded on the version number it read, so two updates racing can't both become
-	// version N+1: the loser's UPDATE matches no row, and it re-reads below.
+	// version N+1: the loser's UPDATE matches no row and it answers null, for the caller to
+	// refuse. Its archive insert is harmless — it archived the same previous version.
 	const [, write] = await db.batch([
 		db
 			.prepare(
@@ -1583,9 +1590,7 @@ export async function addInventionVersion(
 			)
 			.bind(JSON.stringify(updated), invention.InventionId, invention.CurrentVersionNumber),
 	])
-	if ((write?.meta.changes ?? 0) === 0) {
-		throw new Error(`invention ${invention.InventionId} changed during addversion`)
-	}
+	if ((write?.meta.changes ?? 0) === 0) return null
 	return updated
 }
 
