@@ -3166,6 +3166,9 @@ interface SettledInventionPurchase {
 	balance: number
 }
 
+/** How long an invention trial lasts, in minutes (`trialInvention/duration`). */
+const TRIAL_INVENTION_MINUTES = 5
+
 /**
  * Settle an invention purchase — the whole of buyInvention except the envelope it is
  * announced in, shared by the `v2` GET and the `v3` POST. Every refusal is a `Response`
@@ -7900,6 +7903,61 @@ const app = new Hono<App>({ strict: false })
 					BalanceUpdates: updates,
 				},
 			})
+		}
+	)
+
+	// How long an invention trial lasts, in MINUTES: the client logs `Trial "{0}" started,
+	// lasting {1} minutes.` with this number, and refuses to start a trial when it can't
+	// read it. A bare integer body.
+	.get(
+		'/api/storefronts/v1/trialInvention/duration',
+		describeRoute({
+			tags: ['Storefront'],
+			summary: 'Invention trial length',
+			description: 'Minutes an invention trial lasts, as a bare integer.',
+			responses: { 200: json(z.int(), 'Minutes') },
+		}),
+		(c) => c.json(TRIAL_INVENTION_MINUTES)
+	)
+
+	// Start a trial of an invention (`?inventionId=…`): spawn it without buying it. Answers
+	// the bare 2025 `RRInvention`, which the client spawns from; nothing is charged or
+	// recorded — the client removes the trial when it ends, and refuses to save a room
+	// with one in it. Only a published invention whose creator allows trials can be tried.
+	// Registered on both verbs: the request builder names its method at runtime.
+	.on(
+		['GET', 'POST'],
+		'/api/storefronts/v2/trialInvention',
+		describeRoute({
+			tags: ['Storefront'],
+			summary: 'Try an invention',
+			description: [
+				'The invention named by `inventionId`, as the 2025 `RRInvention`, so the client can',
+				'spawn it as a trial. Free, and nothing is recorded. 403 when it is unpublished,',
+				'hidden by moderation, or its creator turned trials off.',
+			].join(' '),
+			security: AUTHED,
+			responses: {
+				200: json(z.record(z.string(), z.unknown()), 'The invention to spawn'),
+				400: json(ErrorResponse, 'Missing inventionId'),
+				401: UNAUTHORIZED_RESPONSE,
+				403: json(ErrorResponse, 'Not available to try'),
+				404: json(ErrorResponse, 'No such invention'),
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+
+			const inventionId = Number.parseInt(c.req.query('inventionId') ?? '', 10)
+			if (Number.isNaN(inventionId)) return c.json({ error: 'inventionId is required' }, 400)
+
+			const invention = await getInventionById(c.env.DB, inventionId)
+			if (invention === null) return c.json({ error: 'Invention not found' }, 404)
+			if (!invention.IsPublished || invention.HideFromPlayer || !invention.AllowTrial) {
+				return c.json({ error: 'Invention cannot be tried' }, 403)
+			}
+			return c.json(toInventionV9(invention))
 		}
 	)
 

@@ -67,6 +67,15 @@ export const SCHEMA_DDL: string[] = [
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_invention_interaction_invention
 		ON invention_interaction (invention_id)`,
+	// Versions an invention has moved past (`v8/addversion`). The current version stays on
+	// the invention record; this holds the ones before it, as `InventionVersion` JSON.
+	`CREATE TABLE IF NOT EXISTS invention_version (
+		invention_id INTEGER NOT NULL,
+		version_number INTEGER NOT NULL,
+		data TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		PRIMARY KEY (invention_id, version_number)
+	)`,
 ]
 
 /** A single saved version of an invention (Rec Room's `RRInventionVersion`). */
@@ -93,6 +102,11 @@ export interface InventionVersion {
 	HasBetaContent?: boolean
 	ReferencedInventions?: number[]
 	ReferencedUnityAssetIds?: string[]
+	/**
+	 * When this version was saved. Set from `v8/addversion` on; absent on a version 1
+	 * saved before that, whose time is the invention's `CreatedAt`.
+	 */
+	CreatedAt?: string
 }
 
 /**
@@ -340,7 +354,8 @@ export function toInventionV9(invention: SavedInvention): InventionV9Dto {
 		// client lists nothing that declares 0: these were on the wire and invisible.
 		UgcVersion: invention.UgcVersion ?? 1,
 		CurrentVersionNumber: invention.CurrentVersionNumber,
-		// One save, one version: the newest is the current one.
+		// The newest version is always the current one (`v8/addversion` makes each new
+		// version current), so there is no separate "latest" to track.
 		LatestVersionNumber: invention.CurrentVersionNumber,
 		// A published invention cannot be private. Everything published through
 		// `v3/publish` still stores the 0 a save mints (see INVENTION_ACCESSIBILITY), which
@@ -396,8 +411,9 @@ export function toSaveResultV9(
 				CloudVariablesCost: version.CloudVariablesCost,
 				BlobName: version.BlobName,
 				BlobHash: version.BlobHash,
-				// The version is minted with the invention, so they share a timestamp.
-				CreatedAt: invention.CreatedAt,
+				// Version 1 is minted with the invention, so they share a timestamp; later
+				// versions carry their own.
+				CreatedAt: version.CreatedAt ?? invention.CreatedAt,
 				UgcAccessibility: null,
 				ReferencedInventions: invention.ReferencedInventions,
 				ReferencedUnityAssetIds: invention.ReferencedUnityAssetIds ?? [],
@@ -897,12 +913,9 @@ export async function setInventionTags(
 	autoTags: string[],
 	customTags: string[]
 ): Promise<InventionTag[] | null> {
-	const invention = await getInventionById(db, inventionId)
-	if (invention === null) return null
-
 	const tags = normalizeInventionTags(autoTags, customTags)
-	await writeInvention(db, { ...invention, Tags: tags })
-	return tags
+	const stored = await editInvention(db, inventionId, (invention) => ({ ...invention, Tags: tags }))
+	return stored === null ? null : tags
 }
 
 /**
@@ -993,7 +1006,7 @@ const VISIBLE_IN_FEEDS = [
  */
 export function parsePermissionLevel(value: string): number | undefined {
 	const key = value.trim().toLowerCase().replace(/_/g, '')
-	if (key in INVENTION_PERMISSION) {
+	if (Object.hasOwn(INVENTION_PERMISSION, key)) {
 		return INVENTION_PERMISSION[key as keyof typeof INVENTION_PERMISSION]
 	}
 	const numeric = Number.parseInt(value.trim(), 10)
@@ -1028,10 +1041,7 @@ export async function updateInvention(
 	inventionId: number,
 	patch: InventionPatch
 ): Promise<SavedInvention | null> {
-	const invention = await getInventionById(db, inventionId)
-	if (invention === null) return null
-
-	const updated: SavedInvention = {
+	return editInvention(db, inventionId, (invention) => ({
 		...invention,
 		Name: patch.name ?? invention.Name,
 		Description: patch.description ?? invention.Description,
@@ -1043,9 +1053,7 @@ export async function updateInvention(
 		// description doesn't acquire an empty one by being edited.
 		LongDescription: patch.longDescription ?? invention.LongDescription,
 		Tags: patch.tags ?? invention.Tags,
-	}
-	await writeInvention(db, updated)
-	return updated
+	}))
 }
 
 /**
@@ -1070,10 +1078,7 @@ export async function publishInvention(
 	inventionId: number,
 	publish: InventionPublish = {}
 ): Promise<SavedInvention | null> {
-	const invention = await getInventionById(db, inventionId)
-	if (invention === null) return null
-
-	const updated: SavedInvention = {
+	return editInvention(db, inventionId, (invention) => ({
 		...invention,
 		IsPublished: true,
 		GeneralPermission: publish.permissionLevel ?? INVENTION_PERMISSION.useonly,
@@ -1084,9 +1089,7 @@ export async function publishInvention(
 		Price: publish.price ?? invention.Price,
 		// The FIRST publish is the one that gets dated; re-publishing doesn't reset it.
 		FirstPublishedAt: invention.FirstPublishedAt ?? new Date().toISOString(),
-	}
-	await writeInvention(db, updated)
-	return updated
+	}))
 }
 
 /**
@@ -1100,17 +1103,50 @@ export async function unpublishInvention(
 	db: D1Database,
 	inventionId: number
 ): Promise<SavedInvention | null> {
-	const invention = await getInventionById(db, inventionId)
-	if (invention === null) return null
-
-	const updated: SavedInvention = {
-		...invention,
-		IsPublished: false,
-		Accessibility: INVENTION_ACCESSIBILITY.private,
-	}
-	await writeInvention(db, updated)
-	return updated
+	return editInvention(db, inventionId, (invention) => unpublished(invention))
 }
+
+function unpublished(invention: SavedInvention): SavedInvention {
+	return { ...invention, IsPublished: false, Accessibility: INVENTION_ACCESSIBILITY.private }
+}
+
+/**
+ * Set who can find an invention (`v2/accessibility`): public lists it in the store,
+ * unlisted keeps it reachable by link and the creator's portfolio but out of the feeds.
+ * Private on a PUBLISHED invention unpublishes it — a published record's stored 0 reads
+ * as public (see `toInventionV9`), so storing 0 alone would leave it on sale. On an
+ * unpublished one it is only remembered, for the next publish to keep. Returns the
+ * updated invention, or null when there's no such row.
+ */
+export async function setInventionAccessibility(
+	db: D1Database,
+	inventionId: number,
+	accessibility: number
+): Promise<SavedInvention | null> {
+	return editInvention(db, inventionId, (invention) =>
+		accessibility === INVENTION_ACCESSIBILITY.private && invention.IsPublished
+			? unpublished(invention)
+			: { ...invention, Accessibility: accessibility }
+	)
+}
+
+/**
+ * Which of `ids` are dorm skins (`v1/dormskinsfromids`): inventions tagged `dormskin`,
+ * the tag the client's "My Dorm Skins" shelf filters on. Ids with no row, or no such
+ * tag, are left out. Order follows `ids`.
+ */
+export async function getDormSkinIds(db: D1Database, ids: number[]): Promise<number[]> {
+	const inventions = await getInventionsByIds(db, ids)
+	const skins = new Set(
+		inventions
+			.filter((i) => (i.Tags ?? []).some((t) => t.Tag.toLowerCase() === DORM_SKIN_TAG))
+			.map((i) => i.InventionId)
+	)
+	return ids.filter((id) => skins.has(id))
+}
+
+/** The tag that makes an invention a dorm skin. */
+export const DORM_SKIN_TAG = 'dormskin'
 
 /**
  * The most tokens an invention may sell for, inclusive. Enforced on every price a player
@@ -1131,11 +1167,7 @@ export async function setInventionPrice(
 	inventionId: number,
 	price: number
 ): Promise<SavedInvention | null> {
-	const invention = await getInventionById(db, inventionId)
-	if (invention === null) return null
-	const updated: SavedInvention = { ...invention, Price: price }
-	await writeInvention(db, updated)
-	return updated
+	return editInvention(db, inventionId, (invention) => ({ ...invention, Price: price }))
 }
 
 /**
@@ -1166,6 +1198,9 @@ export async function deleteInvention(
 	await db.batch([
 		db.prepare('DELETE FROM invention WHERE id = ?1').bind(inventionId),
 		db.prepare('DELETE FROM invention_interaction WHERE invention_id = ?1').bind(inventionId),
+		// Ids are reused (MAX(id) + 1), so history left behind would be served as the next
+		// invention's, and would win over its own archive (INSERT OR IGNORE).
+		db.prepare('DELETE FROM invention_version WHERE invention_id = ?1').bind(inventionId),
 	])
 	return invention
 }
@@ -1341,10 +1376,10 @@ const CURRENT_INVENTION_VERSION = 0
  * A single version of an invention (`v1/version?inventionId=…&version=…`), which
  * is how the client resolves the blob to download for a given version number.
  *
- * We keep only the current version on the record — nothing writes version history
- * (there's no `v4/addversion` yet), and a fresh save is always version 1. So this
- * answers for the current version number and reports null for any other, rather
- * than inventing a version whose blob doesn't exist.
+ * The current version lives on the record; earlier ones live in `invention_version`,
+ * written by {@link addInventionVersion} (`v8/addversion`). A number that is neither
+ * the current one nor in that history reports null rather than inventing a version
+ * whose blob doesn't exist.
  *
  * VERSION 0 is the exception: it means "whichever version is current" rather than a
  * version number to match, and gets {@link CURRENT_INVENTION_VERSION}. The client asks
@@ -1365,7 +1400,15 @@ export async function getInventionVersion(
 		versionNumber !== CURRENT_INVENTION_VERSION &&
 		invention.CurrentVersionNumber !== versionNumber
 	) {
-		return null
+		const past = await getPastInventionVersion(db, inventionId, versionNumber)
+		return past === null
+			? null
+			: {
+					...past,
+					ReferencedInventions: past.ReferencedInventions ?? invention.ReferencedInventions,
+					ReferencedUnityAssetIds:
+						past.ReferencedUnityAssetIds ?? invention.ReferencedUnityAssetIds ?? [],
+				}
 	}
 
 	// A version saved before its blob finished uploading (or before we hashed on
@@ -1373,10 +1416,9 @@ export async function getInventionVersion(
 	// invention endpoints serve it too and this stays a one-time cost per blob.
 	// ModifiedAt is deliberately left alone: reading a version is not an edit.
 	if (invention.CurrentVersion.BlobHash === null) {
-		const hash = await inventionBlobHash(bucket, invention.CurrentVersion.BlobName)
+		const hash = await backfillInventionBlobHash(db, bucket, invention)
 		if (hash !== null) {
 			invention.CurrentVersion = { ...invention.CurrentVersion, BlobHash: hash }
-			await storeInvention(db, invention)
 		}
 	}
 	// The spawn path fetches this version independently of the save response. Studio
@@ -1390,24 +1432,229 @@ export async function getInventionVersion(
 	}
 }
 
-/** Persist an edited invention record, bumping ModifiedAt. */
-async function writeInvention(db: D1Database, invention: SavedInvention): Promise<void> {
-	await storeInvention(db, { ...invention, ModifiedAt: new Date().toISOString() })
+/**
+ * Hash the blob of the invention's current version and store the result, returning the
+ * hash (null when the blob isn't there yet). Only `$.CurrentVersion.BlobHash` is written,
+ * and only while the stored record is still the version the caller read and still has no
+ * hash: writing the whole record back would revert a version a concurrent `v8/addversion`
+ * made in between. When that happened this changes nothing.
+ */
+export async function backfillInventionBlobHash(
+	db: D1Database,
+	bucket: R2Bucket,
+	invention: SavedInvention
+): Promise<string | null> {
+	const hash = await inventionBlobHash(bucket, invention.CurrentVersion.BlobName)
+	if (hash === null) return null
+	await db
+		.prepare(
+			`UPDATE invention SET data = json_set(data, '$.CurrentVersion.BlobHash', ?1)
+			 WHERE id = ?2
+			   AND json_extract(data, '$.CurrentVersionNumber') = ?3
+			   AND json_extract(data, '$.CurrentVersion.BlobHash') IS NULL`
+		)
+		.bind(hash, invention.InventionId, invention.CurrentVersionNumber)
+		.run()
+	return hash
 }
 
-/** Write a record back as it stands — for changes that aren't edits (see above). */
-async function storeInvention(db: D1Database, invention: SavedInvention): Promise<void> {
-	await db
-		.prepare('UPDATE invention SET data = ?1 WHERE id = ?2')
-		.bind(JSON.stringify(invention), invention.InventionId)
-		.run()
+/** One archived version from `invention_version`, or null when there's no such row. */
+async function getPastInventionVersion(
+	db: D1Database,
+	inventionId: number,
+	versionNumber: number
+): Promise<InventionVersion | null> {
+	const row = await db
+		.prepare('SELECT data FROM invention_version WHERE invention_id = ?1 AND version_number = ?2')
+		.bind(inventionId, versionNumber)
+		.first<InventionRow>()
+	return row ? (JSON.parse(row.data) as InventionVersion) : null
+}
+
+/**
+ * Every version of an invention, oldest first (`v1/versions`): the archived ones from
+ * `invention_version` and the current one off the record. An invention never updated
+ * has just its current version. Null when there's no such invention.
+ */
+export async function getInventionVersions(
+	db: D1Database,
+	inventionId: number
+): Promise<InventionVersion[] | null> {
+	const invention = await getInventionById(db, inventionId)
+	if (invention === null) return null
+	const { results } = await db
+		.prepare(
+			'SELECT data FROM invention_version WHERE invention_id = ?1 AND version_number <> ?2 ORDER BY version_number'
+		)
+		.bind(inventionId, invention.CurrentVersionNumber)
+		.all<InventionRow>()
+	const current: InventionVersion = {
+		...invention.CurrentVersion,
+		CreatedAt: invention.CurrentVersion.CreatedAt ?? invention.CreatedAt,
+		ReferencedInventions: invention.ReferencedInventions,
+		ReferencedUnityAssetIds: invention.ReferencedUnityAssetIds ?? [],
+	}
+	return [...results.map((r) => JSON.parse(r.data) as InventionVersion), current]
+}
+
+/**
+ * What `v8/addversion` sends: a new data blob for an existing invention, with the costs,
+ * references and tags that go with it. Name, description and image are not here — the
+ * client changes those with a `v2/metadata` call right after.
+ */
+export interface NewInventionVersion {
+	inventionDataFilename: string
+	instantiationCost?: number
+	lightsCost?: number
+	chipsCost?: number
+	cloudVariablesCost?: number
+	aiCost?: number
+	hasBetaContent?: boolean
+	ugcVersion?: number
+	referencedInventions?: number[]
+	referencedUnityAssetIds?: string[]
+	/** Replaces the stored tags when set; undefined keeps them. */
+	tags?: InventionTag[]
+}
+
+/**
+ * The most versions an invention keeps. `v8/addversion` never refuses for it: past it, the
+ * oldest archived versions are dropped (version 1 is kept) so the history stays this long.
+ */
+export const MAX_INVENTION_VERSIONS = 100
+
+/** What {@link addInventionVersion} answers: the updated invention, or why it refused. */
+export type AddInventionVersionResult = { invention: SavedInvention } | { refused: 'changed' }
+
+/**
+ * Add a new version to an invention (`v8/addversion`) and make it current. The version
+ * it replaces is archived in `invention_version` first, so `v1/version` and
+ * `v1/versions` can still serve it. Everything about the invention that isn't the
+ * version — id, creator, price, published state, counters — is kept.
+ *
+ * Refuses, changing nothing, when another update made a new version first (`changed`).
+ * The number keeps counting up past {@link MAX_INVENTION_VERSIONS}; the same batch that
+ * archives the old version then deletes the oldest archived ones, so at most that many
+ * versions exist, version 1 among them.
+ *
+ * Costs default to the previous version's when omitted, since an omitted cost is the
+ * client not saying, not the cost becoming 0. References are replaced when sent: a new
+ * build can drop a sub-invention the old one had.
+ */
+export async function addInventionVersion(
+	db: D1Database,
+	bucket: R2Bucket,
+	invention: SavedInvention,
+	input: NewInventionVersion
+): Promise<AddInventionVersionResult> {
+	const previous = invention.CurrentVersion
+	const now = new Date().toISOString()
+	const blobName = inventionBlobName(input.inventionDataFilename)
+	const versionNumber = invention.CurrentVersionNumber + 1
+	const hasBetaContent = input.hasBetaContent ?? previous.HasBetaContent
+	const next: InventionVersion = {
+		InventionId: invention.InventionId,
+		ReplicationId: crypto.randomUUID(),
+		VersionNumber: versionNumber,
+		BlobName: blobName,
+		BlobHash: await inventionBlobHash(bucket, blobName),
+		InstantiationCost: input.instantiationCost ?? previous.InstantiationCost,
+		LightsCost: input.lightsCost ?? previous.LightsCost,
+		ChipsCost: input.chipsCost ?? previous.ChipsCost,
+		CloudVariablesCost: input.cloudVariablesCost ?? previous.CloudVariablesCost,
+		AICost: input.aiCost ?? previous.AICost,
+		CreatedAt: now,
+		...(hasBetaContent === undefined ? {} : { HasBetaContent: hasBetaContent }),
+	}
+	const referencedUnityAssetIds = input.referencedUnityAssetIds ?? invention.ReferencedUnityAssetIds
+	const updated: SavedInvention = {
+		...invention,
+		CurrentVersionNumber: versionNumber,
+		CurrentVersion: next,
+		ModifiedAt: now,
+		ReferencedInventions: input.referencedInventions ?? invention.ReferencedInventions,
+		...(referencedUnityAssetIds === undefined
+			? {}
+			: { ReferencedUnityAssetIds: referencedUnityAssetIds }),
+		...(input.ugcVersion === undefined ? {} : { UgcVersion: input.ugcVersion }),
+		...(input.tags === undefined ? {} : { Tags: input.tags }),
+	}
+	// The archived copy carries the references it was saved with, which live on the
+	// invention rather than the version (see `getInventionVersion`).
+	const archived: InventionVersion = {
+		...previous,
+		// Keyed by the record's number, which is what `v1/version` looks it up by; a legacy
+		// record can carry a different one on the version itself.
+		VersionNumber: invention.CurrentVersionNumber,
+		// Only a version 1 saved before addversion lacks it; it was minted with the invention.
+		CreatedAt: previous.CreatedAt ?? invention.CreatedAt,
+		ReferencedInventions: invention.ReferencedInventions,
+		ReferencedUnityAssetIds: invention.ReferencedUnityAssetIds ?? [],
+	}
+	// Guarded on the version number it read, so two updates racing can't both become
+	// version N+1: the loser's UPDATE matches no row and it answers `changed`, for the caller
+	// to refuse. Its archive insert is harmless — it archived the same previous version.
+	// Past the cap the same batch drops the oldest archived versions: of the numbers below
+	// the new one, only the newest MAX - 2 survive beside version 1 and the new current one.
+	// A loser's delete is harmless too: it names the same cutoff the winner's does.
+	const keepFrom = versionNumber - (MAX_INVENTION_VERSIONS - 2)
+	const [, write] = await db.batch([
+		db
+			.prepare(
+				'INSERT OR IGNORE INTO invention_version (invention_id, version_number, data, created_at) VALUES (?1, ?2, ?3, ?4)'
+			)
+			.bind(invention.InventionId, invention.CurrentVersionNumber, JSON.stringify(archived), now),
+		db
+			.prepare(
+				"UPDATE invention SET data = ?1 WHERE id = ?2 AND json_extract(data, '$.CurrentVersionNumber') = ?3"
+			)
+			.bind(JSON.stringify(updated), invention.InventionId, invention.CurrentVersionNumber),
+		...(versionNumber > MAX_INVENTION_VERSIONS
+			? [
+					db
+						.prepare(
+							'DELETE FROM invention_version WHERE invention_id = ?1 AND version_number > 1 AND version_number < ?2'
+						)
+						.bind(invention.InventionId, keepFrom),
+				]
+			: []),
+	])
+	if ((write?.meta.changes ?? 0) === 0) return { refused: 'changed' }
+	return { invention: updated }
+}
+
+/**
+ * Read an invention, apply `build` to it and store the result, bumping ModifiedAt. The whole
+ * record is one JSON blob, so the write is guarded on the version number that was read: if
+ * a `v8/addversion` landed in between, the write matches no row, and rather than revert that
+ * version this reads the record again and applies the change to it. Returns the stored
+ * invention, or null when there's no such row. Throws if the record keeps changing under it.
+ */
+export async function editInvention(
+	db: D1Database,
+	inventionId: number,
+	build: (invention: SavedInvention) => SavedInvention | Promise<SavedInvention>
+): Promise<SavedInvention | null> {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const invention = await getInventionById(db, inventionId)
+		if (invention === null) return null
+		const updated = { ...(await build(invention)), ModifiedAt: new Date().toISOString() }
+		const write = await db
+			.prepare(
+				"UPDATE invention SET data = ?1 WHERE id = ?2 AND json_extract(data, '$.CurrentVersionNumber') = ?3"
+			)
+			.bind(JSON.stringify(updated), inventionId, invention.CurrentVersionNumber)
+			.run()
+		if (write.meta.changes > 0) return updated
+	}
+	throw new Error(`Invention ${inventionId} kept changing while it was edited`)
 }
 
 /**
  * The tags shown on an invention's detail card (`v1/details`). Returns null when
  * there's no such invention, so the route can 404 rather than pretend the id is a
  * real, untagged invention. Untagged inventions come back as an empty list — which
- * is every invention today, since nothing writes tags yet.
+ * is every invention that was saved or retagged without any.
  */
 export async function getInventionTags(
 	db: D1Database,
