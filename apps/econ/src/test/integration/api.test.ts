@@ -7954,6 +7954,35 @@ describe('econ endpoints', () => {
 		expect(await getOwnedInventionIds(env.DB, 54)).toEqual([])
 	})
 
+	test('GET /api/storefronts/v1/trialInvention/duration is a bare number of minutes', async () => {
+		const res = await exports.default.fetch(`${ORIGIN}/api/storefronts/v1/trialInvention/duration`)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toBe(5)
+	})
+
+	test('/api/storefronts/v2/trialInvention serves a published invention to try, free', async () => {
+		const tryIt = async (sub: string | null, id: number | string, method = 'GET') =>
+			exports.default.fetch(`${ORIGIN}/api/storefronts/v2/trialInvention?inventionId=${id}`, {
+				method,
+				headers: sub === null ? {} : await bearer(sub),
+			})
+
+		const res = await tryIt('70', 9)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toMatchObject({ InventionId: 9, CurrentVersionNumber: 1 })
+		// POST works too, and nothing is charged or recorded.
+		expect((await tryIt('70', 9, 'POST')).status).toBe(200)
+		expect(
+			await getBalance(env.DB, 70, CurrencyType.RecCenterTokens, DEFAULT_STARTING_TOKENS)
+		).toBe(DEFAULT_STARTING_TOKENS)
+		expect(await getOwnedInventionIds(env.DB, 70)).toEqual([])
+
+		expect((await tryIt('70', 10)).status).toBe(403) // a draft
+		expect((await tryIt('70', 9999)).status).toBe(404)
+		expect((await tryIt('70', 'x')).status).toBe(400)
+		expect((await tryIt(null, 9)).status).toBe(401)
+	})
+
 	test('GET /api/storefronts/v2/buyInvention rejects drafts, self-buys and unknown ids', async () => {
 		// Unpublished — a draft is not on sale, free or not.
 		expect((await buyInvention('52', 10)).status).toBe(403)

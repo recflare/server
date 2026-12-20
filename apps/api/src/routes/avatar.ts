@@ -35,6 +35,7 @@ import {
 } from '../custom-avatar-items-db'
 import { authedId, authedPlus, authedRoles, authedStaff, unauthorized } from '../http'
 import {
+	addInventionVersion,
 	createInvention,
 	deleteInvention,
 	getFeaturedInventions,
@@ -45,8 +46,11 @@ import {
 	getInventionTagFilters,
 	getInventionTags,
 	getInventionVersion,
+	getInventionVersions,
+	getDormSkinIds,
 	getMyInventions,
 	getTopInventions,
+	INVENTION_ACCESSIBILITY,
 	INVENTION_TAG_RESULT,
 	inventionDeleteResult,
 	inventionSaveV9Failure,
@@ -57,6 +61,7 @@ import {
 	parsePermissionLevel,
 	publishInvention,
 	searchInventions,
+	setInventionAccessibility,
 	setInventionCheer,
 	setInventionPrice,
 	setInventionTags,
@@ -67,6 +72,7 @@ import {
 	withClientInvention,
 } from '../inventions-db'
 import {
+	AddInventionVersionRequest,
 	AUTHED,
 	BareBoolean,
 	BareInteger,
@@ -94,6 +100,8 @@ import {
 	InventionSaveV9Result,
 	InventionV9Dto,
 	InventionVersionDto,
+	InventionIdList,
+	InventionVersionList,
 	json,
 	JsonArray,
 	jsonBody,
@@ -108,7 +116,9 @@ import {
 	PublishInventionRequest,
 	SaveInventionRequest,
 	SaveInventionV9Request,
+	SetAccessibilityRequest,
 	SetTagsRequest,
+	SpecialTagsDto,
 	SetTagsResponse,
 	stringParam,
 	stringQuery,
@@ -386,6 +396,17 @@ async function createInventionFromBody(
 		tags: requested.tags,
 	})
 	return { invention, ...requested }
+}
+
+/**
+ * The client's `UgcAccessibility` as it may arrive: the number, or the member name in any
+ * case. Undefined for anything else.
+ */
+function parseAccessibility(value: unknown): number | undefined {
+	const byName: Record<string, number> = INVENTION_ACCESSIBILITY
+	if (typeof value === 'string') return byName[value.trim().toLowerCase()]
+	if (typeof value === 'number' && Object.values(byName).includes(value)) return value
+	return undefined
 }
 
 /**
@@ -1615,6 +1636,74 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 		}
 	)
 
+	// The tags the client treats specially. `AutoTags` are ones it derives itself and a
+	// player may not type; `AGOnlyTags` are staff-only. Nothing here reserves any yet, so
+	// both lists are empty — the client then lets every tag through its own check, which
+	// `v1/settags`' rules still police.
+	.get(
+		'/api/inventions/v1/specialTags',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Reserved invention tags',
+			description:
+				'`{ AutoTags, AGOnlyTags }` — tags players may not set themselves. None are ' +
+				'reserved yet, so both lists are empty.',
+			responses: { 200: json(SpecialTagsDto, 'The reserved tag lists') },
+		}),
+		(c) => c.json({ AutoTags: [], AGOnlyTags: [] })
+	)
+
+	// Which of the given inventions are dorm skins (`?ids=1&ids=2`, or comma-separated) —
+	// the ones tagged `dormskin`. A bare array of ids. Read on both verbs, query or form.
+	.on(
+		['GET', 'POST'],
+		'/api/inventions/v1/dormskinsfromids',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Which inventions are dorm skins',
+			description:
+				'The subset of `ids` (repeated or comma-separated, in the query or a form body) ' +
+				'that are tagged `dormskin`, in the order asked. A bare array of ids.',
+			responses: { 200: json(InventionIdList, 'The dorm-skin ids') },
+		}),
+		async (c) => {
+			const raw = [...(c.req.queries('ids') ?? [])]
+			if (c.req.method === 'POST') {
+				const body = await c.req
+					.parseBody({ all: true })
+					.catch(() => ({}) as Record<string, unknown>)
+				for (const value of [body.ids].flat()) if (typeof value === 'string') raw.push(value)
+			}
+			return c.json(await getDormSkinIds(c.env.DB, parseInventionIds(raw).slice(0, 500)))
+		}
+	)
+
+	// Every version of an invention, oldest first: the archived ones `v8/addversion` moved
+	// past, then the current one. Public, like `v1/version` — the blobs it names are served
+	// to anyone who spawns the invention.
+	.get(
+		'/api/inventions/v1/versions',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Every version of an invention',
+			description:
+				'The `RRInventionVersion` list, oldest first: the versions `v8/addversion` ' +
+				'archived, then the current one. An invention never updated has one entry.',
+			parameters: [intQuery('inventionId', 'Invention id; required')],
+			responses: {
+				200: json(InventionVersionList, 'The versions, oldest first'),
+				400: json(ErrorResponse, 'Missing inventionId'),
+				404: { description: 'No such invention' },
+			},
+		}),
+		async (c) => {
+			const inventionId = Number.parseInt(c.req.query('inventionId') ?? '', 10)
+			if (Number.isNaN(inventionId)) return c.json({ error: 'inventionId is required' }, 400)
+			const versions = await getInventionVersions(c.env.DB, inventionId)
+			return versions === null ? c.notFound() : c.json(versions)
+		}
+	)
+
 	// Edit an invention's metadata. The fields to change ride as QUERY PARAMS on both
 	// verbs (`?inventionId=1&description=my+description`) — the client sends this as a
 	// GET that writes in some places and as a bodyless POST in others (the permission
@@ -1783,6 +1872,100 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 
 			const updated = await setInventionPrice(c.env.DB, gate.invention.InventionId, price)
 			return updated === null ? c.notFound() : c.json(toSaveResult(updated))
+		}
+	)
+
+	// Set who can find an invention: `{ InventionId, VersionNumber, NewAccessibility }`,
+	// with `NewAccessibility` the client's `UgcAccessibility` (Private 0, Public 1,
+	// Unlisted 2) as a number or its name. It applies to the invention — versions here
+	// share one accessibility — so `VersionNumber` is accepted and unused. Private on a
+	// published invention unpublishes it. Answers the v9 envelope, refusals included.
+	.post(
+		'/api/inventions/v2/accessibility',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Set an invention’s accessibility',
+			description:
+				'Public lists it in the store; Unlisted keeps it off the feeds but reachable by id ' +
+				'and on the creator’s profile; Private on a published invention unpublishes it. ' +
+				'`NewAccessibility` may be the number or the name. Creator only. Answers the v9 ' +
+				'save envelope; a refusal is `Success: false` with `Error`.',
+			security: AUTHED,
+			requestBody: jsonBody(SetAccessibilityRequest, 'The invention and its new accessibility'),
+			responses: {
+				200: json(InventionSaveV9Result, 'The updated invention, or the refusal'),
+				401: json(InventionSaveV9Result, 'The same envelope, refused'),
+			},
+		}),
+		async (c) => {
+			const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+			if (body === null) return c.json(inventionSaveV9Failure('Invalid request body'))
+
+			const inventionId = typeof body.InventionId === 'number' ? body.InventionId : Number.NaN
+			const gate = await creatorsInventionResult(c, inventionId)
+			if ('rejection' in gate) {
+				return c.json(inventionSaveV9Failure(gate.rejection), gate.status === 401 ? 401 : 200)
+			}
+
+			const accessibility = parseAccessibility(body.NewAccessibility)
+			if (accessibility === undefined)
+				return c.json(inventionSaveV9Failure('NewAccessibility must be Private, Public or Unlisted'))
+
+			const updated = await setInventionAccessibility(
+				c.env.DB,
+				gate.invention.InventionId,
+				accessibility
+			)
+			return c.json(
+				updated === null
+					? inventionSaveV9Failure('No such invention')
+					: toSaveResultV9(updated, updated.Tags ?? [])
+			)
+		}
+	)
+
+	// `v1/updateprice` as the newer client sends it: the same `{ InventionId, Price }` body
+	// and rules, answered in the v9 envelope (`{ Value, Success, Error, error_id }`) the
+	// client reads `Success` off. A refusal is a 200 with `Success: false`, like `v9/save`.
+	.post(
+		'/api/inventions/v2/updateprice',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Set an invention’s price (v2)',
+			description:
+				'`v1/updateprice`’s body and rules (0–1000 tokens; above 0 needs Rec Room Plus), ' +
+				'answered in the v9 save envelope. A refusal is `Success: false` with `Error`.',
+			security: AUTHED,
+			requestBody: jsonBody(UpdatePriceRequest, 'The invention and its new price'),
+			responses: {
+				200: json(InventionSaveV9Result, 'The repriced invention, or the refusal'),
+				401: json(InventionSaveV9Result, 'The same envelope, refused'),
+			},
+		}),
+		async (c) => {
+			const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+			if (body === null) return c.json(inventionSaveV9Failure('Invalid request body'))
+
+			const inventionId = typeof body.InventionId === 'number' ? body.InventionId : Number.NaN
+			const gate = await creatorsInventionResult(c, inventionId)
+			if ('rejection' in gate) {
+				return c.json(inventionSaveV9Failure(gate.rejection), gate.status === 401 ? 401 : 200)
+			}
+
+			const price = typeof body.Price === 'number' ? body.Price : Number.NaN
+			if (Number.isNaN(price) || price < 0)
+				return c.json(inventionSaveV9Failure('Price must be >= 0'))
+			if (price > MAX_INVENTION_PRICE)
+				return c.json(inventionSaveV9Failure(`Price must be <= ${MAX_INVENTION_PRICE}`))
+			if (price > 0 && !(await authedPlus(c)))
+				return c.json(inventionSaveV9Failure(INVENTION_PRICE_NEEDS_PLUS))
+
+			const updated = await setInventionPrice(c.env.DB, gate.invention.InventionId, price)
+			return c.json(
+				updated === null
+					? inventionSaveV9Failure('No such invention')
+					: toSaveResultV9(updated, updated.Tags ?? [])
+			)
 		}
 	)
 
@@ -2344,6 +2527,89 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				'rejection' in outcome
 					? inventionSaveV9Failure(outcome.rejection)
 					: toSaveResultV9(outcome.invention, outcome.tags, outcome.tagResult)
+			)
+		}
+	)
+
+	// Update an invention in game: a new data blob for an invention the caller owns. The
+	// client uploads the blob through `storage`, posts this, then sends name/description/
+	// tags through `v2/metadata`. The old version is archived (`v1/versions`), the new one
+	// becomes current, and the id, price, published state and counters stay — players who
+	// own or spawn it get the new build. Answers the `v9/save` envelope, refusals included.
+	.post(
+		'/api/inventions/v8/addversion',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Add a new version to an invention',
+			description:
+				'Uploads replace the invention’s data: the current version is archived and a new ' +
+				'one, numbered one higher, becomes current. Creator only. Costs omitted from the ' +
+				'body keep the previous version’s; `referencedInventions`/' +
+				'`referencedUnityAssetIds` replace the stored lists when sent; `tagsRequest` ' +
+				'replaces the tags when sent.\n\n' +
+				'The reply is the `v9/save` envelope. A refusal is a 200 with `Success: false` ' +
+				'and `Error` — the client dereferences `Value` whenever `Success` is true.',
+			security: AUTHED,
+			requestBody: jsonBody(AddInventionVersionRequest, 'The new version (camelCase)'),
+			responses: {
+				200: json(
+					InventionSaveV9Result,
+					'The invention with its new current version, or the refusal'
+				),
+				401: json(InventionSaveV9Result, 'The same envelope, refused — not an empty body'),
+			},
+		}),
+		async (c) => {
+			const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+			if (body === null) return c.json(inventionSaveV9Failure('Invalid request body'))
+
+			// The client's formatter reads both casings; take either, camelCase first.
+			const field = (name: string): unknown =>
+				body[name] ?? body[name.charAt(0).toUpperCase() + name.slice(1)]
+			const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined)
+			const num = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined)
+			const bool = (v: unknown): boolean | undefined => (typeof v === 'boolean' ? v : undefined)
+			const list = <T>(v: unknown, is: (x: unknown) => x is T): T[] | undefined =>
+				Array.isArray(v) ? v.filter(is) : undefined
+			const isString = (v: unknown): v is string => typeof v === 'string'
+			const isNumber = (v: unknown): v is number => typeof v === 'number'
+
+			const gate = await creatorsInventionResult(c, num(field('inventionId')) ?? Number.NaN)
+			if ('rejection' in gate) {
+				return c.json(inventionSaveV9Failure(gate.rejection), gate.status === 401 ? 401 : 200)
+			}
+
+			const inventionDataFilename = str(field('inventionDataFilename'))?.trim()
+			if (!inventionDataFilename)
+				return c.json(inventionSaveV9Failure('inventionDataFilename is required'))
+
+			const referencedInventions = list(field('referencedInventions'), isNumber)
+			const referencedUnityAssetIds = list(field('referencedUnityAssetIds'), isString)
+			// A refused tag list costs the tags, not the version — and keeps the stored ones
+			// rather than wiping them.
+			const requested = requestedTags(field('tagsRequest'))
+			const tags =
+				requested?.tagResult === INVENTION_TAG_RESULT.success ? requested.tags : undefined
+
+			const updated = await addInventionVersion(c.env.DB, c.env.CDN_ASSETS, gate.invention, {
+				inventionDataFilename,
+				instantiationCost: num(field('instantiationCost')),
+				lightsCost: num(field('lightsCost')),
+				chipsCost: num(field('chipsCost')),
+				cloudVariablesCost: num(field('cloudVariablesCost')),
+				aiCost: num(field('aiCost')),
+				hasBetaContent: bool(field('hasBetaContent')),
+				ugcVersion: num(field('ugcVersion')),
+				referencedInventions,
+				referencedUnityAssetIds,
+				tags,
+			})
+			return c.json(
+				toSaveResultV9(
+					updated,
+					updated.Tags ?? [],
+					requested?.tagResult ?? INVENTION_TAG_RESULT.success
+				)
 			)
 		}
 	)

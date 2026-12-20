@@ -2790,6 +2790,211 @@ describe('public endpoints', () => {
 		})
 	})
 
+	test('POST /api/inventions/v8/addversion makes a new current version and archives the old', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5160')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				name: 'Versioned',
+				inventionDataFilename: '2026-12-20/first.inv',
+				instantiationCost: 50,
+				lightsCost: 2,
+				tagsRequest: { AutoTags: ['small'], CustomTags: null },
+			}),
+		})
+		const saved = ((await save.json()) as InventionSaveV9Result).Value!.Invention
+		const id = saved.InventionId
+
+		// The body the 20260323 client sends (AddVersionInventionRequestDTO), camelCase.
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers: { ...(await bearer('5160')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				inventionId: id,
+				hasBetaContent: false,
+				instantiationCost: 80,
+				chipsCost: 3,
+				ugcVersion: 1,
+				creationRoomId: 398,
+				inventionDataFilename: '2026-12-20/second.inv',
+				referencedInventions: [],
+				referencedUnityAssetIds: [],
+				tagsRequest: null,
+			}),
+		})
+		expect(res.status).toBe(200)
+		const result = (await res.json()) as InventionSaveV9Result
+		expect(result.Success).toBe(true)
+		const value = result.Value!
+		expect(value.Invention.InventionId).toBe(id)
+		expect(value.Invention.CurrentVersionNumber).toBe(2)
+		expect(value.InventionVersion).toMatchObject({
+			VersionNumber: 2,
+			BlobName: '2026-12-20/second.inv',
+			InstantiationCost: 80,
+			ChipsCost: 3,
+			// Omitted costs keep the previous version's.
+			LightsCost: 2,
+		})
+		// No tagsRequest keeps the stored tags.
+		expect(value.TagsResponse?.Tags).toEqual(['small'])
+
+		// The current version is the new blob; the old one is still served by number.
+		const current = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/version?inventionId=${id}&version=0`
+		)
+		expect(((await current.json()) as { BlobName: string }).BlobName).toBe('2026-12-20/second.inv')
+		const old = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/version?inventionId=${id}&version=1`
+		)
+		expect(old.status).toBe(200)
+		expect(((await old.json()) as { BlobName: string }).BlobName).toBe('2026-12-20/first.inv')
+
+		const list = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${id}`
+		)
+		expect(list.status).toBe(200)
+		const versions = (await list.json()) as Array<{ VersionNumber: number; BlobName: string }>
+		expect(versions.map((v) => [v.VersionNumber, v.BlobName])).toEqual([
+			[1, '2026-12-20/first.inv'],
+			[2, '2026-12-20/second.inv'],
+		])
+
+		// The legacy record follows the new version too.
+		const record = await exports.default.fetch(`${ORIGIN}/api/inventions/v1?inventionId=${id}`)
+		expect((await record.json()) as SavedInvention).toMatchObject({
+			CurrentVersionNumber: 2,
+			CurrentVersion: { BlobName: '2026-12-20/second.inv' },
+		})
+	})
+
+	test('POST /api/inventions/v8/addversion refuses someone else’s invention through the envelope', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5161')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/mine.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers: { ...(await bearer('5162')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '2026-12-20/stolen.inv' }),
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({
+			Value: null,
+			Success: false,
+			Error: 'Not your invention',
+			error_id: null,
+		})
+		const versions = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${id}`
+		)
+		expect(((await versions.json()) as unknown[]).length).toBe(1)
+	})
+
+	test('POST /api/inventions/v2/updateprice answers the v9 envelope', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5163')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/priced.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const free = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/updateprice`, {
+			method: 'POST',
+			headers: { ...(await bearer('5163')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id, Price: 0 }),
+		})
+		const ok = (await free.json()) as InventionSaveV9Result
+		expect(ok.Success).toBe(true)
+		expect(ok.Value!.Invention.InventionId).toBe(id)
+
+		const tooHigh = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/updateprice`, {
+			method: 'POST',
+			headers: { ...(await bearer('5163')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id, Price: 5000 }),
+		})
+		expect(tooHigh.status).toBe(200)
+		expect(((await tooHigh.json()) as InventionSaveV9Result).Success).toBe(false)
+	})
+
+	test('POST /api/inventions/v2/accessibility sets unlisted, and private unpublishes', async () => {
+		const headers = { ...(await bearer('5170')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/access.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v4/publish`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ InventionId: id, Accessibility: 1 }),
+		})
+		const set = async (body: unknown) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v2/accessibility`, {
+					method: 'POST',
+					headers,
+					body: JSON.stringify(body),
+				})
+			).json()) as InventionSaveV9Result
+		const stored = async () =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v1?inventionId=${id}`, {
+					headers: await bearer('5170'),
+				})
+			).json()) as SavedInvention
+
+		// By name, as Utf8Json may send the enum.
+		const unlisted = await set({ InventionId: id, VersionNumber: 1, NewAccessibility: 'Unlisted' })
+		expect(unlisted.Success).toBe(true)
+		expect(await stored()).toMatchObject({ Accessibility: 2, IsPublished: true })
+
+		const priv = await set({ InventionId: id, VersionNumber: 1, NewAccessibility: 0 })
+		expect(priv.Success).toBe(true)
+		expect(await stored()).toMatchObject({ Accessibility: 0, IsPublished: false })
+
+		expect((await set({ InventionId: id, NewAccessibility: 'Everyone' })).Success).toBe(false)
+	})
+
+	test('GET /api/inventions/v1/specialTags answers both lists', async () => {
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v1/specialTags`)
+		expect(await res.json()).toEqual({ AutoTags: [], AGOnlyTags: [] })
+	})
+
+	test('/api/inventions/v1/dormskinsfromids keeps only the ids tagged dormskin', async () => {
+		const save = async (tags: string[]) =>
+			((await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+					method: 'POST',
+					headers: { ...(await bearer('5171')), 'Content-Type': 'application/json' },
+					body: JSON.stringify({
+						inventionDataFilename: '2026-12-20/dorm.inv',
+						tagsRequest: { AutoTags: tags, CustomTags: null },
+					}),
+				})
+			).json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		const skin = await save(['dormskin'])
+		const plain = await save(['small'])
+
+		const get = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/dormskinsfromids?ids=${plain},${skin}&ids=999999`
+		)
+		expect(await get.json()).toEqual([skin])
+
+		const post = await exports.default.fetch(`${ORIGIN}/api/inventions/v1/dormskinsfromids`, {
+			method: 'POST',
+			body: new URLSearchParams([
+				['ids', String(skin)],
+				['ids', String(plain)],
+			]),
+		})
+		expect(await post.json()).toEqual([skin])
+	})
+
 	test('POST /api/inventions/v9/save leaves the v9-only keys off the stored record', async () => {
 		// The same body a v6 client sends, posted at v9: nothing is back-filled, so the
 		// record is the one v6 has always stored. The response still carries the full v9
