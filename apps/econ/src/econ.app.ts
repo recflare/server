@@ -3166,6 +3166,9 @@ interface SettledInventionPurchase {
 	balance: number
 }
 
+/** How long an invention trial lasts, in minutes (`trialInvention/duration`). */
+const TRIAL_INVENTION_MINUTES = 5
+
 /**
  * Settle an invention purchase — the whole of buyInvention except the envelope it is
  * announced in, shared by the `v2` GET and the `v3` POST. Every refusal is a `Response`
@@ -3186,9 +3189,6 @@ interface SettledInventionPurchase {
  * than a second row. The grant also resyncs the invention’s `NumDownloads` — the count
  * of players who have it — and the invention returned carries the new number.
  */
-/** How long an invention trial lasts, in minutes (`trialInvention/duration`). */
-const TRIAL_INVENTION_MINUTES = 5
-
 async function settleInventionPurchase(
 	c: Context<App>,
 	id: number,

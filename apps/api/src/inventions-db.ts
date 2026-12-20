@@ -1516,13 +1516,21 @@ export interface NewInventionVersion {
 	tags?: InventionTag[]
 }
 
+/** The most versions an invention may have; `v8/addversion` refuses past it. */
+export const MAX_INVENTION_VERSIONS = 100
+
+/** What {@link addInventionVersion} answers: the updated invention, or why it refused. */
+export type AddInventionVersionResult =
+	{ invention: SavedInvention } | { refused: 'changed' | 'limit' }
+
 /**
  * Add a new version to an invention (`v8/addversion`) and make it current. The version
  * it replaces is archived in `invention_version` first, so `v1/version` and
  * `v1/versions` can still serve it. Everything about the invention that isn't the
  * version — id, creator, price, published state, counters — is kept.
  *
- * Returns null when another update made a new version first; nothing is changed then.
+ * Refuses, changing nothing, when the invention already has {@link MAX_INVENTION_VERSIONS}
+ * (`limit`) or when another update made a new version first (`changed`).
  *
  * Costs default to the previous version's when omitted, since an omitted cost is the
  * client not saying, not the cost becoming 0. References are replaced when sent: a new
@@ -1533,7 +1541,8 @@ export async function addInventionVersion(
 	bucket: R2Bucket,
 	invention: SavedInvention,
 	input: NewInventionVersion
-): Promise<SavedInvention | null> {
+): Promise<AddInventionVersionResult> {
+	if (invention.CurrentVersionNumber >= MAX_INVENTION_VERSIONS) return { refused: 'limit' }
 	const previous = invention.CurrentVersion
 	const now = new Date().toISOString()
 	const blobName = inventionBlobName(input.inventionDataFilename)
@@ -1576,8 +1585,8 @@ export async function addInventionVersion(
 		ReferencedUnityAssetIds: invention.ReferencedUnityAssetIds ?? [],
 	}
 	// Guarded on the version number it read, so two updates racing can't both become
-	// version N+1: the loser's UPDATE matches no row and it answers null, for the caller to
-	// refuse. Its archive insert is harmless — it archived the same previous version.
+	// version N+1: the loser's UPDATE matches no row and it answers `changed`, for the caller
+	// to refuse. Its archive insert is harmless — it archived the same previous version.
 	const [, write] = await db.batch([
 		db
 			.prepare(
@@ -1590,8 +1599,8 @@ export async function addInventionVersion(
 			)
 			.bind(JSON.stringify(updated), invention.InventionId, invention.CurrentVersionNumber),
 	])
-	if ((write?.meta.changes ?? 0) === 0) return null
-	return updated
+	if ((write?.meta.changes ?? 0) === 0) return { refused: 'changed' }
+	return { invention: updated }
 }
 
 /** Persist an edited invention record, bumping ModifiedAt. */

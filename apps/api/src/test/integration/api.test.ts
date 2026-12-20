@@ -67,7 +67,13 @@ import {
 	getEventAttendees,
 	getEventResponse,
 } from '../../events-db'
-import { SCHEMA_DDL as INVENTIONS_SCHEMA_DDL, MAX_INVENTION_PRICE } from '../../inventions-db'
+import {
+	addInventionVersion,
+	getInventionById,
+	SCHEMA_DDL as INVENTIONS_SCHEMA_DDL,
+	MAX_INVENTION_PRICE,
+	MAX_INVENTION_VERSIONS,
+} from '../../inventions-db'
 import {
 	banFromReport,
 	createReport,
@@ -2797,6 +2803,7 @@ describe('public endpoints', () => {
 			body: JSON.stringify({
 				name: 'Versioned',
 				inventionDataFilename: '2026-12-20/first.inv',
+				ugcVersion: 2,
 				instantiationCost: 50,
 				lightsCost: 2,
 				tagsRequest: { AutoTags: ['small'], CustomTags: null },
@@ -2814,7 +2821,7 @@ describe('public endpoints', () => {
 				hasBetaContent: false,
 				instantiationCost: 80,
 				chipsCost: 3,
-				ugcVersion: 1,
+				ugcVersion: 2,
 				creationRoomId: 398,
 				inventionDataFilename: '2026-12-20/second.inv',
 				referencedInventions: [],
@@ -2892,6 +2899,113 @@ describe('public endpoints', () => {
 			`${ORIGIN}/api/inventions/v1/versions?inventionId=${id}`
 		)
 		expect(((await versions.json()) as unknown[]).length).toBe(1)
+	})
+
+	test('POST /api/inventions/v8/addversion answers the envelope when the data filename is empty', async () => {
+		const headers = { ...(await bearer('5165')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/empty-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '  ' }),
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({
+			Value: null,
+			Success: false,
+			Error: 'inventionDataFilename is required',
+			error_id: null,
+		})
+		expect((await getInventionById(env.DB, id))?.CurrentVersionNumber).toBe(1)
+	})
+
+	test('POST /api/inventions/v8/addversion with a refused tagsRequest keeps the tags and makes the version', async () => {
+		const headers = { ...(await bearer('5166')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({
+				inventionDataFilename: '2026-12-20/tags-1.inv',
+				tagsRequest: { AutoTags: ['small'], CustomTags: null },
+			}),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({
+				inventionId: id,
+				inventionDataFilename: '2026-12-20/tags-2.inv',
+				tagsRequest: { AutoTags: ['small'], CustomTags: ['bad-tag'] },
+			}),
+		})
+		const result = (await res.json()) as InventionSaveV9Result
+		expect(result.Success).toBe(true)
+		expect(result.Value!.Invention.CurrentVersionNumber).toBe(2)
+		expect(result.Value!.TagsResponse).toEqual({ Result: 1, Tags: ['small'] })
+		expect((await getInventionById(env.DB, id))?.Tags?.map((t) => t.Tag)).toEqual(['small'])
+	})
+
+	test('addInventionVersion refuses a stale update instead of making a second version 2', async () => {
+		const headers = { ...(await bearer('5167')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/race-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		// Two updates that both read version 1: only the first may become version 2. The
+		// route turns the second's refusal into the v9 envelope (200, Success false).
+		const stale = (await getInventionById(env.DB, id))!
+		const won = await addInventionVersion(env.DB, env.CDN_ASSETS, stale, {
+			inventionDataFilename: '2026-12-20/race-2.inv',
+		})
+		expect('invention' in won).toBe(true)
+		const lost = await addInventionVersion(env.DB, env.CDN_ASSETS, stale, {
+			inventionDataFilename: '2026-12-20/race-2b.inv',
+		})
+		expect(lost).toEqual({ refused: 'changed' })
+		const stored = (await getInventionById(env.DB, id))!
+		expect(stored.CurrentVersionNumber).toBe(2)
+		expect(stored.CurrentVersion.BlobName).toBe('2026-12-20/race-2.inv')
+	})
+
+	test('POST /api/inventions/v8/addversion refuses past the version limit through the envelope', async () => {
+		const headers = { ...(await bearer('5168')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/limit-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		// Jump the record to the cap rather than saving 100 times.
+		await env.DB.prepare(
+			"UPDATE invention SET data = json_set(data, '$.CurrentVersionNumber', ?1) WHERE id = ?2"
+		)
+			.bind(MAX_INVENTION_VERSIONS, id)
+			.run()
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '2026-12-20/limit-2.inv' }),
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({
+			Value: null,
+			Success: false,
+			Error: 'This invention has reached its version limit',
+			error_id: null,
+		})
+		expect((await getInventionById(env.DB, id))?.CurrentVersionNumber).toBe(MAX_INVENTION_VERSIONS)
 	})
 
 	test('deleting an invention drops its versions, so a reused id starts clean', async () => {
@@ -12187,16 +12301,19 @@ describe('openapi', () => {
 			'GET /api/images/v6/{id}',
 			'GET /api/inventions/v1',
 			'GET /api/inventions/v1/details',
+			'GET /api/inventions/v1/dormskinsfromids',
 			'GET /api/inventions/v1/featured',
 			'GET /api/inventions/v1/featureddormskins',
 			'GET /api/inventions/v1/fromcreators',
 			'GET /api/inventions/v1/fulllineageowner',
 			'GET /api/inventions/v1/personaldetails/{inventionId}',
 			'GET /api/inventions/v1/room',
+			'GET /api/inventions/v1/specialTags',
 			'GET /api/inventions/v1/tagfilters',
 			'GET /api/inventions/v1/toptoday',
 			'GET /api/inventions/v1/update',
 			'GET /api/inventions/v1/version',
+			'GET /api/inventions/v1/versions',
 			'GET /api/inventions/v2/batch',
 			'GET /api/inventions/v2/mine',
 			'GET /api/inventions/v2/search',
@@ -12278,17 +12395,21 @@ describe('openapi', () => {
 			'POST /api/images/v4/uploadsaved',
 			'POST /api/images/v5/cheered/bulk',
 			'POST /api/inventions/v1/cheer',
+			'POST /api/inventions/v1/dormskinsfromids',
 			'POST /api/inventions/v1/report',
 			'POST /api/inventions/v1/settags',
 			'POST /api/inventions/v1/update',
 			'POST /api/inventions/v1/updateprice',
+			'POST /api/inventions/v2/accessibility',
 			'POST /api/inventions/v2/batch',
 			'POST /api/inventions/v2/cheer',
 			'POST /api/inventions/v2/delete',
 			'POST /api/inventions/v2/unpublish',
 			'POST /api/inventions/v2/update',
+			'POST /api/inventions/v2/updateprice',
 			'POST /api/inventions/v4/publish',
 			'POST /api/inventions/v6/save',
+			'POST /api/inventions/v8/addversion',
 			'POST /api/inventions/v9/save',
 			'POST /api/messages/v1/friendOnlineStatus',
 			'POST /api/messages/v1/sendMultiple',

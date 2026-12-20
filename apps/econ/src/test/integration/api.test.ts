@@ -327,7 +327,12 @@ beforeAll(async () => {
  */
 function invention(
 	inventionId: number,
-	overrides: { CreatorPlayerId?: number; IsPublished?: boolean; Price?: number } = {}
+	overrides: {
+		CreatorPlayerId?: number
+		IsPublished?: boolean
+		Price?: number
+		AllowTrial?: boolean
+	} = {}
 ) {
 	return {
 		InventionId: inventionId,
@@ -376,6 +381,7 @@ const SEEDED_INVENTIONS = [
 	invention(9, { Price: 250 }), // priced: buying it pays creator 999 250 tokens
 	invention(10, { IsPublished: false }), // a draft, not on sale even at 0
 	invention(11, { CreatorPlayerId: 60 }), // account 60's own invention
+	invention(12, { AllowTrial: false }), // published, but its creator turned trials off
 ]
 
 /**
@@ -7978,6 +7984,7 @@ describe('econ endpoints', () => {
 		expect(await getOwnedInventionIds(env.DB, 70)).toEqual([])
 
 		expect((await tryIt('70', 10)).status).toBe(403) // a draft
+		expect((await tryIt('70', 12)).status).toBe(403) // trials turned off by the creator
 		expect((await tryIt('70', 9999)).status).toBe(404)
 		expect((await tryIt('70', 'x')).status).toBe(400)
 		expect((await tryIt(null, 9)).status).toBe(401)
@@ -9871,7 +9878,9 @@ describe('econ endpoints', () => {
 			'GET /api/roomkeys/v1/room',
 			'GET /api/storefronts/v1/adcarouselitems',
 			'GET /api/storefronts/v1/buyRoomKey',
+			'GET /api/storefronts/v1/trialInvention/duration',
 			'GET /api/storefronts/v2/buyInvention',
+			'GET /api/storefronts/v2/trialInvention',
 			'GET /api/storefronts/v3/giftdropstore/{id}',
 			'GET /api/storefronts/v4/balance/{currencyType}',
 			'GET /api/subscriptionseasons/v1/seasons/current',
@@ -9926,6 +9935,7 @@ describe('econ endpoints', () => {
 			'POST /api/storefronts/v1/PurchaseRoomKeyWithCurrency',
 			'POST /api/storefronts/v1/purchasableitems',
 			'POST /api/storefronts/v2/buyItem',
+			'POST /api/storefronts/v2/trialInvention',
 			'POST /api/storefronts/v3/buyInvention',
 			'POST /api/timedCurrencyGrants/update',
 			'POST /api/ugcPurchasables/v1/items/bulk',

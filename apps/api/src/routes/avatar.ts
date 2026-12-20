@@ -38,6 +38,7 @@ import {
 	addInventionVersion,
 	createInvention,
 	deleteInvention,
+	getDormSkinIds,
 	getFeaturedInventions,
 	getInventionById,
 	getInventionsByCreators,
@@ -47,7 +48,6 @@ import {
 	getInventionTags,
 	getInventionVersion,
 	getInventionVersions,
-	getDormSkinIds,
 	getMyInventions,
 	getTopInventions,
 	INVENTION_ACCESSIBILITY,
@@ -94,13 +94,13 @@ import {
 	InventionDeleteResult,
 	InventionDetails,
 	InventionDto,
+	InventionIdList,
 	InventionPersonalDetails,
 	InventionReportRequest,
 	InventionSaveResult,
 	InventionSaveV9Result,
 	InventionV9Dto,
 	InventionVersionDto,
-	InventionIdList,
 	InventionVersionList,
 	json,
 	JsonArray,
@@ -118,8 +118,8 @@ import {
 	SaveInventionV9Request,
 	SetAccessibilityRequest,
 	SetTagsRequest,
-	SpecialTagsDto,
 	SetTagsResponse,
+	SpecialTagsDto,
 	stringParam,
 	stringQuery,
 	SuccessErrorEnvelope,
@@ -160,6 +160,22 @@ const EMPTY_GUID = '00000000-0000-0000-0000-000000000000'
  * player whose Plus lapsed can still take theirs off sale.
  */
 const INVENTION_PRICE_NEEDS_PLUS = 'Rec Room Plus is required to sell an invention'
+
+/**
+ * The rules for a price a player sends to `v1/updateprice` and `v2/updateprice`: 0 to
+ * {@link MAX_INVENTION_PRICE}, and Rec Room Plus above 0. Returns the refusal (with the
+ * status `v1` answers it with) or null when the price may be set.
+ */
+async function updatePriceRefusal(
+	c: Context<App>,
+	price: number
+): Promise<{ error: string; status: 400 | 403 } | null> {
+	if (Number.isNaN(price) || price < 0) return { error: 'Price must be >= 0', status: 400 }
+	if (price > MAX_INVENTION_PRICE)
+		return { error: `Price must be <= ${MAX_INVENTION_PRICE}`, status: 400 }
+	if (price > 0 && !(await authedPlus(c))) return { error: INVENTION_PRICE_NEEDS_PLUS, status: 403 }
+	return null
+}
 
 /** The same refusal for a custom avatar item — selling one for tokens is a Plus perk too. */
 const CUSTOM_ITEM_PRICE_NEEDS_PLUS = 'Rec Room Plus is required to sell a custom avatar item'
@@ -1864,11 +1880,8 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			if ('response' in gate) return gate.response
 
 			const price = typeof body.Price === 'number' ? body.Price : Number.NaN
-			if (Number.isNaN(price) || price < 0) return c.json({ error: 'Price must be >= 0' }, 400)
-			if (price > MAX_INVENTION_PRICE)
-				return c.json({ error: `Price must be <= ${MAX_INVENTION_PRICE}` }, 400)
-			if (price > 0 && !(await authedPlus(c)))
-				return c.json({ error: INVENTION_PRICE_NEEDS_PLUS }, 403)
+			const refusal = await updatePriceRefusal(c, price)
+			if (refusal !== null) return c.json({ error: refusal.error }, refusal.status)
 
 			const updated = await setInventionPrice(c.env.DB, gate.invention.InventionId, price)
 			return updated === null ? c.notFound() : c.json(toSaveResult(updated))
@@ -1909,7 +1922,9 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 
 			const accessibility = parseAccessibility(body.NewAccessibility)
 			if (accessibility === undefined)
-				return c.json(inventionSaveV9Failure('NewAccessibility must be Private, Public or Unlisted'))
+				return c.json(
+					inventionSaveV9Failure('NewAccessibility must be Private, Public or Unlisted')
+				)
 
 			const updated = await setInventionAccessibility(
 				c.env.DB,
@@ -1953,12 +1968,8 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			}
 
 			const price = typeof body.Price === 'number' ? body.Price : Number.NaN
-			if (Number.isNaN(price) || price < 0)
-				return c.json(inventionSaveV9Failure('Price must be >= 0'))
-			if (price > MAX_INVENTION_PRICE)
-				return c.json(inventionSaveV9Failure(`Price must be <= ${MAX_INVENTION_PRICE}`))
-			if (price > 0 && !(await authedPlus(c)))
-				return c.json(inventionSaveV9Failure(INVENTION_PRICE_NEEDS_PLUS))
+			const refusal = await updatePriceRefusal(c, price)
+			if (refusal !== null) return c.json(inventionSaveV9Failure(refusal.error))
 
 			const updated = await setInventionPrice(c.env.DB, gate.invention.InventionId, price)
 			return c.json(
@@ -2591,7 +2602,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			const tags =
 				requested?.tagResult === INVENTION_TAG_RESULT.success ? requested.tags : undefined
 
-			const updated = await addInventionVersion(c.env.DB, c.env.CDN_ASSETS, gate.invention, {
+			const result = await addInventionVersion(c.env.DB, c.env.CDN_ASSETS, gate.invention, {
 				inventionDataFilename,
 				instantiationCost: num(field('instantiationCost')),
 				lightsCost: num(field('lightsCost')),
@@ -2604,11 +2615,16 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				referencedUnityAssetIds,
 				tags,
 			})
-			if (updated === null) {
+			if ('refused' in result) {
 				return c.json(
-					inventionSaveV9Failure('This invention was updated at the same time. Try again.')
+					inventionSaveV9Failure(
+						result.refused === 'limit'
+							? 'This invention has reached its version limit'
+							: 'The invention changed while saving, try again'
+					)
 				)
 			}
+			const updated = result.invention
 			return c.json(
 				toSaveResultV9(
 					updated,
