@@ -3606,5 +3606,16 @@
 		"Tooltip": "",
 		"Rarity": 0,
 		"ThumbnailImage": ""
+	},
+	{
+		"PrefabName": "[Laundry_Bin]",
+		"ModificationGuid": "8c352e80-bcde-44e4-9e08-df8882ed47f0",
+		"UnlockedLevel": 0,
+		"Favorited": false,
+		"PlatformMask": -1,
+		"FriendlyName": "Laundry Hamper (Plaid)",
+		"Tooltip": "",
+		"Rarity": 0,
+		"ThumbnailImage": ""
 	}
 ]
