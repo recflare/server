@@ -173,6 +173,8 @@ export enum NotificationType {
 	RoomCurrencyCreated = 'RoomCurrencyCreated',
 	RoomCurrencyModified = 'RoomCurrencyModified',
 	RoomCurrencyDeleted = 'RoomCurrencyDeleted',
+	/** A room offer was deleted (2026). See `RoomOfferDeletedPayload`. */
+	RoomOfferDeleted = 'RoomOfferDeleted',
 	StringAutoLocalizationJob = 'StringAutoLocalizationJob',
 	WebsiteInventionPurchase = 'WebsiteInventionPurchase',
 	GiftManualConsumed = 'gift.manualconsumed',

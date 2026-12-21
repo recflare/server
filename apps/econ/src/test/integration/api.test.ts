@@ -2024,6 +2024,79 @@ describe('econ endpoints', () => {
 			await env.DB.prepare('DELETE FROM room_inventory').run()
 		})
 
+		test('GET roomConsumable/:id/isOwned is a bare bool: does anyone but the owner hold it', async () => {
+			const listing = (
+				await envOf(await save({ ...body, Name: 'Held potion' }, await plusBearer('1')))
+			).Value!
+			const isOwned = async (id: string) => {
+				const res = await exports.default.fetch(
+					`${ORIGIN}/api/roomconsumables/v1/roomConsumable/${id}/isOwned`
+				)
+				expect(res.status).toBe(200)
+				// Literally `true`/`false` — the client decodes a bare bool.
+				return res.text()
+			}
+			const hold = async (playerId: number, quantity: number) =>
+				env.DB.prepare(
+					'INSERT OR REPLACE INTO room_inventory (player_id, consumable_id, quantity) VALUES (?1, ?2, ?3)'
+				)
+					.bind(playerId, listing.RoomConsumableId, quantity)
+					.run()
+
+			expect(await isOwned(listing.RoomConsumableId)).toBe('false')
+			expect(await isOwned('nope')).toBe('false')
+			// The room's creator (account 1) holding it doesn't count; nor does a spent row.
+			await hold(1, 3)
+			await hold(7901, 0)
+			expect(await isOwned(listing.RoomConsumableId)).toBe('false')
+			await hold(7901, 1)
+			expect(await isOwned(listing.RoomConsumableId)).toBe('true')
+
+			await env.DB.prepare('DELETE FROM room_inventory').run()
+		})
+
+		test('DELETE roomConsumable/:id answers a bare { Status, Consumable }, gated to the room', async () => {
+			const listing = (
+				await envOf(await save({ ...body, Name: 'Doomed potion' }, await plusBearer('1')))
+			).Value!
+			await env.DB.prepare(
+				'INSERT INTO room_inventory (player_id, consumable_id, quantity) VALUES (7902, ?1, 2)'
+			)
+				.bind(listing.RoomConsumableId)
+				.run()
+			const remove = async (sub: string | null, id = listing.RoomConsumableId) =>
+				exports.default.fetch(`${ORIGIN}/api/roomconsumables/v1/roomConsumable/${id}`, {
+					method: 'DELETE',
+					headers: sub === null ? {} : await bearer(sub),
+				})
+
+			expect((await remove(null)).status).toBe(401)
+			// Refusals are a 200 with a non-zero Status, never an omitted one.
+			const stranger = await remove('999')
+			expect(stranger.status).toBe(200)
+			expect(await stranger.json()).toEqual({ Status: 7, Consumable: null })
+			expect(await (await remove('1', 'nope')).json()).toEqual({ Status: 4, Consumable: null })
+			expect((await shopOf(2511)).map((x) => x.RoomConsumableId)).toContain(
+				listing.RoomConsumableId
+			)
+
+			// A co-owner may; the answer carries the removed listing, and holdings go with it.
+			const res = await remove('2')
+			expect(res.status).toBe(200)
+			const removed = (await res.json()) as { Status: number; Consumable: unknown }
+			expect(Object.keys(removed)).toEqual(['Status', 'Consumable'])
+			expect(removed).toEqual({ Status: 0, Consumable: listing })
+			expect((await shopOf(2511)).map((x) => x.RoomConsumableId)).not.toContain(
+				listing.RoomConsumableId
+			)
+			const left = await env.DB.prepare('SELECT 1 FROM room_inventory WHERE consumable_id = ?1')
+				.bind(listing.RoomConsumableId)
+				.first()
+			expect(left).toBeNull()
+			// Gone means a second delete is not-found.
+			expect(await (await remove('1')).json()).toEqual({ Status: 4, Consumable: null })
+		})
+
 		test('GET roomConsumable/room/:id is public and empty for an unknown room', async () => {
 			expect(await shopOf(99999)).toEqual([])
 			const res = await exports.default.fetch(
@@ -3396,6 +3469,49 @@ describe('econ endpoints', () => {
 			for (const id of [320, 321]) {
 				await env.DB.prepare('DELETE FROM presence WHERE account_id = ?1').bind(id).run()
 			}
+		})
+
+		test('DELETE delete/:id answers a bare RoomKeyResult and takes the key from everyone', async () => {
+			const key = await keyOf(await create({ ...body, Name: 'doomed' }, await plusBearer('1')))
+			await env.DB.prepare(
+				"INSERT INTO room_key_player (room_key_id, account_id, awarded_at) VALUES (?1, 7711, '')"
+			)
+				.bind(key.RoomKeyId)
+				.run()
+			const remove = async (sub: string | null, id: number | string = key.RoomKeyId) =>
+				exports.default.fetch(`${ORIGIN}/api/roomkeys/v1/delete/${id}`, {
+					method: 'DELETE',
+					headers: sub === null ? {} : await bearer(sub),
+				})
+			// The body is the bare integer — `0`, not an object.
+			const code = async (res: Response) => {
+				expect(res.status).toBe(200)
+				return res.text()
+			}
+
+			expect((await remove(null)).status).toBe(401)
+			expect(await code(await remove('999'))).toBe('15')
+			expect(await code(await remove('1', 999999))).toBe('2')
+			expect(await code(await remove('1', 'nope'))).toBe('2')
+			expect((await keysOf(2511)).map((k) => k.RoomKeyId)).toContain(key.RoomKeyId)
+
+			await drainFrames()
+			// A co-owner may.
+			expect(await code(await remove('2'))).toBe('0')
+			expect((await keysOf(2511)).map((k) => k.RoomKeyId)).not.toContain(key.RoomKeyId)
+			const held = await env.DB.prepare('SELECT 1 FROM room_key_player WHERE room_key_id = ?1')
+				.bind(key.RoomKeyId)
+				.first()
+			expect(held).toBeNull()
+
+			const frames = await drainFrames()
+			expect(frames.map((f) => f.accountId)).toEqual([2])
+			expect(frames[0]).toMatchObject({
+				notificationType: NotificationType.LocalRoomKeyDeleted,
+				payload: { RoomKeyId: key.RoomKeyId, ReplicationId: key.ReplicationId, Type: 0 },
+			})
+
+			expect(await code(await remove('1'))).toBe('2')
 		})
 
 		test('POST create masks a name players will see, and defaults the rest', async () => {
@@ -4879,6 +4995,76 @@ describe('econ endpoints', () => {
 
 		await env.DB.prepare('DELETE FROM room_offer').run()
 		await env.DB.prepare('DELETE FROM room_inventory_item').run()
+	})
+
+	// The delete answers the client's valueless `RecNetResult`; refusals are 200 + Success false.
+	test('room offers: DELETE removes an offer the room has and tells the room', async () => {
+		const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName('global') as unknown as {
+			drainFrames(): Promise<
+				Array<{
+					accountId: number
+					notificationType: string | number
+					payload: Record<string, unknown>
+				}>
+			>
+		}
+		const id = (
+			(await (
+				await exports.default.fetch(`${ORIGIN}/econ/roomOffer/room/2511`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json', ...(await bearer('1')) },
+					body: JSON.stringify({ Name: 'doomed offer', Price: 5, ItemMappings: [] }),
+				})
+			).json()) as { Value: { OriginId: string } }
+		).Value.OriginId
+		const remove = async (roomId: number | string, originId: string, sub: string | null) =>
+			exports.default.fetch(`${ORIGIN}/econ/roomOffer/${roomId}/${originId}`, {
+				method: 'DELETE',
+				headers: sub === null ? {} : await bearer(sub),
+			})
+		const result = async (res: Response) => {
+			expect(res.status).toBe(200)
+			return res.json()
+		}
+		const refused = (error: string) => ({ Success: false, Error: error, error_id: null })
+
+		expect((await remove(2511, id, null)).status).toBe(401)
+		expect(await result(await remove(2511, id, '3'))).toEqual(
+			refused('You do not have permission to delete this offer')
+		)
+		for (const [roomId, originId] of [
+			[2511, '33333333-3333-3333-3333-333333333333'],
+			[999999, id],
+			['nope', id],
+		] as const) {
+			expect(await result(await remove(roomId, originId, '1'))).toEqual(
+				refused('No such room offer')
+			)
+		}
+		// Another room's offer can't be deleted through this one.
+		await env.DB.prepare('UPDATE room_offer SET room_id = 1 WHERE origin_id = ?1').bind(id).run()
+		expect(await result(await remove(2511, id, '1'))).toEqual(refused('No such room offer'))
+		await env.DB.prepare('UPDATE room_offer SET room_id = 2511 WHERE origin_id = ?1').bind(id).run()
+
+		await hub.drainFrames()
+		// A co-owner may; the id matches case-insensitively, as the edit's does.
+		const ok = await remove(2511, id.toUpperCase(), '2')
+		const body = await result(ok)
+		expect(body).toEqual({ Success: true, Error: null, error_id: null })
+		expect(Object.keys(body as object)).toEqual(['Success', 'Error', 'error_id'])
+		expect(
+			await (await exports.default.fetch(`${ORIGIN}/econ/roomOffer/room/2511`)).json()
+		).toEqual([])
+		expect(await hub.drainFrames()).toEqual([
+			{
+				accountId: 2,
+				notificationType: NotificationType.RoomOfferDeleted,
+				payload: { OriginId: id, RoomId: 2511 },
+			},
+		])
+
+		expect(await result(await remove(2511, id, '1'))).toEqual(refused('No such room offer'))
+		await env.DB.prepare('DELETE FROM room_offer').run()
 	})
 
 	// Buying an offer. Room 2511 is account 1's, with 2 as co-owner; 7801 and 7802 are
@@ -9378,6 +9564,41 @@ describe('econ endpoints', () => {
 		expect(rows?.count).toBe(0)
 	})
 
+	test('GET /api/roomkeys/v1/purchased/:id is a bare bool: does anyone but the owners hold it', async () => {
+		const purchased = async (id: number | string) => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/roomkeys/v1/purchased/${id}`)
+			expect(res.status).toBe(200)
+			// Literally `true`/`false` — the client decodes a bare bool.
+			return res.text()
+		}
+		// Room 2511: account 1 created it, account 2 co-owns it.
+		const key = (await env.DB.prepare(
+			`INSERT INTO room_key
+				(replication_id, room_id, key_type, name, description, price, purchase_currency_id, image_name, created_at)
+			 VALUES ('3b1d7c52-6a0e-4f28-9d47-1e5c8a9f0b64', 2511, 'Key', 'Door', '', 0, NULL, '', '2026-12-21T00:00:00Z')
+			 RETURNING room_key_id`
+		).first<{ room_key_id: number }>())!.room_key_id
+		const hold = async (account: number) =>
+			env.DB.prepare(
+				"INSERT INTO room_key_player (room_key_id, account_id, awarded_at) VALUES (?1, ?2, '')"
+			)
+				.bind(key, account)
+				.run()
+
+		expect(await purchased(key)).toBe('false')
+		expect(await purchased(999999)).toBe('false')
+		expect(await purchased('nope')).toBe('false')
+		// The creator and a co-owner holding it don't count; anyone else does.
+		await hold(1)
+		await hold(2)
+		expect(await purchased(key)).toBe('false')
+		await hold(7701)
+		expect(await purchased(key)).toBe('true')
+
+		await env.DB.prepare('DELETE FROM room_key_player WHERE room_key_id = ?1').bind(key).run()
+		await env.DB.prepare('DELETE FROM room_key WHERE room_key_id = ?1').bind(key).run()
+	})
+
 	test('GET /api/roomkeys/v1/mine lists the keys the caller holds, across rooms', async () => {
 		const mine = async (sub: string | null) =>
 			exports.default.fetch(
@@ -9844,7 +10065,10 @@ describe('econ endpoints', () => {
 			)
 		)
 		expect([...documented].sort()).toEqual([
+			'DELETE /api/roomconsumables/v1/roomConsumable/{id}',
+			'DELETE /api/roomkeys/v1/delete/{roomKeyId}',
 			'DELETE /econ/roomInventory/items/{roomId}/{originId}',
+			'DELETE /econ/roomOffer/{roomId}/{originId}',
 			'GET /api/CampusCard/v1/SignUpBonus',
 			'GET /api/avatar/v1/defaultbaseavataritems',
 			'GET /api/avatar/v1/defaultunlocked',
@@ -9873,11 +10097,13 @@ describe('econ endpoints', () => {
 			'GET /api/roomEarningsDistributions/v1/earningsDistribution/{roomId}',
 			'GET /api/roomconsumables/v1/roomConsumable/room/{roomId}',
 			'GET /api/roomconsumables/v1/roomConsumable/room/{roomId}/me',
+			'GET /api/roomconsumables/v1/roomConsumable/{id}/isOwned',
 			'GET /api/roomcurrencies/v1/currencies',
 			'GET /api/roomcurrencies/v1/getAllBalances',
 			'GET /api/roomcurrencies/v1/getBalance',
 			'GET /api/roomcurrencies/v1/getPurchaseOffersBatch',
 			'GET /api/roomkeys/v1/mine',
+			'GET /api/roomkeys/v1/purchased/{roomKeyId}',
 			'GET /api/roomkeys/v1/room',
 			'GET /api/storefronts/v1/adcarouselitems',
 			'GET /api/storefronts/v1/buyRoomKey',

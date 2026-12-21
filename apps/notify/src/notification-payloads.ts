@@ -464,9 +464,27 @@ export interface LocalRoomKeyPayload {
 	Type: number
 }
 
-/** `LocalRoomKeyDeleted` (121). */
+/**
+ * `LocalRoomKeyDeleted` (121) — the client's `RoomKeyIdDTO` (build 20260323.14). The client
+ * drops the key from its cached list on it, the same as its own delete's success path, so it
+ * is idempotent. Key order follows the DTO's field order (formatter not dumped).
+ */
 export interface LocalRoomKeyDeletedPayload {
 	RoomKeyId: number
+	ReplicationId: string
+	/** The key type's ordinal — 0 `Key`. */
+	Type: number
+}
+
+/**
+ * `RoomOfferDeleted` — the client's `RoomOfferIdDTO` (build 20260323.14). Other clients in
+ * the room drop the offer on it; the deleting client already did on its HTTP success. Key
+ * order follows the DTO's field order (formatter not dumped).
+ */
+export interface RoomOfferDeletedPayload {
+	/** GUID. */
+	OriginId: string
+	RoomId: number
 }
 
 /** `AnnouncementUpdate`. */

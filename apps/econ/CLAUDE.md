@@ -48,4 +48,23 @@
   number of instances — so `getUnlocked` groups by item AND count, and one row of 360 showed
   three Ego Potions as "1x". A grant's `ConsumableMappingAdded` goes out for every row it
   created (`announceConsumableRows`), not just the box's mapping id.
+
+- Room consumable listing delete (20260323.14): `GET …/roomConsumable/{id}/isOwned` decodes a
+  BARE JSON bool (no envelope, no `{IsOwned}`; `null`/empty fail) meaning "do NON-OWNERS hold
+  it" — anyone but the room's creator with count > 0, not the caller. `DELETE
+  …/roomConsumable/{id}` decodes a bare `RoomConsumableOperationResult` `{ Status, Consumable }`
+  and reads `Status` alone (null body → NRE). A refusal is a 200 with a non-zero `Status`
+  (4 not found, 7 no permission, 36 no room); a non-2xx reaches the caller with no `Status`.
+
+- Room key delete (20260323.14): `GET /api/roomkeys/v1/purchased/{RoomKeyId}` is a BARE bool,
+  "have NON-CO-OWNERS bought this key" (creator and co-owners excluded); `true` shows the
+  "Players have purchased this key" warning. `DELETE /api/roomkeys/v1/delete/{RoomKeyId}`
+  answers a BARE integer `RoomKeyResult` (0 Success, 2 DoesNotExist, 15 PlayerIsNotCoOwner,
+  20 RoomDoesNotExist) — not `{ Status, RoomKey }` like the create. Refuse with 200 + code: the
+  client toasts the code, a non-2xx only "Failed to delete key." `LocalRoomKeyDeleted` (121)
+  is `{ RoomKeyId, ReplicationId, Type }`.
+- `DELETE /econ/roomOffer/{roomId}/{originId}` answers the valueless `RecNetResult`
+  `{ Success, Error, error_id }`; refuse with 200 + `Success: false` (empty/non-2xx faults the
+  client's task). The client never sends it for an offer it hasn't loaded. Push the string
+  frame `RoomOfferDeleted` `{ OriginId, RoomId }` to the room.
 </client-contract-notes>

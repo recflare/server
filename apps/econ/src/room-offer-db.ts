@@ -225,6 +225,25 @@ export async function getRoomOffer(db: D1Database, originId: string): Promise<Ro
 	return row ? toOffer(row) : null
 }
 
+/**
+ * Remove one of a room's offers, returning it — or null when the room has no such offer
+ * (none at all, or another room's). What players already bought stays: it is room inventory,
+ * not the offer.
+ */
+export async function deleteRoomOffer(
+	db: D1Database,
+	roomId: number,
+	originId: string
+): Promise<RoomOffer | null> {
+	const row = await db
+		.prepare(
+			`DELETE FROM room_offer WHERE origin_id = ?1 AND room_id = ?2 RETURNING ${OFFER_COLUMNS}`
+		)
+		.bind(originId, roomId)
+		.first<OfferRow>()
+	return row ? toOffer(row) : null
+}
+
 /** Every offer a room has, oldest first. Always an array. */
 export async function getRoomOffers(db: D1Database, roomId: number): Promise<RoomOffer[]> {
 	const { results } = await db

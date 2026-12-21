@@ -17,6 +17,7 @@ import {
 	getPlayerIdsInRoom,
 	getPresence,
 	getRoomBoostCount,
+	getRoomCoOwnerIds,
 	getRoomEarningsDistribution,
 	grantInvention,
 	levelReward,
@@ -138,7 +139,9 @@ import {
 	CreateRoomOfferRequest,
 	CustomAvatarItemsResponse,
 	DeletePurchaseOfferRequest,
+	DeleteRoomConsumableResponse,
 	DeleteRoomInventoryItemResponse,
+	DeleteRoomOfferResponse,
 	EquipmentUpdateRequest,
 	ErrorResponse,
 	form,
@@ -223,9 +226,11 @@ import { claimAllowance, claimReward, DAILY_REWARD_COOLDOWN_MS } from './reward-
 import {
 	awardRoomConsumable,
 	consumeRoomConsumable,
+	deleteRoomConsumable,
 	getRoomConsumable,
 	getRoomConsumables,
 	getRoomInventory,
+	nonOwnersHoldRoomConsumable,
 	toInventoryItem,
 	upsertRoomConsumable,
 } from './room-consumable-db'
@@ -256,15 +261,18 @@ import {
 	awardRoomKey,
 	claimRoomKey,
 	createRoomKey,
+	deleteRoomKey,
 	getHeldRoomKeys,
 	getRoomKey,
 	getRoomKeys,
 	getRoomOwnerId,
 	ownsRoomKeys,
 	releaseRoomKey,
+	roomKeyHeldOutside,
 	updateRoomKey,
 } from './room-key-db'
 import {
+	deleteRoomOffer,
 	getRoomOffer,
 	getRoomOffers,
 	ROOM_OFFER_ITEM_TYPE_INVENTORY_ITEM,
@@ -287,11 +295,13 @@ import type { SavedInvention } from '../../api/src/inventions-db'
 import type {
 	BalanceResponsePayload,
 	ConsumableMappingPayload,
+	LocalRoomKeyDeletedPayload,
 	LocalRoomKeyPayload,
 	PurchaseBalanceModificationPayload,
 	RoomBoostCountUpdatedPayload,
 	RoomBoostedPayload,
 	RoomCurrencyPayload,
+	RoomOfferDeletedPayload,
 } from '../../notify/src/notification-payloads'
 import type { Avatar } from './avatar-db'
 import type { CatalogAvatarItemRow, CatalogRow } from './catalog-db'
@@ -463,6 +473,9 @@ const SAVE_CONSUMABLE_FAILED = 'Failed to save consumable'
 const SAVE_INVENTORY_ITEM_FAILED = 'Failed to save inventory item'
 const DELETE_INVENTORY_ITEM_FAILED = 'Failed to delete inventory item'
 const SAVE_ROOM_OFFER_FAILED = 'Failed to save room offer'
+/** The room-offer delete's `Error`s: no such offer in this room, and not the room's to run. */
+const ROOM_OFFER_NOT_FOUND = 'No such room offer'
+const ROOM_OFFER_FORBIDDEN = 'You do not have permission to delete this offer'
 /**
  * `Result` on each entry of the room inventory award. 0 is the observed success; 1 for a
  * refusal is an assumption — no refusal has been observed.
@@ -478,6 +491,28 @@ const GUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  */
 const ROOM_KEY_STATUS_OK = 0
 const ROOM_KEY_STATUS_FAILED = 1
+
+/**
+ * The client's `RoomKeyResult` (unobfuscated, build 20260323.14) — the members a key route
+ * answers with, of 0..37. 0 is success; the client toasts every other code.
+ */
+const RoomKeyResult = {
+	Success: 0,
+	DoesNotExist: 2,
+	PlayerIsNotCoOwner: 15,
+	RoomDoesNotExist: 20,
+} as const
+
+/**
+ * The client's `RoomConsumableResult` — the members a consumable route answers with, of the
+ * 55 in build 20260323.14. 0 is success, so a refusal must always name its member.
+ */
+const RoomConsumableResult = {
+	Success: 0,
+	RoomConsumableNotFound: 4,
+	PlayerDoesntHavePermission: 7,
+	RoomNotFound: 36,
+} as const
 
 /**
  * The most keys one room may list — the `RoomKeyConfig.MaxKeysPerRoom` the `api` worker's
@@ -738,48 +773,49 @@ async function pushRoomCurrencyChange(
 }
 
 /**
- * Push `LocalRoomKeyCreated` (120) for a new room key to everyone standing in the room, plus
- * whoever listed it — the same audience, for the same reason, as a room currency's push: a
- * key is something every client in the room may offer for sale, and the settings UI that
- * lists one opens from outside the room, so its author is added separately.
+ * Push one frame to everyone standing in a room, plus whoever made the change — the same
+ * audience, for the same reason, as a room currency's push: what the room sells is offered by
+ * every client in it, and the settings UI that edits it opens from outside the room, so its
+ * author is added separately.
  *
- * The frame is typed as the hub's {@link LocalRoomKeyPayload} — the client's own decoder —
- * and is the stored record verbatim, so the HTTP response and the frame cannot drift apart.
- * Best-effort: the key has already committed, and a hub hiccup must not fail the request.
+ * Callers type `payload` as the hub's interface for the frame — the client's own decoder — so
+ * a renamed key fails the build instead of vanishing on the wire. Best-effort: the change has
+ * already committed, and a hub hiccup must not fail the request.
  */
-async function pushRoomKeyCreated(
+async function pushRoomFrame(
 	c: Context<App>,
-	key: RoomKey,
-	createdByAccountId: number
+	roomId: number,
+	changedByAccountId: number,
+	notificationType: NotificationType,
+	payload: Record<string, unknown>
 ): Promise<void> {
-	const frame: LocalRoomKeyPayload = key
-
 	let occupants: number[] = []
 	try {
-		occupants = await getPlayerIdsInRoom(c.env.DB, key.RoomId)
+		occupants = await getPlayerIdsInRoom(c.env.DB, roomId)
 	} catch (err) {
-		logger.error('failed to read room presence for a room-key push', {
-			roomId: key.RoomId,
+		logger.error('failed to read room presence for a room push', {
+			notificationType,
+			roomId,
 			error: err instanceof Error ? err.message : String(err),
 		})
 	}
 
 	const playerIds = new Set(occupants)
-	playerIds.add(createdByAccountId)
+	playerIds.add(changedByAccountId)
 
 	await Promise.all(
 		[...playerIds].map(async (playerId) => {
 			try {
 				await c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayer(
 					playerId,
-					NotificationType.LocalRoomKeyCreated,
-					{ ...frame }
+					notificationType,
+					payload
 				)
 			} catch (err) {
-				logger.error('failed to push a room-key notification', {
+				logger.error('failed to push a room notification', {
+					notificationType,
 					playerId,
-					roomId: key.RoomId,
-					roomKeyId: key.RoomKeyId,
+					roomId,
 					error: err instanceof Error ? err.message : String(err),
 				})
 			}
@@ -4655,6 +4691,94 @@ const app = new Hono<App>({ strict: false })
 			return roomConsumableEnvelope(c, consumable)
 		}
 	)
+	// Whether anyone besides the room's owner holds a listing — the client's guard before a
+	// delete. Public, like the room's catalogue: it names no player.
+	.get(
+		'/api/roomconsumables/v1/roomConsumable/:id/isOwned',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Whether players other than the owner hold a room consumable',
+			description: [
+				'The client labels this “Do Non-Owners Have Consumable In Inventory” and asks it',
+				'before deleting a listing. The body is a BARE JSON boolean — `true` or `false`,',
+				'never an object, an envelope, `null` or an empty body (all of which fail to',
+				'decode; build 20260323.14).',
+				'',
+				'`true` when any player other than the room’s creator holds at least one. Not about',
+				'the caller. An unknown listing is `false`. The client caches the answer briefly.',
+			].join('\n'),
+			parameters: [
+				{
+					name: 'id',
+					in: 'path',
+					required: true,
+					description: 'The listing’s `RoomConsumableId`',
+					schema: { type: 'string' },
+				},
+			],
+			responses: { 200: json(z.boolean(), 'Whether a non-owner holds it') },
+		}),
+		async (c) => {
+			const consumable = await getRoomConsumable(c.env.DB, c.req.param('id'))
+			if (!consumable) return c.json(false)
+			const ownerId = await getRoomOwnerId(c.env.DB, consumable.RoomId)
+			return c.json(
+				await nonOwnersHoldRoomConsumable(c.env.DB, consumable.RoomConsumableId, ownerId)
+			)
+		}
+	)
+	// Take a listing out of the room's shop, and out of every inventory holding it. Auth-gated
+	// (401); everything else answers 200 with a `Status`, which the client reads alone.
+	.delete(
+		'/api/roomconsumables/v1/roomConsumable/:id',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Delete a room consumable',
+			description: [
+				'Answers the client’s bare `RoomConsumableOperationResult`, `{ Status, Consumable }`',
+				'— no envelope (build 20260323.14). The client reads `Status` alone (a',
+				'`RoomConsumableResult`, 0 Success) and drops `Consumable`; it is the removed',
+				'listing here, null on a refusal. `Status` is always sent: omitted reads as 0.',
+				'',
+				'A refusal is a 200 with a non-zero `Status` — 4 RoomConsumableNotFound, 7',
+				'PlayerDoesntHavePermission (not the room’s creator or a co-owner), 36 RoomNotFound.',
+				'A non-2xx reaches the client as a bare HTTP error with no `Status`, so only a',
+				'missing token gets one (401). Every player’s holding of the listing goes with it.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [
+				{
+					name: 'id',
+					in: 'path',
+					required: true,
+					description: 'The listing’s `RoomConsumableId`',
+					schema: { type: 'string' },
+				},
+			],
+			responses: {
+				200: json(DeleteRoomConsumableResponse, 'The removed listing, or a refusal'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+
+			const answer = (status: number, consumable: RoomConsumable | null = null) =>
+				c.json({ Status: status, Consumable: consumable })
+
+			const existing = await getRoomConsumable(c.env.DB, c.req.param('id'))
+			if (!existing) return answer(RoomConsumableResult.RoomConsumableNotFound)
+
+			const canManage = await canManageRoomById(c.env.DB, existing.RoomId, accountId)
+			if (canManage === null) return answer(RoomConsumableResult.RoomNotFound)
+			if (!canManage) return answer(RoomConsumableResult.PlayerDoesntHavePermission)
+
+			const removed = await deleteRoomConsumable(c.env.DB, existing.RoomConsumableId)
+			if (!removed) return answer(RoomConsumableResult.RoomConsumableNotFound)
+			return answer(RoomConsumableResult.Success, removed)
+		}
+	)
 	// What the CALLER owns of one room's consumables. NOT the catalogue the same path without
 	// `/me` serves: a different element type (`RoomConsumableInventoryItem`), so a separate handler.
 	.get(
@@ -6486,6 +6610,68 @@ const app = new Hono<App>({ strict: false })
 				...parsed,
 			})
 			return roomOfferEnvelope(c, offer)
+		}
+	)
+	// Delete an offer. Same gates as the edit. The reply is the VALUELESS status envelope —
+	// `{ Success, Error, error_id }`, the client's `RecNetResult` — like the inventory delete's.
+	.delete(
+		'/econ/roomOffer/:roomId/:originId',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Delete a room offer',
+			description: [
+				'Removes an offer the room has. What players already bought stays theirs: it is',
+				'room inventory, not the offer.',
+				'',
+				'Answers the client’s `RecNetResult`, `{ Success, Error, error_id }` with NO `Value`',
+				'(build 20260323.14). A refusal is a 200 with `Success: false` — an offer that is not',
+				'this room’s, an unknown room, or a caller who is not the room’s creator or a',
+				'co-owner; the client keeps the offer and reports `Error`. A non-2xx or an empty body',
+				'faults the client’s task, so only a missing token gets one (401).',
+				'',
+				'Pushes `RoomOfferDeleted` `{ OriginId, RoomId }` to everyone in the room and the',
+				'caller.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room that has the offer',
+					schema: { type: 'integer' },
+				},
+				{
+					name: 'originId',
+					in: 'path',
+					required: true,
+					description: 'The offer’s `OriginId`',
+					schema: { type: 'string' },
+				},
+			],
+			responses: {
+				200: json(DeleteRoomOfferResponse, 'The outcome'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+			const failed = (error: string) => c.json({ Success: false, Error: error, error_id: null })
+
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			if (!Number.isInteger(roomId)) return failed(ROOM_OFFER_NOT_FOUND)
+
+			const canManage = await canManageRoomById(c.env.DB, roomId, accountId)
+			if (canManage === null) return failed(ROOM_OFFER_NOT_FOUND)
+			if (!canManage) return failed(ROOM_OFFER_FORBIDDEN)
+
+			const removed = await deleteRoomOffer(c.env.DB, roomId, c.req.param('originId').toLowerCase())
+			if (!removed) return failed(ROOM_OFFER_NOT_FOUND)
+
+			const frame: RoomOfferDeletedPayload = { OriginId: removed.OriginId, RoomId: removed.RoomId }
+			await pushRoomFrame(c, roomId, accountId, NotificationType.RoomOfferDeleted, { ...frame })
+			return c.json({ Success: true, Error: null, error_id: null })
 		}
 	)
 	// Buy an offer: the room's inventory items it maps, for the caller or as a gift. Priced in
@@ -8475,6 +8661,43 @@ const app = new Hono<App>({ strict: false })
 			return c.json(await getHeldRoomKeys(c.env.DB, id))
 		}
 	)
+	// Whether anyone besides the room's owner and co-owners holds a key — the client's guard
+	// before a delete. Public: it names no player.
+	.get(
+		'/api/roomkeys/v1/purchased/:roomKeyId',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Whether players other than the room’s owners hold a room key',
+			description: [
+				'The client labels this “Have Non-Co-Owners Purchased Room Key” and asks it before',
+				'deleting a key: `true` shows the “Players have purchased this key” warning. The',
+				'body is a BARE JSON boolean — never an object, an envelope, `null` or an empty',
+				'body, all of which fail to decode (build 20260323.14).',
+				'',
+				'`true` when any account other than the room’s creator or a co-owner holds the key',
+				'named by `roomKeyId` (the `RoomKeyId` `/v1/mine` and `/v1/room` serve). Not about',
+				'the caller. An unknown key is `false` — a non-2xx would stop the client’s delete.',
+			].join('\n'),
+			parameters: [
+				{
+					name: 'roomKeyId',
+					in: 'path',
+					required: true,
+					description: 'The key’s `RoomKeyId`',
+					schema: { type: 'integer' },
+				},
+			],
+			responses: { 200: json(z.boolean(), 'Whether a non-co-owner holds it') },
+		}),
+		async (c) => {
+			const roomKeyId = Number(c.req.param('roomKeyId'))
+			if (!Number.isSafeInteger(roomKeyId)) return c.json(false)
+			const key = await getRoomKey(c.env.DB, roomKeyId)
+			if (!key) return c.json(false)
+			const owners = (await getRoomCoOwnerIds(c.env.DB, key.RoomId)) ?? []
+			return c.json(await roomKeyHeldOutside(c.env.DB, roomKeyId, owners))
+		}
+	)
 	// The keys a room has listed. Public, like the room's currencies: a key is offered to
 	// whoever walks up to the door it opens. A room with none, an unknown room and a missing
 	// `roomId` are all the same empty list.
@@ -8605,7 +8828,10 @@ const app = new Hono<App>({ strict: false })
 				PurchaseCurrencyId: purchaseCurrencyId,
 			})
 
-			await pushRoomKeyCreated(c, key, accountId)
+			const frame: LocalRoomKeyPayload = key
+			await pushRoomFrame(c, key.RoomId, accountId, NotificationType.LocalRoomKeyCreated, {
+				...frame,
+			})
 			return roomKeyEnvelope(c, key)
 		}
 	)
@@ -8844,6 +9070,67 @@ const app = new Hono<App>({ strict: false })
 		}
 	)
 
+	// Delete a room key, taking it from everyone who holds it. Auth-gated (401); every other
+	// outcome is a 200 carrying a bare `RoomKeyResult`, which the client toasts.
+	.delete(
+		'/api/roomkeys/v1/delete/:roomKeyId',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Delete a room key',
+			description: [
+				'Removes the key named by `roomKeyId` and every player’s holding of it — the',
+				'client’s confirmation warns that it is taken from everyone who bought it.',
+				'',
+				'Answers a BARE JSON integer, the client’s `RoomKeyResult` (build 20260323.14): `0`',
+				'Success, `2` DoesNotExist, `15` PlayerIsNotCoOwner (not the room’s creator or a',
+				'co-owner), `20` RoomDoesNotExist. Not `{ Status, RoomKey }` like the create, and',
+				'never null or empty. A refusal is a 200 with its code: the client toasts the code,',
+				'whereas a non-2xx shows only “Failed to delete key.”',
+				'',
+				'Pushes `LocalRoomKeyDeleted` (121) `{ RoomKeyId, ReplicationId, Type }` to everyone',
+				'in the room and the caller, so their other sessions drop it too.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [
+				{
+					name: 'roomKeyId',
+					in: 'path',
+					required: true,
+					description: 'The key’s `RoomKeyId`',
+					schema: { type: 'integer' },
+				},
+			],
+			responses: {
+				200: json(z.int(), 'The `RoomKeyResult`: 0 on success'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+
+			const roomKeyId = Number(c.req.param('roomKeyId'))
+			if (!Number.isSafeInteger(roomKeyId)) return c.json(RoomKeyResult.DoesNotExist)
+			const key = await getRoomKey(c.env.DB, roomKeyId)
+			if (!key) return c.json(RoomKeyResult.DoesNotExist)
+
+			const canManage = await canManageRoomById(c.env.DB, key.RoomId, accountId)
+			if (canManage === null) return c.json(RoomKeyResult.RoomDoesNotExist)
+			if (!canManage) return c.json(RoomKeyResult.PlayerIsNotCoOwner)
+
+			const removed = await deleteRoomKey(c.env.DB, roomKeyId)
+			if (!removed) return c.json(RoomKeyResult.DoesNotExist)
+			const frame: LocalRoomKeyDeletedPayload = {
+				RoomKeyId: removed.RoomKeyId,
+				ReplicationId: removed.ReplicationId,
+				Type: removed.Type,
+			}
+			await pushRoomFrame(c, removed.RoomId, accountId, NotificationType.LocalRoomKeyDeleted, {
+				...frame,
+			})
+			return c.json(RoomKeyResult.Success)
+		}
+	)
 	// Edit a room key. "All" is the key's FIELDS, not the room's keys: the body names one
 	// `RoomKeyId` and carries everything editable about it. Gated like the create — the room
 	// comes off the KEY, never the request.

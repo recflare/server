@@ -204,6 +204,22 @@ export async function updateRoomKey(
 }
 
 /**
+ * Remove a key AND every player's holding of it, as one batch — deleting a key takes it from
+ * everyone who bought it, as the client's confirmation warns. Returns the removed key, or null
+ * when there was none.
+ */
+export async function deleteRoomKey(db: D1Database, roomKeyId: number): Promise<RoomKey | null> {
+	const [removed] = await db.batch<RoomKeyRow>([
+		db
+			.prepare(`DELETE FROM room_key WHERE room_key_id = ?1 RETURNING ${SELECT_COLUMNS}`)
+			.bind(roomKeyId),
+		db.prepare('DELETE FROM room_key_player WHERE room_key_id = ?1').bind(roomKeyId),
+	])
+	const row = removed.results[0]
+	return row ? toRoomKey(row) : null
+}
+
+/**
  * Every key a room has listed, oldest first — the order its owner built them up in. The
  * autoincrement id IS creation order, so it is the sort key.
  */
@@ -291,6 +307,26 @@ export async function ownsRoomKeys(db: D1Database, pairs: RoomKeyHolding[]): Pro
 		pairs.map((pair) => held.bind(pair.RoomKeyId, pair.AccountId))
 	)
 	return results.map((r) => r.results.length > 0)
+}
+
+/**
+ * Whether anyone OUTSIDE `excluded` holds a key — the client's "have non-co-owners purchased
+ * this room key", asked before a key is deleted. An unknown key is held by no one.
+ */
+export async function roomKeyHeldOutside(
+	db: D1Database,
+	roomKeyId: number,
+	excluded: number[]
+): Promise<boolean> {
+	const row = await db
+		.prepare(
+			`SELECT 1 FROM room_key_player
+			 WHERE room_key_id = ?1 AND account_id NOT IN (SELECT value FROM json_each(?2))
+			 LIMIT 1`
+		)
+		.bind(roomKeyId, JSON.stringify(excluded))
+		.first()
+	return row !== null
 }
 
 /**

@@ -1263,6 +1263,13 @@ export const DeleteRoomInventoryItemResponse = z.object({
 	error_id: z.null().describe('Always null. Present as a key, and lowercase'),
 })
 
+/** The room-offer delete's answer: the client's valueless `RecNetResult`, like the item delete's. */
+export const DeleteRoomOfferResponse = z.object({
+	Success: z.boolean(),
+	Error: z.string().nullable().describe('Why it was refused; null on success'),
+	error_id: z.null(),
+})
+
 /** What a player holds of one room inventory item — `PlayerRoomInventoryItemDTO`. */
 export const PlayerRoomInventoryItemDto = z.object({
 	RoomId: z.int(),
@@ -1514,6 +1521,19 @@ export const ConsumeRoomConsumableResponse = z.object({
 	InventoryItem: RoomConsumableInventoryItemDto.nullable().describe(
 		'What the caller holds afterwards (`Count` the resulting total, 0 included); null on a refusal'
 	),
+})
+
+/**
+ * The delete's answer: the client's bare `RoomConsumableOperationResult`. The client reads
+ * `Status` (a `RoomConsumableResult`, 0 Success) and drops `Consumable`.
+ */
+export const DeleteRoomConsumableResponse = z.object({
+	Status: z
+		.int()
+		.describe(
+			'0 Success; 4 RoomConsumableNotFound, 7 PlayerDoesntHavePermission, 36 RoomNotFound. Always sent'
+		),
+	Consumable: RoomConsumableDto.nullable().describe('The removed listing; null on a refusal'),
 })
 
 /**
