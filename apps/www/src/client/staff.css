@@ -1,0 +1,228 @@
+/*
+ * The staff site's look, after Apple's Human Interface Guidelines. main.tsx puts
+ * `data-site="staff"` on <html> on the staff host; the player site never matches these rules.
+ *
+ * - Grouped surfaces: a grey page, plain panels, fills in place of outlines.
+ * - Orange means "do this" or "needs you". Selection is neutral.
+ * - System type (SF on Apple devices, Inter elsewhere), one family, hierarchy from size and weight.
+ * - Apple's mix of corners: true round for capsules (buttons, tabs), circles and small details;
+ *   the continuous "squircle" curve for cards, fields, dialogs, menus and pictures.
+ */
+html[data-site='staff'] {
+	--font-body:
+		-apple-system, BlinkMacSystemFont, 'Inter Variable', ui-sans-serif, system-ui, 'Segoe UI',
+		sans-serif;
+	--font-heading: var(--font-body);
+
+	/* Corner sizes as Apple states them. `--smooth` stretches a continuous corner over the length
+     its curve really takes (below); 1 = an ordinary round corner. */
+	--smooth: 1;
+	--radius: calc(14px * var(--smooth));
+	--r-sm: 6px;
+	--r-md: calc(8px * var(--smooth));
+	--r-lg: calc(10px * var(--smooth));
+	--r-xl: calc(14px * var(--smooth));
+	--r-2xl: calc(18px * var(--smooth));
+	--r-3xl: calc(26px * var(--smooth));
+	--r-field: calc(10px * var(--smooth));
+
+	--background: #f5f5f7;
+	--foreground: #1d1d1f;
+	--card: #ffffff;
+	--card-foreground: #1d1d1f;
+	--popover: #ffffff;
+	--popover-foreground: #1d1d1f;
+	/* dark enough for white text on it; the player site's light orange is not */
+	--primary: #c04d00;
+	--secondary: #e8e8ed;
+	--secondary-foreground: #1d1d1f;
+	--muted: #e8e8ed;
+	--muted-foreground: #5f5f64;
+	--accent: #e8e8ed;
+	--accent-foreground: #1d1d1f;
+	--border: rgb(0 0 0 / 10%);
+	--input: rgb(0 0 0 / 16%);
+	--ring: #c04d00;
+	--tab-active: #ffffff;
+	--tab-active-foreground: #1d1d1f;
+	--fill: rgb(0 0 0 / 6%);
+	--fill-hover: rgb(0 0 0 / 10%);
+}
+
+html[data-site='staff'].dark {
+	--background: #111113;
+	--foreground: #f5f5f7;
+	--card: #1c1c1e;
+	--card-foreground: #f5f5f7;
+	--popover: #262628;
+	--popover-foreground: #f5f5f7;
+	--primary: #fe7101;
+	--secondary: #2c2c2e;
+	--secondary-foreground: #f5f5f7;
+	--muted: #2c2c2e;
+	--muted-foreground: #a1a1a6;
+	--accent: #323235;
+	--accent-foreground: #f5f5f7;
+	--border: rgb(255 255 255 / 9%);
+	--input: rgb(255 255 255 / 14%);
+	--ring: #fe7101;
+	--tab-active: #5b5b60;
+	--tab-active-foreground: #ffffff;
+	--fill: rgb(255 255 255 / 9%);
+	--fill-hover: rgb(255 255 255 / 14%);
+}
+
+/*
+ * Apple's corner (UIBezierPath's continuous curve) is close to a circle that eases into the sides,
+ * starting well before a round corner would. superellipse(1.82) drawn over 1.6x the radius follows
+ * that path to within 1% of the radius. The keyword `squircle` is superellipse(2): boxier.
+ * The stretched radius has to stay under half the box, or the shape turns square.
+ */
+@supports (corner-shape: superellipse(1.82)) {
+	html[data-site='staff'] {
+		--smooth: 1.6;
+	}
+	html[data-site='staff'] :is(*, ::before, ::after) {
+		corner-shape: superellipse(1.82);
+	}
+	/* round: capsules, circles, and details too small for the curve to show */
+	html[data-site='staff']
+		:is(
+			.rounded-full,
+			.rounded-control,
+			.rounded-control-outer,
+			.rounded-sm,
+			.rounded-xs,
+			.rounded,
+			[data-slot='checkbox'],
+			[data-slot='kbd']
+		) {
+		corner-shape: round;
+	}
+	html[data-site='staff'] [data-slot='button-group'] .rounded-control {
+		corner-shape: superellipse(1.82);
+	}
+}
+
+html[data-site='staff'] {
+	/* ---------- type ---------- */
+	& :is(h1, h2, h3, [data-slot='card-title']) {
+		letter-spacing: -0.015em;
+	}
+	& [data-slot='page-title'] {
+		font-size: 1.75rem;
+		line-height: 1.2;
+		font-weight: 700;
+		letter-spacing: -0.02em;
+	}
+	& [data-slot='page-description'] {
+		font-size: 0.9375rem;
+	}
+	& [data-slot='card-title'] {
+		font-size: 1.0625rem;
+		line-height: 1.35;
+		font-weight: 600;
+	}
+	& [data-slot='kpi-value'] {
+		font-size: 1.75rem;
+		font-weight: 600;
+	}
+
+	/* ---------- surfaces ---------- */
+	& [data-slot='card'] {
+		border-color: transparent;
+	}
+	& [data-slot='table-head'] {
+		font-size: 0.75rem;
+		color: var(--muted-foreground);
+	}
+	& [data-slot='table-cell'] {
+		padding-block: 0.625rem;
+	}
+	/* a column of underlined names is noise; the underline comes with the pointer or the keyboard */
+	& [data-slot='table'] a:not([class]) {
+		text-decoration-line: none;
+	}
+	& [data-slot='table'] a:not([class]):is(:hover, :focus-visible) {
+		text-decoration-line: underline;
+	}
+	&
+		:is(
+			[data-slot='popover-content'],
+			[data-slot='dropdown-menu-content'],
+			[data-slot='dropdown-menu-sub-content'],
+			[data-slot='select-content']
+		) {
+		border-radius: var(--radius);
+		background-color: color-mix(in srgb, var(--popover) 82%, transparent);
+		backdrop-filter: blur(24px) saturate(1.6);
+	}
+
+	& :is([data-slot='dialog-content'], [data-slot='alert-dialog-content']) {
+		--r-xl: calc(22px * var(--smooth));
+	}
+
+	/* ---------- controls ---------- */
+	/* a button joined to a field takes the field's corner */
+	& [data-slot='button-group'] {
+		--control-radius: var(--r-field);
+	}
+	& [data-slot='button'][data-variant='outline'] {
+		border-color: transparent;
+		background-color: var(--fill);
+		box-shadow: none;
+	}
+	& [data-slot='button'][data-variant='outline']:hover {
+		background-color: var(--fill-hover);
+	}
+	& [data-slot='button']:active {
+		opacity: 0.8;
+	}
+	& [data-slot='switch'][data-size='default'] {
+		width: 2.25rem;
+		height: 1.25rem;
+	}
+	& [data-slot='switch'][data-size='default'] [data-slot='switch-thumb'] {
+		width: 1.125rem;
+		height: 1.125rem;
+		background-color: var(--scrim-foreground);
+	}
+}
+
+/* ---------- system settings ---------- */
+@media (prefers-contrast: more) {
+	html[data-site='staff'] {
+		--border: rgb(0 0 0 / 45%);
+		--input: rgb(0 0 0 / 60%);
+		--muted-foreground: #3a3a3d;
+	}
+	html[data-site='staff'].dark {
+		--border: rgb(255 255 255 / 45%);
+		--input: rgb(255 255 255 / 60%);
+		--muted-foreground: #d1d1d6;
+	}
+	html[data-site='staff'] :is([data-slot='card'], [data-slot='button'][data-variant='outline']) {
+		border-color: var(--border);
+	}
+}
+@media (prefers-reduced-transparency: reduce) {
+	html[data-site='staff'] * {
+		backdrop-filter: none !important;
+	}
+	html[data-site='staff']
+		:is(
+			.staff-toolbar,
+			[data-slot='popover-content'],
+			[data-slot='dropdown-menu-content'],
+			[data-slot='dropdown-menu-sub-content'],
+			[data-slot='select-content']
+		) {
+		background-color: var(--popover);
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	html[data-site='staff'] :is(*, ::before, ::after) {
+		animation-duration: 1ms !important;
+		transition-duration: 1ms !important;
+	}
+}
