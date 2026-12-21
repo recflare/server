@@ -149,6 +149,11 @@ export interface ReportRow {
 	reported_player_id: number
 	report_category: number
 	details: string | null
+	/**
+	 * true when `details` is the AI moderation bot's markdown. Set only by the single-report read
+	 * (`GET /api/staff/reports/:id`); a player's own text never carries it, and lists do not.
+	 */
+	details_markdown?: boolean
 	room_id: number | null
 	room_instance_type: string | null
 	created_at: string

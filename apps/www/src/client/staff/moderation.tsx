@@ -17,6 +17,7 @@ import { LabeledField } from '@/components/app/fields'
 import { ButtonLink } from '@/components/app/links'
 import { OptionSelect } from '@/components/app/option-select'
 import { BanEndBadge, BanEndText } from '@/components/app/status'
+import { Markdown } from '@/components/markdown'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ButtonGroup } from '@/components/ui/button-group'
@@ -886,6 +887,24 @@ function ReportedContent({ row }: { row: ReportRow }) {
 	)
 }
 
+/**
+ * The AI moderation bot's report details, formatted. The bot writes markdown and the server
+ * flags only its reports (`details_markdown`); a player's own text is never rendered as
+ * markdown, so a stray `*` or `#` of theirs is not mangled (it stays in the page header).
+ * The renderer builds elements only: raw HTML shows as text, only http, https and mailto links
+ * are linked, and an image is a link to its address, never loaded.
+ */
+function ReportDetails({ row }: { row: ReportRow }) {
+	if (!row.details || !row.details_markdown) return null
+	return (
+		<Panel title="Report details">
+			<div role="region" aria-label="Report details" className="max-w-prose min-w-0">
+				<Markdown text={row.details} />
+			</div>
+		</Panel>
+	)
+}
+
 function BanDialog({ reportId }: { reportId: number }) {
 	const res = useResource(
 		(signal) => staffCall<ReportRow>(`/reports/${reportId}`, { signal }),
@@ -971,7 +990,7 @@ function BanDialog({ reportId }: { reportId: number }) {
 				description={
 					<>
 						On report #{row.id}, {categoryLabel(row.report_category)}
-						{row.details ? <>: “{row.details}”</> : null}
+						{row.details && !row.details_markdown ? <>: “{row.details}”</> : null}
 					</>
 				}
 			/>
@@ -1009,6 +1028,7 @@ function BanDialog({ reportId }: { reportId: number }) {
 					/>
 				</FormPanel>
 				<div className="grid gap-6">
+					<ReportDetails row={row} />
 					<ReportedContent row={row} />
 					<Panel title="Who a ban would also reach">
 						<LinkedAccounts playerId={row.reported_player_id} />

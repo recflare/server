@@ -269,3 +269,55 @@ describe('ban dialog', () => {
 		expect(screen.queryByLabelText('Length')).not.toBeInTheDocument()
 	})
 })
+
+describe('ban dialog: report details', () => {
+	const botDetails =
+		'**Toxic** chat, see:\n\n- first *point*\n- [the log](https://example.com/log)\n\n<script>alert(1)</script>'
+
+	async function open(over: Record<string, unknown>) {
+		staffApi((url) =>
+			url.endsWith('/api/staff/reports/5') ? { json: { ...report, ...over } } : undefined
+		)
+		renderWith(<StaffApp />, {
+			path: '/moderation/reports/5/ban',
+			session: signedIn(['developer']),
+		})
+		expect(await screen.findByText('Ban @bob')).toBeInTheDocument()
+	}
+
+	it('renders the AI moderation bot’s details as formatted markdown', async () => {
+		await open({ details: botDetails, details_markdown: true })
+		const panel = screen.getByRole('region', { name: 'Report details' })
+		expect(within(panel).getByText('Toxic').tagName).toBe('STRONG')
+		expect(within(panel).getByText('point').tagName).toBe('EM')
+		expect(within(panel).getAllByRole('listitem')).toHaveLength(2)
+		const link = within(panel).getByRole('link', { name: 'the log' })
+		expect(link).toHaveAttribute('href', 'https://example.com/log')
+		expect(link).toHaveAttribute('rel', 'noreferrer noopener')
+		// raw HTML in the bot's text stays text, and the raw markers are gone
+		expect(panel.querySelector('script')).toBeNull()
+		expect(panel).toHaveTextContent('<script>alert(1)</script>')
+		expect(panel).not.toHaveTextContent('**Toxic**')
+	})
+
+	it('keeps a player’s details literal: no elements, markers still visible', async () => {
+		await open({ details: botDetails, details_markdown: false })
+		const literal = screen.getByText(/\*\*Toxic\*\* chat/)
+		expect(literal).toHaveTextContent('- first *point*')
+		expect(literal.children).toHaveLength(0)
+		expect(screen.queryByRole('region', { name: 'Report details' })).not.toBeInTheDocument()
+		expect(screen.queryByRole('link', { name: 'the log' })).not.toBeInTheDocument()
+		expect(document.querySelector('strong, em, script')).toBeNull()
+	})
+
+	it('treats a report from an older server (no flag) as plain text', async () => {
+		await open({ details: '**x** [y](https://example.com)' })
+		expect(screen.getByText(/\*\*x\*\* \[y\]/)).toBeInTheDocument()
+		expect(screen.queryByRole('link', { name: 'y' })).not.toBeInTheDocument()
+	})
+
+	it('shows no details panel when a flagged report has no details', async () => {
+		await open({ details: null, details_markdown: true })
+		expect(screen.queryByRole('region', { name: 'Report details' })).not.toBeInTheDocument()
+	})
+})
