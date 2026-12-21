@@ -67,7 +67,16 @@ import {
 	getEventAttendees,
 	getEventResponse,
 } from '../../events-db'
-import { SCHEMA_DDL as INVENTIONS_SCHEMA_DDL, MAX_INVENTION_PRICE } from '../../inventions-db'
+import {
+	addInventionVersion,
+	backfillInventionBlobHash,
+	editInvention,
+	getInventionById,
+	SCHEMA_DDL as INVENTIONS_SCHEMA_DDL,
+	MAX_INVENTION_PRICE,
+	MAX_INVENTION_VERSIONS,
+	parsePermissionLevel,
+} from '../../inventions-db'
 import {
 	banFromReport,
 	createReport,
@@ -2790,6 +2799,727 @@ describe('public endpoints', () => {
 		})
 	})
 
+	test('POST /api/inventions/v8/addversion makes a new current version and archives the old', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5160')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				name: 'Versioned',
+				inventionDataFilename: '2026-12-20/first.inv',
+				ugcVersion: 2,
+				instantiationCost: 50,
+				lightsCost: 2,
+				tagsRequest: { AutoTags: ['small'], CustomTags: null },
+			}),
+		})
+		const saved = ((await save.json()) as InventionSaveV9Result).Value!.Invention
+		const id = saved.InventionId
+
+		// The body the 20260323 client sends (AddVersionInventionRequestDTO), camelCase.
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers: { ...(await bearer('5160')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				inventionId: id,
+				hasBetaContent: false,
+				instantiationCost: 80,
+				chipsCost: 3,
+				ugcVersion: 2,
+				creationRoomId: 398,
+				inventionDataFilename: '2026-12-20/second.inv',
+				referencedInventions: [],
+				referencedUnityAssetIds: [],
+				tagsRequest: null,
+			}),
+		})
+		expect(res.status).toBe(200)
+		const result = (await res.json()) as InventionSaveV9Result
+		expect(result.Success).toBe(true)
+		const value = result.Value!
+		expect(value.Invention.InventionId).toBe(id)
+		expect(value.Invention.CurrentVersionNumber).toBe(2)
+		expect(value.InventionVersion).toMatchObject({
+			VersionNumber: 2,
+			BlobName: '2026-12-20/second.inv',
+			InstantiationCost: 80,
+			ChipsCost: 3,
+			// Omitted costs keep the previous version's.
+			LightsCost: 2,
+		})
+		// No tagsRequest keeps the stored tags.
+		expect(value.TagsResponse?.Tags).toEqual(['small'])
+
+		// The current version is the new blob; the old one is still served by number.
+		const current = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/version?inventionId=${id}&version=0`
+		)
+		expect(((await current.json()) as { BlobName: string }).BlobName).toBe('2026-12-20/second.inv')
+		const old = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/version?inventionId=${id}&version=1`
+		)
+		expect(old.status).toBe(200)
+		expect(((await old.json()) as { BlobName: string }).BlobName).toBe('2026-12-20/first.inv')
+
+		const list = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${id}`
+		)
+		expect(list.status).toBe(200)
+		const versions = (await list.json()) as Array<{ VersionNumber: number; BlobName: string }>
+		expect(versions.map((v) => [v.VersionNumber, v.BlobName])).toEqual([
+			[1, '2026-12-20/first.inv'],
+			[2, '2026-12-20/second.inv'],
+		])
+
+		// The legacy record follows the new version too.
+		const record = await exports.default.fetch(`${ORIGIN}/api/inventions/v1?inventionId=${id}`)
+		expect((await record.json()) as SavedInvention).toMatchObject({
+			CurrentVersionNumber: 2,
+			CurrentVersion: { BlobName: '2026-12-20/second.inv' },
+		})
+	})
+
+	test('POST /api/inventions/v8/addversion refuses someone else’s invention through the envelope', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5161')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/mine.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers: { ...(await bearer('5162')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '2026-12-20/stolen.inv' }),
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({
+			Value: null,
+			Success: false,
+			Error: 'Not your invention',
+			error_id: null,
+		})
+		const versions = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${id}`
+		)
+		expect(((await versions.json()) as unknown[]).length).toBe(1)
+	})
+
+	test('POST /api/inventions/v8/addversion answers the envelope when the data filename is empty', async () => {
+		const headers = { ...(await bearer('5165')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/empty-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '  ' }),
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({
+			Value: null,
+			Success: false,
+			Error: 'inventionDataFilename is required',
+			error_id: null,
+		})
+		expect((await getInventionById(env.DB, id))?.CurrentVersionNumber).toBe(1)
+	})
+
+	test('POST /api/inventions/v8/addversion with a refused tagsRequest keeps the tags and makes the version', async () => {
+		const headers = { ...(await bearer('5166')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({
+				inventionDataFilename: '2026-12-20/tags-1.inv',
+				tagsRequest: { AutoTags: ['small'], CustomTags: null },
+			}),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({
+				inventionId: id,
+				inventionDataFilename: '2026-12-20/tags-2.inv',
+				tagsRequest: { AutoTags: ['small'], CustomTags: ['bad-tag'] },
+			}),
+		})
+		const result = (await res.json()) as InventionSaveV9Result
+		expect(result.Success).toBe(true)
+		expect(result.Value!.Invention.CurrentVersionNumber).toBe(2)
+		expect(result.Value!.TagsResponse).toEqual({ Result: 1, Tags: ['small'] })
+		expect((await getInventionById(env.DB, id))?.Tags?.map((t) => t.Tag)).toEqual(['small'])
+	})
+
+	test('addInventionVersion refuses a stale update instead of making a second version 2', async () => {
+		const headers = { ...(await bearer('5167')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/race-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		// Two updates that both read version 1: only the first may become version 2. The
+		// route turns the second's refusal into the v9 envelope (200, Success false).
+		const stale = (await getInventionById(env.DB, id))!
+		const won = await addInventionVersion(env.DB, env.CDN_ASSETS, stale, {
+			inventionDataFilename: '2026-12-20/race-2.inv',
+		})
+		expect('invention' in won).toBe(true)
+		const lost = await addInventionVersion(env.DB, env.CDN_ASSETS, stale, {
+			inventionDataFilename: '2026-12-20/race-2b.inv',
+		})
+		expect(lost).toEqual({ refused: 'changed' })
+		const stored = (await getInventionById(env.DB, id))!
+		expect(stored.CurrentVersionNumber).toBe(2)
+		expect(stored.CurrentVersion.BlobName).toBe('2026-12-20/race-2.inv')
+	})
+
+	test('POST /api/inventions/v8/addversion past the cap prunes the oldest versions, keeping version 1', async () => {
+		const headers = { ...(await bearer('5168')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/limit-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		// Jump the record to the cap rather than saving 100 times: versions 1..99 archived,
+		// version 100 current.
+		await env.DB.prepare(
+			"UPDATE invention SET data = json_set(data, '$.CurrentVersionNumber', ?1, '$.CurrentVersion.VersionNumber', ?1) WHERE id = ?2"
+		)
+			.bind(MAX_INVENTION_VERSIONS, id)
+			.run()
+		for (let n = 1; n < MAX_INVENTION_VERSIONS; n++) {
+			await env.DB.prepare(
+				'INSERT INTO invention_version (invention_id, version_number, data, created_at) VALUES (?1, ?2, ?3, ?4)'
+			)
+				.bind(
+					id,
+					n,
+					JSON.stringify({ InventionId: id, VersionNumber: n, BlobName: `limit-${n}.inv` }),
+					'2026-12-20T00:00:00.000Z'
+				)
+				.run()
+		}
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '2026-12-20/limit-2.inv' }),
+		})
+		expect(res.status).toBe(200)
+		const result = (await res.json()) as InventionSaveV9Result
+		expect(result.Success).toBe(true)
+		// The number keeps counting up; only the history is trimmed.
+		expect(result.Value!.Invention.CurrentVersionNumber).toBe(MAX_INVENTION_VERSIONS + 1)
+
+		const list = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${id}`
+		)
+		const numbers = ((await list.json()) as Array<{ VersionNumber: number }>).map(
+			(v) => v.VersionNumber
+		)
+		expect(numbers.length).toBe(MAX_INVENTION_VERSIONS)
+		expect(numbers[0]).toBe(1)
+		expect(numbers[1]).toBe(3)
+		expect(numbers.at(-1)).toBe(MAX_INVENTION_VERSIONS + 1)
+		expect(numbers).toEqual([...numbers].sort((a, b) => a - b))
+
+		const version = async (n: number) =>
+			(
+				await exports.default.fetch(
+					`${ORIGIN}/api/inventions/v1/version?inventionId=${id}&version=${n}`
+				)
+			).status
+		expect(await version(1)).toBe(200)
+		expect(await version(2)).toBe(404)
+		expect(await version(3)).toBe(200)
+	})
+
+	test('POST /api/inventions/v8/addversion refuses bad costs and oversized inputs through the envelope', async () => {
+		const headers = { ...(await bearer('5174')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/bounds-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		const add = async (extra: Record<string, unknown>) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+					method: 'POST',
+					headers,
+					body: JSON.stringify({
+						inventionId: id,
+						inventionDataFilename: '2026-12-20/bounds-2.inv',
+						...extra,
+					}),
+				})
+			).json()) as InventionSaveV9Result
+
+		const bad: Array<Record<string, unknown>> = [
+			{ instantiationCost: -1 },
+			{ lightsCost: 1.5 },
+			{ chipsCost: -0.5 },
+			{ cloudVariablesCost: -10 },
+			{ aiCost: 2.25 },
+			{ inventionDataFilename: 'a'.repeat(257) },
+			{ referencedInventions: Array.from({ length: 1001 }, (_, i) => i) },
+			{ referencedUnityAssetIds: Array.from({ length: 1001 }, () => 'a') },
+			{ referencedUnityAssetIds: ['a'.repeat(65)] },
+		]
+		for (const extra of bad) {
+			const result = await add(extra)
+			expect(result.Success, JSON.stringify(extra).slice(0, 60)).toBe(false)
+			expect(result.Value).toBeNull()
+			expect(typeof result.Error).toBe('string')
+		}
+		expect((await getInventionById(env.DB, id))?.CurrentVersionNumber).toBe(1)
+
+		// The edges are fine: zero costs, 256-character names, 1000 references, 64-character ids.
+		const edge = await add({
+			instantiationCost: 0,
+			inventionDataFilename: `${'a'.repeat(252)}.inv`,
+			referencedInventions: Array.from({ length: 1000 }, (_, i) => i),
+			referencedUnityAssetIds: ['a'.repeat(64)],
+		})
+		expect(edge.Success).toBe(true)
+	})
+
+	test('addInventionVersion archives under the record’s CurrentVersionNumber, not the version’s own', async () => {
+		const headers = { ...(await bearer('5175')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/legacy-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		// A legacy record whose two numbers disagree.
+		await env.DB.prepare(
+			"UPDATE invention SET data = json_set(data, '$.CurrentVersionNumber', 5) WHERE id = ?1"
+		)
+			.bind(id)
+			.run()
+		const stale = (await getInventionById(env.DB, id))!
+		expect(stale.CurrentVersion.VersionNumber).toBe(1)
+
+		const added = await addInventionVersion(env.DB, env.CDN_ASSETS, stale, {
+			inventionDataFilename: '2026-12-20/legacy-2.inv',
+		})
+		expect('invention' in added).toBe(true)
+		const { results } = await env.DB.prepare(
+			'SELECT version_number, data FROM invention_version WHERE invention_id = ?1'
+		)
+			.bind(id)
+			.all<{ version_number: number; data: string }>()
+		expect(results.map((r) => r.version_number)).toEqual([5])
+		expect((JSON.parse(results[0]!.data) as { VersionNumber: number }).VersionNumber).toBe(5)
+	})
+
+	test('backfilling a stale blob hash never reverts a version added meanwhile', async () => {
+		const headers = { ...(await bearer('5176')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/hash-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		// A reader sees version 1 with no hash; the blob lands; an addversion makes version 2.
+		const stale = (await getInventionById(env.DB, id))!
+		expect(stale.CurrentVersion.BlobHash).toBeNull()
+		const data = new Uint8Array([4, 5, 6])
+		await env.CDN_ASSETS.put('invention/2026-12-20/hash-1.inv', data, {
+			sha256: await crypto.subtle.digest('SHA-256', data),
+		})
+		const added = await addInventionVersion(env.DB, env.CDN_ASSETS, stale, {
+			inventionDataFilename: '2026-12-20/hash-2.inv',
+		})
+		expect('invention' in added).toBe(true)
+
+		// The reader's backfill of the object it read must not write that object back.
+		await backfillInventionBlobHash(env.DB, env.CDN_ASSETS, stale)
+		const stored = (await getInventionById(env.DB, id))!
+		expect(stored.CurrentVersionNumber).toBe(2)
+		expect(stored.CurrentVersion.BlobName).toBe('2026-12-20/hash-2.inv')
+		const archived = await env.DB.prepare(
+			'SELECT version_number FROM invention_version WHERE invention_id = ?1'
+		)
+			.bind(id)
+			.all<{ version_number: number }>()
+		expect(archived.results.map((r) => r.version_number)).toEqual([1])
+
+		// On the record it read, it fills the hash — and only the hash.
+		const fresh = (await getInventionById(env.DB, id))!
+		await env.CDN_ASSETS.put('invention/2026-12-20/hash-2.inv', data, {
+			sha256: await crypto.subtle.digest('SHA-256', data),
+		})
+		await backfillInventionBlobHash(env.DB, env.CDN_ASSETS, fresh)
+		const filled = (await getInventionById(env.DB, id))!
+		expect(filled.CurrentVersion.BlobHash).toBe(await base64Sha256(data))
+		expect(filled).toEqual({
+			...fresh,
+			CurrentVersion: { ...fresh.CurrentVersion, BlobHash: await base64Sha256(data) },
+		})
+	})
+
+	test('editInvention re-reads and re-applies its change when a version landed meanwhile', async () => {
+		const headers = { ...(await bearer('5177')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/edit-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		let calls = 0
+		const edited = await editInvention(env.DB, id, async (invention) => {
+			calls += 1
+			// The first attempt is interrupted by another request adding version 2.
+			if (calls === 1) {
+				await addInventionVersion(env.DB, env.CDN_ASSETS, invention, {
+					inventionDataFilename: '2026-12-20/edit-2.inv',
+				})
+			}
+			return { ...invention, Price: 7 }
+		})
+		expect(calls).toBe(2)
+		expect(edited?.Price).toBe(7)
+		const stored = (await getInventionById(env.DB, id))!
+		expect(stored.Price).toBe(7)
+		expect(stored.CurrentVersionNumber).toBe(2)
+		expect(stored.CurrentVersion.BlobName).toBe('2026-12-20/edit-2.inv')
+		expect(await editInvention(env.DB, 987654, (i) => i)).toBeNull()
+	})
+
+	test('deleting an invention drops its versions, so a reused id starts clean', async () => {
+		const headers = { ...(await bearer('5164')), 'Content-Type': 'application/json' }
+		const save = async (file: string) =>
+			((await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+					method: 'POST',
+					headers,
+					body: JSON.stringify({ inventionDataFilename: file }),
+				})
+			).json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const id = await save('2026-12-20/old-1.inv')
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '2026-12-20/old-2.inv' }),
+		})
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ InventionId: id }),
+		})
+
+		// It was the newest, so the next save reuses its id (MAX(id) + 1).
+		const reused = await save('2026-12-20/new-1.inv')
+		expect(reused).toBe(id)
+		// Updating it archives ITS version 1; a leftover row would win that insert.
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionId: reused, inventionDataFilename: '2026-12-20/new-2.inv' }),
+		})
+		const versions = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${reused}`
+		)
+		expect(
+			((await versions.json()) as Array<{ BlobName: string }>).map((v) => v.BlobName)
+		).toEqual(['2026-12-20/new-1.inv', '2026-12-20/new-2.inv'])
+		const first = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/version?inventionId=${reused}&version=1`
+		)
+		expect(((await first.json()) as { BlobName: string }).BlobName).toBe('2026-12-20/new-1.inv')
+	})
+
+	test('POST /api/inventions/v2/updateprice answers the v9 envelope', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5163')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/priced.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const free = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/updateprice`, {
+			method: 'POST',
+			headers: { ...(await bearer('5163')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id, Price: 0 }),
+		})
+		const ok = (await free.json()) as InventionSaveV9Result
+		expect(ok.Success).toBe(true)
+		expect(ok.Value!.Invention.InventionId).toBe(id)
+
+		const tooHigh = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/updateprice`, {
+			method: 'POST',
+			headers: { ...(await bearer('5163')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id, Price: 5000 }),
+		})
+		expect(tooHigh.status).toBe(200)
+		expect(((await tooHigh.json()) as InventionSaveV9Result).Success).toBe(false)
+	})
+
+	test('POST /api/inventions/v2/accessibility sets unlisted, and private unpublishes', async () => {
+		const headers = { ...(await bearer('5170')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/access.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v4/publish`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ InventionId: id, Accessibility: 1 }),
+		})
+		const set = async (body: unknown) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v2/accessibility`, {
+					method: 'POST',
+					headers,
+					body: JSON.stringify(body),
+				})
+			).json()) as InventionSaveV9Result
+		const stored = async () =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v1?inventionId=${id}`, {
+					headers: await bearer('5170'),
+				})
+			).json()) as SavedInvention
+
+		// By name, as Utf8Json may send the enum.
+		const unlisted = await set({ InventionId: id, VersionNumber: 1, NewAccessibility: 'Unlisted' })
+		expect(unlisted.Success).toBe(true)
+		expect(await stored()).toMatchObject({ Accessibility: 2, IsPublished: true })
+
+		const priv = await set({ InventionId: id, VersionNumber: 1, NewAccessibility: 0 })
+		expect(priv.Success).toBe(true)
+		expect(await stored()).toMatchObject({ Accessibility: 0, IsPublished: false })
+
+		expect((await set({ InventionId: id, NewAccessibility: 'Everyone' })).Success).toBe(false)
+	})
+
+	test('POST /api/inventions/v2/accessibility refuses inherited object keys and stores nothing', async () => {
+		const headers = { ...(await bearer('5172')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/inherit.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		const set = async (value: unknown, authHeaders = headers) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v2/accessibility`, {
+					method: 'POST',
+					headers: authHeaders,
+					body: JSON.stringify({ InventionId: id, VersionNumber: 1, NewAccessibility: value }),
+				})
+			).json()) as InventionSaveV9Result
+
+		for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+			const result = await set(name)
+			expect(result.Success, name).toBe(false)
+			expect(result.Value, name).toBeNull()
+			expect(result.Error, name).toBe('NewAccessibility must be Private, Public or Unlisted')
+			expect((await getInventionById(env.DB, id))?.Accessibility, name).toBe(0)
+		}
+
+		// Names in any case, the number, and the number as a string all work.
+		for (const [value, expected] of [
+			['Public', 1],
+			['Unlisted', 2],
+			['public', 1],
+			[2, 2],
+			[1, 1],
+			['2', 2],
+			['1', 1],
+			['0', 0],
+		] as const) {
+			const result = await set(value)
+			expect(result.Success, String(value)).toBe(true)
+			expect((await getInventionById(env.DB, id))?.Accessibility, String(value)).toBe(expected)
+		}
+		expect((await set('3')).Success).toBe(false)
+		expect((await set('')).Success).toBe(false)
+
+		// An unpublished draft only remembers Public for its next publish.
+		await set('Public')
+		expect(await getInventionById(env.DB, id)).toMatchObject({
+			Accessibility: 1,
+			IsPublished: false,
+		})
+
+		// Someone else's invention is refused, and nothing changes.
+		const other = await set('Unlisted', {
+			...(await bearer('5173')),
+			'Content-Type': 'application/json',
+		})
+		expect(other.Success).toBe(false)
+		expect(other.Error).toBe('Not your invention')
+		expect((await getInventionById(env.DB, id))?.Accessibility).toBe(1)
+	})
+
+	test('parsePermissionLevel ignores inherited object keys and takes names or numbers', () => {
+		for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+			expect(parsePermissionLevel(name), name).toBeUndefined()
+		}
+		expect(parsePermissionLevel('useonly')).toBe(20)
+		expect(parsePermissionLevel('Edit_And_Save')).toBe(40)
+		expect(parsePermissionLevel('20')).toBe(20)
+		expect(parsePermissionLevel('0')).toBe(0)
+		expect(parsePermissionLevel('nonsense')).toBeUndefined()
+	})
+
+	test('POST /api/inventions/v2/updateprice gates prices above 0 on Plus and on the creator', async () => {
+		const owner = {
+			...(await bearer('5178', undefined, undefined, true)),
+			'Content-Type': 'application/json',
+		}
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: owner,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/gate.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		const price = async (sub: string, plus: boolean, Price: number) => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/updateprice`, {
+				method: 'POST',
+				headers: {
+					...(await bearer(sub, undefined, undefined, plus)),
+					'Content-Type': 'application/json',
+				},
+				body: JSON.stringify({ InventionId: id, Price }),
+			})
+			expect(res.status).toBe(200)
+			return (await res.json()) as InventionSaveV9Result
+		}
+
+		// Without Plus, selling is refused (a 200 in the envelope) and the price stands.
+		const noPlus = await price('5178', false, 500)
+		expect(noPlus).toEqual({
+			Value: null,
+			Success: false,
+			Error: 'Rec Room Plus is required to sell an invention',
+			error_id: null,
+		})
+		expect((await getInventionById(env.DB, id))?.Price).toBe(0)
+		// Taking it off sale needs no Plus.
+		expect((await price('5178', false, 0)).Success).toBe(true)
+		// A fractional price is refused whatever the caller has.
+		expect((await price('5178', true, 1.5)).Success).toBe(false)
+		expect((await getInventionById(env.DB, id))?.Price).toBe(0)
+
+		expect((await price('5178', true, 500)).Success).toBe(true)
+		expect((await getInventionById(env.DB, id))?.Price).toBe(500)
+
+		// A non-creator, Plus or not, is refused and the price stands.
+		const other = await price('5179', true, 10)
+		expect(other.Success).toBe(false)
+		expect(other.Error).toBe('Not your invention')
+		expect((await getInventionById(env.DB, id))?.Price).toBe(500)
+	})
+
+	test('POST /api/inventions/v1/updateprice refuses a fractional price', async () => {
+		const headers = {
+			...(await bearer('5180', undefined, undefined, true)),
+			'Content-Type': 'application/json',
+		}
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v6/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ name: 'Fractional', inventionDataFilename: 'frac.inv' }),
+		})
+		const { Invention } = (await save.json()) as InventionSaveResult
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v1/updateprice`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ InventionId: Invention.InventionId, Price: 1.5 }),
+		})
+		expect(res.status).toBe(400)
+		expect(((await res.json()) as { error: string }).error).toBe('Price must be a whole number')
+		expect((await getInventionById(env.DB, Invention.InventionId))?.Price).toBe(0)
+	})
+
+	test('GET /api/inventions/v1/versions lists one entry for an invention never updated', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5181')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/once.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		const res = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${id}`
+		)
+		expect(res.status).toBe(200)
+		const versions = (await res.json()) as Array<{ VersionNumber: number; BlobName: string }>
+		expect(versions.map((v) => [v.VersionNumber, v.BlobName])).toEqual([[1, '2026-12-20/once.inv']])
+	})
+
+	test('/api/inventions/v1/dormskinsfromids matches the dormskin tag in any case', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5182')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/dorm-case.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		// Written straight onto the record: saved tags are lowercased, so only a stored
+		// mixed-case tag exercises the comparison.
+		await env.DB.prepare(
+			"UPDATE invention SET data = json_set(data, '$.Tags', json(?1)) WHERE id = ?2"
+		)
+			.bind(JSON.stringify([{ Tag: 'DormSkin', Type: 0 }]), id)
+			.run()
+		const res = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/dormskinsfromids?ids=${id}`
+		)
+		expect(await res.json()).toEqual([id])
+	})
+
+	test('GET /api/inventions/v1/specialTags answers both lists', async () => {
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v1/specialTags`)
+		expect(await res.json()).toEqual({ AutoTags: [], AGOnlyTags: [] })
+	})
+
+	test('/api/inventions/v1/dormskinsfromids keeps only the ids tagged dormskin', async () => {
+		const save = async (tags: string[]) =>
+			((await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+					method: 'POST',
+					headers: { ...(await bearer('5171')), 'Content-Type': 'application/json' },
+					body: JSON.stringify({
+						inventionDataFilename: '2026-12-20/dorm.inv',
+						tagsRequest: { AutoTags: tags, CustomTags: null },
+					}),
+				})
+			).json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		const skin = await save(['dormskin'])
+		const plain = await save(['small'])
+
+		const get = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/dormskinsfromids?ids=${plain},${skin}&ids=999999`
+		)
+		expect(await get.json()).toEqual([skin])
+
+		const post = await exports.default.fetch(`${ORIGIN}/api/inventions/v1/dormskinsfromids`, {
+			method: 'POST',
+			body: new URLSearchParams([
+				['ids', String(skin)],
+				['ids', String(plain)],
+			]),
+		})
+		expect(await post.json()).toEqual([skin])
+	})
+
 	test('POST /api/inventions/v9/save leaves the v9-only keys off the stored record', async () => {
 		// The same body a v6 client sends, posted at v9: nothing is back-filled, so the
 		// record is the one v6 has always stored. The response still carries the full v9
@@ -4788,7 +5518,7 @@ describe('public endpoints', () => {
 		)
 		expect(zeroUnknown.status).toBe(404)
 
-		// Only the current version exists; any other NUMBER still 404s, as does an unknown id.
+		// This invention was never updated, so any other NUMBER 404s, as does an unknown id.
 		const v2 = await exports.default.fetch(
 			`${ORIGIN}/api/inventions/v1/version?inventionId=${Invention.InventionId}&version=2`
 		)
@@ -11938,16 +12668,19 @@ describe('openapi', () => {
 			'GET /api/images/v6/{id}',
 			'GET /api/inventions/v1',
 			'GET /api/inventions/v1/details',
+			'GET /api/inventions/v1/dormskinsfromids',
 			'GET /api/inventions/v1/featured',
 			'GET /api/inventions/v1/featureddormskins',
 			'GET /api/inventions/v1/fromcreators',
 			'GET /api/inventions/v1/fulllineageowner',
 			'GET /api/inventions/v1/personaldetails/{inventionId}',
 			'GET /api/inventions/v1/room',
+			'GET /api/inventions/v1/specialTags',
 			'GET /api/inventions/v1/tagfilters',
 			'GET /api/inventions/v1/toptoday',
 			'GET /api/inventions/v1/update',
 			'GET /api/inventions/v1/version',
+			'GET /api/inventions/v1/versions',
 			'GET /api/inventions/v2/batch',
 			'GET /api/inventions/v2/mine',
 			'GET /api/inventions/v2/search',
@@ -12029,17 +12762,21 @@ describe('openapi', () => {
 			'POST /api/images/v4/uploadsaved',
 			'POST /api/images/v5/cheered/bulk',
 			'POST /api/inventions/v1/cheer',
+			'POST /api/inventions/v1/dormskinsfromids',
 			'POST /api/inventions/v1/report',
 			'POST /api/inventions/v1/settags',
 			'POST /api/inventions/v1/update',
 			'POST /api/inventions/v1/updateprice',
+			'POST /api/inventions/v2/accessibility',
 			'POST /api/inventions/v2/batch',
 			'POST /api/inventions/v2/cheer',
 			'POST /api/inventions/v2/delete',
 			'POST /api/inventions/v2/unpublish',
 			'POST /api/inventions/v2/update',
+			'POST /api/inventions/v2/updateprice',
 			'POST /api/inventions/v4/publish',
 			'POST /api/inventions/v6/save',
+			'POST /api/inventions/v8/addversion',
 			'POST /api/inventions/v9/save',
 			'POST /api/messages/v1/friendOnlineStatus',
 			'POST /api/messages/v1/sendMultiple',

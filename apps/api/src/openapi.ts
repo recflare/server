@@ -537,7 +537,32 @@ export const InventionVersionDto = z.object({
 		.array(z.string())
 		.optional()
 		.describe('Studio bundle ids to resolve before spawning the invention'),
+	CreatedAt: z
+		.string()
+		.optional()
+		.describe('When the version was saved; absent on a version 1 saved before `v8/addversion`'),
 })
+
+/** `GET /api/inventions/v1/versions` — every version, oldest first. */
+export const InventionVersionList = z.array(InventionVersionDto)
+
+/** `POST /api/inventions/v2/accessibility` JSON body. */
+export const SetAccessibilityRequest = z.object({
+	InventionId: z.int(),
+	VersionNumber: z.int().optional().describe('Accepted and unused — accessibility is per invention'),
+	NewAccessibility: z
+		.union([z.int(), z.string()])
+		.describe('UgcAccessibility: 0/`Private`, 1/`Public`, 2/`Unlisted`'),
+})
+
+/** `GET /api/inventions/v1/specialTags` — tags players may not set themselves. */
+export const SpecialTagsDto = z.object({
+	AutoTags: z.array(z.string()),
+	AGOnlyTags: z.array(z.string()),
+})
+
+/** A bare array of invention ids. */
+export const InventionIdList = z.array(z.int())
 
 /** A tag on an invention. `Type` 0 = custom (creator-submitted), 2 = auto-derived. */
 export const InventionTagDto = z.object({
@@ -623,7 +648,9 @@ export const InventionV9Dto = z.object({
 		.int()
 		.describe('The UGC format the blob was written in; 1 when the save named none'),
 	CurrentVersionNumber: z.int(),
-	LatestVersionNumber: z.int().describe('The same as CurrentVersionNumber on a fresh save'),
+	LatestVersionNumber: z
+		.int()
+		.describe('Always the same as CurrentVersionNumber: the newest version is the current one'),
 	Accessibility: z.int(),
 	ForceCannotPublish: z.boolean().describe('Always false — nothing here forbids publishing'),
 	ModifiedAt: z.string(),
@@ -905,6 +932,30 @@ export const SaveInventionV9Request = SaveInventionRequest.extend({
 		})
 		.optional()
 		.describe('The same two lists `v1/settags` takes, folded into the save'),
+})
+
+/**
+ * `POST /api/inventions/v8/addversion` JSON body — a new data blob for an invention the
+ * caller already owns. `v9/save`'s version fields plus `inventionId`; no name,
+ * description or image, which the client sends afterwards through `v2/metadata`.
+ */
+export const AddInventionVersionRequest = z.object({
+	inventionId: z.int(),
+	inventionDataFilename: z
+		.string()
+		.max(256)
+		.describe('The new blob, uploaded through the storage worker; at most 256 characters'),
+	instantiationCost: z.int().min(0).optional(),
+	lightsCost: z.int().min(0).optional(),
+	chipsCost: z.int().min(0).optional(),
+	cloudVariablesCost: z.int().min(0).optional(),
+	aiCost: z.int().min(0).optional(),
+	ugcVersion: z.int().optional(),
+	hasBetaContent: z.boolean().optional(),
+	creationRoomId: z.int().optional().describe('Accepted; the invention keeps its creation room'),
+	referencedInventions: z.array(z.int()).max(1000).optional(),
+	referencedUnityAssetIds: z.array(z.string().max(64)).max(1000).optional(),
+	tagsRequest: SaveInventionV9Request.shape.tagsRequest,
 })
 
 // ---- Avatar / custom avatar items ------------------------------------------

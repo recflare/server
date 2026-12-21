@@ -327,7 +327,13 @@ beforeAll(async () => {
  */
 function invention(
 	inventionId: number,
-	overrides: { CreatorPlayerId?: number; IsPublished?: boolean; Price?: number } = {}
+	overrides: {
+		CreatorPlayerId?: number
+		IsPublished?: boolean
+		Price?: number
+		AllowTrial?: boolean
+		HideFromPlayer?: boolean
+	} = {}
 ) {
 	return {
 		InventionId: inventionId,
@@ -376,6 +382,8 @@ const SEEDED_INVENTIONS = [
 	invention(9, { Price: 250 }), // priced: buying it pays creator 999 250 tokens
 	invention(10, { IsPublished: false }), // a draft, not on sale even at 0
 	invention(11, { CreatorPlayerId: 60 }), // account 60's own invention
+	invention(12, { AllowTrial: false }), // published, but its creator turned trials off
+	invention(13, { HideFromPlayer: true }), // published, but hidden by moderation
 ]
 
 /**
@@ -7954,6 +7962,37 @@ describe('econ endpoints', () => {
 		expect(await getOwnedInventionIds(env.DB, 54)).toEqual([])
 	})
 
+	test('GET /api/storefronts/v1/trialInvention/duration is a bare number of minutes', async () => {
+		const res = await exports.default.fetch(`${ORIGIN}/api/storefronts/v1/trialInvention/duration`)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toBe(5)
+	})
+
+	test('/api/storefronts/v2/trialInvention serves a published invention to try, free', async () => {
+		const tryIt = async (sub: string | null, id: number | string, method = 'GET') =>
+			exports.default.fetch(`${ORIGIN}/api/storefronts/v2/trialInvention?inventionId=${id}`, {
+				method,
+				headers: sub === null ? {} : await bearer(sub),
+			})
+
+		const res = await tryIt('70', 9)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toMatchObject({ InventionId: 9, CurrentVersionNumber: 1 })
+		// POST works too, and nothing is charged or recorded.
+		expect((await tryIt('70', 9, 'POST')).status).toBe(200)
+		expect(
+			await getBalance(env.DB, 70, CurrencyType.RecCenterTokens, DEFAULT_STARTING_TOKENS)
+		).toBe(DEFAULT_STARTING_TOKENS)
+		expect(await getOwnedInventionIds(env.DB, 70)).toEqual([])
+
+		expect((await tryIt('70', 10)).status).toBe(403) // a draft
+		expect((await tryIt('70', 12)).status).toBe(403) // trials turned off by the creator
+		expect((await tryIt('70', 13)).status).toBe(403) // hidden by moderation
+		expect((await tryIt('70', 9999)).status).toBe(404)
+		expect((await tryIt('70', 'x')).status).toBe(400)
+		expect((await tryIt(null, 9)).status).toBe(401)
+	})
+
 	test('GET /api/storefronts/v2/buyInvention rejects drafts, self-buys and unknown ids', async () => {
 		// Unpublished — a draft is not on sale, free or not.
 		expect((await buyInvention('52', 10)).status).toBe(403)
@@ -9842,7 +9881,9 @@ describe('econ endpoints', () => {
 			'GET /api/roomkeys/v1/room',
 			'GET /api/storefronts/v1/adcarouselitems',
 			'GET /api/storefronts/v1/buyRoomKey',
+			'GET /api/storefronts/v1/trialInvention/duration',
 			'GET /api/storefronts/v2/buyInvention',
+			'GET /api/storefronts/v2/trialInvention',
 			'GET /api/storefronts/v3/giftdropstore/{id}',
 			'GET /api/storefronts/v4/balance/{currencyType}',
 			'GET /api/subscriptionseasons/v1/seasons/current',
@@ -9897,6 +9938,7 @@ describe('econ endpoints', () => {
 			'POST /api/storefronts/v1/PurchaseRoomKeyWithCurrency',
 			'POST /api/storefronts/v1/purchasableitems',
 			'POST /api/storefronts/v2/buyItem',
+			'POST /api/storefronts/v2/trialInvention',
 			'POST /api/storefronts/v3/buyInvention',
 			'POST /api/timedCurrencyGrants/update',
 			'POST /api/ugcPurchasables/v1/items/bulk',
