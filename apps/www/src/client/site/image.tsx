@@ -1,6 +1,7 @@
-import { ImageIcon } from 'lucide-react'
+import { ImageIcon, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 
+import { ConfirmButton } from '@/components/app/confirm'
 import { EmptyState, ErrorState, SuccessText } from '@/components/app/feedback'
 import { ButtonLink } from '@/components/app/links'
 import { Page } from '@/components/app/page'
@@ -100,6 +101,36 @@ export function ImagePage({ id }: { id: number }) {
 							locked={img.AccessibilityLocked === true}
 							onAccessibility={(a) => res.set({ ...img, Accessibility: a })}
 							onDeleted={() => setDeleted(true)}
+						/>
+					</CardContent>
+				</Card>
+			) : staff ? (
+				<Card className="border-dashed">
+					<CardHeader>
+						<CardTitle>Delete photo</CardTitle>
+						<CardDescription>
+							Staff only. Private photos are visible to staff, so this works on those too.
+						</CardDescription>
+					</CardHeader>
+					<CardContent>
+						{/* cosmetic: `api` checks the token's role on the delete itself */}
+						<ConfirmButton
+							label={
+								<>
+									<Trash2 /> Delete photo
+								</>
+							}
+							title="Delete this photo?"
+							description="It's removed from its owner's profile, its room and every feed. This can't be undone."
+							confirmLabel="Delete photo"
+							pendingLabel="Deleting…"
+							onConfirm={async () => {
+								await call(`${hosts.api}/api/images/v1/deletesaved`, {
+									auth: true,
+									body: { json: { ImageName: img.ImageName } },
+								})
+								setDeleted(true)
+							}}
 						/>
 					</CardContent>
 				</Card>

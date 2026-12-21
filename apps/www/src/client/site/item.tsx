@@ -1,6 +1,7 @@
-import { Shirt } from 'lucide-react'
+import { Shirt, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 
+import { ConfirmButton } from '@/components/app/confirm'
 import { Facts, PlayerAvatar, TokenAmount } from '@/components/app/data'
 import { EmptyState, ErrorState, ErrorText, SuccessText } from '@/components/app/feedback'
 import { ButtonLink } from '@/components/app/links'
@@ -59,6 +60,9 @@ export function itemThumbnail(it: CustomAvatarItem): string | null {
 	return (it.CurrentSaves ?? []).find((s) => s.ThumbnailFileName)?.ThumbnailFileName ?? null
 }
 
+/** The game's own account: its items are first-party and `api` refuses to delete them. */
+const COACH_ACCOUNT_ID = 1
+
 /** `/d/store/customavataritem/<uuid>`. */
 export function ItemPage({ id }: { id: string }) {
 	const { session } = useSession()
@@ -83,6 +87,7 @@ export function ItemPage({ id }: { id: string }) {
 function Item({ id }: { id: string }) {
 	const { hosts } = useConfig()
 	const { session } = useSession()
+	const [deleted, setDeleted] = useState<string | null>(null)
 	const res = useResource(
 		(signal) =>
 			call<unknown>(`${hosts.api}/api/customAvatarItems/v1/bulk`, {
@@ -102,6 +107,12 @@ function Item({ id }: { id: string }) {
 	)
 	const it = res.data ?? null
 	const names = useNames(hosts.accounts, [it?.CreatorAccountId])
+	if (deleted !== null)
+		return (
+			<Page>
+				<SuccessText>{deleted} was deleted.</SuccessText>
+			</Page>
+		)
 	if (res.loading) return <ItemSkeleton />
 	if (res.error)
 		return <ErrorState title="Couldn't load this item" error={res.error} onRetry={res.reload} />
@@ -221,6 +232,37 @@ function Item({ id }: { id: string }) {
 					/>
 				</CardContent>
 			</Card>
+			{/* cosmetic: `api` checks the token's role on the delete itself, and refuses a first-party item */}
+			{session.status === 'signedIn' &&
+			session.roles.staff &&
+			it.CreatorAccountId !== COACH_ACCOUNT_ID ? (
+				<Card className="border-dashed">
+					<CardHeader>
+						<CardTitle>Delete item</CardTitle>
+						<CardDescription>Staff only.</CardDescription>
+					</CardHeader>
+					<CardContent>
+						<ConfirmButton
+							label={
+								<>
+									<Trash2 /> Delete item
+								</>
+							}
+							title={`Delete ${it.Name || 'this item'}?`}
+							description="This deletes the item for everyone, including its creator, and takes it out of the store. Players who bought it lose it. This can't be undone."
+							confirmLabel="Delete item"
+							pendingLabel="Deleting…"
+							onConfirm={async () => {
+								await call(`${hosts.api}/api/customAvatarItems/v1/${it.CustomAvatarItemId}`, {
+									method: 'DELETE',
+									auth: true,
+								})
+								setDeleted(it.Name || 'The item')
+							}}
+						/>
+					</CardContent>
+				</Card>
+			) : null}
 		</Page>
 	)
 }
