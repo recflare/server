@@ -1,7 +1,9 @@
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { cloudflare } from '@cloudflare/vite-plugin'
+import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 
@@ -35,5 +37,9 @@ function scalarStandalone(): Plugin {
 }
 
 export default defineConfig({
-	plugins: [react(), cloudflare(), scalarStandalone()],
+	plugins: [react(), tailwindcss(), cloudflare(), scalarStandalone()],
+	resolve: {
+		// The client's own imports (`@/components/...`, `@/lib/...`); see tsconfig.json `paths`.
+		alias: { '@': fileURLToPath(new URL('./src/client', import.meta.url)) },
+	},
 })
