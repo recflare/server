@@ -126,6 +126,25 @@ describe('photo page /image/<id>', () => {
 		expect(del.body).toEqual({ ImageName: 'p.jpg' })
 	})
 
+	it('lets staff delete a private photo that is not theirs', async () => {
+		const calls = mockFetch(({ url }) => {
+			if (url === `${HOSTS.api}/api/images/v6/41`)
+				return { json: { ...IMAGE, Accessibility: 0, PlayerId: 2 } }
+			if (url === `${HOSTS.api}/api/images/v1/deletesaved`) return { json: { success: true } }
+			return undefined
+		})
+		const user = userEvent.setup()
+		renderWith(<SiteApp />, {
+			path: '/image/41',
+			session: signedIn(['moderator'], { accountId: 8 }),
+		})
+		await user.click(await screen.findByRole('button', { name: 'Delete photo' }))
+		const dialog = await screen.findByRole('alertdialog')
+		await user.click(within(dialog).getByRole('button', { name: 'Delete photo' }))
+		expect(await screen.findByText('The photo was deleted.')).toBeInTheDocument()
+		expect(calls.find((c) => c.url.endsWith('/deletesaved'))!.body).toEqual({ ImageName: 'p.jpg' })
+	})
+
 	it("shows someone else's public photo without the owner controls", async () => {
 		mockFetch(({ url }) =>
 			url === `${HOSTS.api}/api/images/v6/41`
@@ -258,6 +277,81 @@ describe('room page interactions and owner tools', () => {
 		expect(clear.headers.Authorization).toMatch(/^Bearer /)
 	})
 
+	it('lets the owner open the public page and come back to the editor', async () => {
+		const owned = { ...ROOM, hasAnticheat: false, SubRooms: [] }
+		mockFetch(({ url }) => {
+			if (url === `${HOSTS.rooms}/rooms?id=5` || url === `${HOSTS.rooms}/rooms?name=Lounge`)
+				return { json: owned }
+			if (url === `${HOSTS.rooms}/rooms/ownedby/me`) return { json: [owned] }
+			return undefined
+		})
+		const user = userEvent.setup()
+		renderWith(<SiteApp />, { path: '/rooms/5', session: signedIn([]) })
+		await user.click(await screen.findByRole('link', { name: 'View room page' }))
+		const edit = await screen.findByRole('link', { name: 'Edit room' })
+		expect(screen.queryByRole('switch', { name: 'Anticheat in this room' })).toBeNull()
+		await user.click(edit)
+		expect(
+			await screen.findByRole('switch', { name: 'Anticheat in this room' })
+		).toBeInTheDocument()
+	})
+
+	it("opens the owner's own private room, which the public lookup refuses", async () => {
+		const owned = { ...ROOM, Accessibility: 0, SubRooms: [] }
+		mockFetch(({ url }) => {
+			// the public lookups 404 for a private room
+			if (url === `${HOSTS.rooms}/rooms/ownedby/me`) return { json: [owned] }
+			return undefined
+		})
+		const { unmount } = renderWith(<SiteApp />, { path: '/rooms/Lounge', session: signedIn([]) })
+		expect(
+			await screen.findByRole('switch', { name: 'Anticheat in this room' })
+		).toBeInTheDocument()
+		unmount()
+		renderWith(<SiteApp />, { path: '/rooms/5', session: signedIn([]) })
+		expect(
+			await screen.findByRole('switch', { name: 'Anticheat in this room' })
+		).toBeInTheDocument()
+	})
+
+	it('still says a private room is private to someone who does not own it', async () => {
+		mockFetch(({ url }) => (url === `${HOSTS.rooms}/rooms/ownedby/me` ? { json: [] } : undefined))
+		renderWith(<SiteApp />, { path: '/rooms/Lounge', session: signedIn([]) })
+		expect(
+			await screen.findByText(/private or doesn't exist|Couldn't load this room/)
+		).toBeInTheDocument()
+	})
+
+	it('lets staff rename a room they do not own', async () => {
+		const calls = mockFetch(({ url, method }) => {
+			if (url === `${HOSTS.rooms}/rooms?id=5`) return { json: ROOM }
+			if (url === `${HOSTS.rooms}/rooms/ownedby/me`) return { json: [] }
+			if (url === `${HOSTS.rooms}/rooms/5/name` && method === 'PUT')
+				return { json: { Success: true } }
+			return undefined
+		})
+		const user = userEvent.setup()
+		renderWith(<SiteApp />, { path: '/rooms/5', session: signedIn(['moderator']) })
+		const field = await screen.findByLabelText('Room name')
+		await user.clear(field)
+		await user.type(field, 'Tidy Name')
+		await user.click(screen.getByRole('button', { name: 'Save name' }))
+		expect(await screen.findByText('Room name saved.')).toBeInTheDocument()
+		const put = calls.find((c) => c.url === `${HOSTS.rooms}/rooms/5/name`)!
+		expect(put.body).toEqual({ name: 'Tidy Name' })
+	})
+
+	it('does not offer a rename to a plain player', async () => {
+		mockFetch(({ url }) => {
+			if (url === `${HOSTS.rooms}/rooms?id=5`) return { json: ROOM }
+			if (url === `${HOSTS.rooms}/rooms/ownedby/me`) return { json: [] }
+			return undefined
+		})
+		renderWith(<SiteApp />, { path: '/rooms/5', session: signedIn([]) })
+		await screen.findByRole('heading', { level: 1 })
+		expect(screen.queryByLabelText('Room name')).toBeNull()
+	})
+
 	it('words a clear', () => {
 		expect(clearedMessage('^A', { deleted: [], players: [] })).toBe('^A had no instances.')
 		expect(clearedMessage('^A', { deleted: [1], players: [{}] })).toBe(
@@ -362,6 +456,47 @@ describe('custom avatar item publish', () => {
 		expect(screen.getByText('Published.')).toBeInTheDocument()
 		const put = calls.find((c) => c.method === 'PUT')!
 		expect(put.body).toEqual({ Name: null, Description: null, Price: null, Accessibility: 1 })
+	})
+
+	it("lets staff delete someone else's item, but not the game's own", async () => {
+		const calls = mockFetch(({ url, method }) => {
+			if (url === `${HOSTS.api}/api/customAvatarItems/v1/bulk`) return { json: [ITEM] }
+			if (method === 'DELETE') return { json: {} }
+			return undefined
+		})
+		const user = userEvent.setup()
+		const path = `/d/store/customavataritem/${ITEM.CustomAvatarItemId}`
+		renderWith(<SiteApp />, { path, session: signedIn(['moderator'], { accountId: 8 }) })
+		await user.click(await screen.findByRole('button', { name: 'Delete item' }))
+		const dialog = await screen.findByRole('alertdialog')
+		await user.click(within(dialog).getByRole('button', { name: 'Delete item' }))
+		expect(await screen.findByText('Tee was deleted.')).toBeInTheDocument()
+		const del = calls.find((c) => c.method === 'DELETE')!
+		expect(del.url).toBe(`${HOSTS.api}/api/customAvatarItems/v1/${ITEM.CustomAvatarItemId}`)
+	})
+
+	it('hides the staff delete on a first-party item and from non-staff', async () => {
+		mockFetch(({ url }) =>
+			url === `${HOSTS.api}/api/customAvatarItems/v1/bulk`
+				? { json: [{ ...ITEM, CreatorAccountId: 1 }] }
+				: undefined
+		)
+		const { unmount } = renderWith(<SiteApp />, {
+			path: `/d/store/customavataritem/${ITEM.CustomAvatarItemId}`,
+			session: signedIn(['moderator'], { accountId: 8 }),
+		})
+		await screen.findByRole('heading', { name: 'Tee' })
+		expect(screen.queryByRole('button', { name: 'Delete item' })).toBeNull()
+		unmount()
+		mockFetch(({ url }) =>
+			url === `${HOSTS.api}/api/customAvatarItems/v1/bulk` ? { json: [ITEM] } : undefined
+		)
+		renderWith(<SiteApp />, {
+			path: `/d/store/customavataritem/${ITEM.CustomAvatarItemId}`,
+			session: signedIn([], { accountId: 8 }),
+		})
+		await screen.findByRole('heading', { name: 'Tee' })
+		expect(screen.queryByRole('button', { name: 'Delete item' })).toBeNull()
 	})
 
 	it("offers nothing on someone else's item", async () => {

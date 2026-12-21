@@ -4,9 +4,11 @@ import {
 	Camera,
 	DoorOpen,
 	Download,
+	Eye,
 	Footprints,
 	Heart,
 	ImageUp,
+	Pencil,
 	RotateCcw,
 	Star,
 	Upload,
@@ -78,6 +80,8 @@ export function RoomPage({ id, name }: { id: number; name?: string }) {
 	const { hosts } = useConfig()
 	const { session } = useSession()
 	const signedIn = session.status === 'signedIn'
+	const { query } = useLocation()
+	const asPublic = query.get('view') === 'public'
 	const room = useResource(
 		(signal) =>
 			call(
@@ -99,20 +103,49 @@ export function RoomPage({ id, name }: { id: number; name?: string }) {
 
 	if (session.status === 'unknown' || room.loading || (signedIn && owned.loading))
 		return <RoomSkeleton />
-	if (room.error)
+	// The public lookup doesn't return a private or unpublished room, but the owner's own list does:
+	// match it by id, or by name for a `/rooms/<name>` link, so an owner can always open their room.
+	const mine = signedIn
+		? (owned.data ?? []).find((x) =>
+				name
+					? cleanRoomName(x.Name ?? '').toLowerCase() === cleanRoomName(name).toLowerCase()
+					: x.RoomId === id
+			)
+		: undefined
+	if (room.error && !mine)
 		return <ErrorState title="Couldn't load this room" error={room.error} onRetry={room.reload} />
-	const r = room.data ?? null
+	const r = room.data ?? mine ?? null
 	const isOwner = !!r && signedIn && (owned.data ?? []).some((x) => x.RoomId === r.RoomId)
-	if (r && isOwner) return <OwnerView initial={r} />
-	if (r && (r.Accessibility === 1 || r.Accessibility === 2)) {
+	// An owner sees the editor; `?view=public` shows them the page everyone else gets.
+	if (r && isOwner && !asPublic) return <OwnerView initial={r} />
+	if (r && (isOwner || r.Accessibility === 1 || r.Accessibility === 2)) {
+		const isStaff = session.status === 'signedIn' && session.roles.staff
 		return (
 			<PublicView
 				room={r}
 				staff={
-					session.status === 'signedIn' && session.roles.staff ? (
-						<StaffNotice href={`${hosts.admin}/rooms/${r.RoomId}`}>
-							Token gifts, featuring and deletion are on the staff site.
-						</StaffNotice>
+					isOwner ? (
+						<Card className="border-dashed">
+							<CardHeader>
+								<CardTitle className="text-sm">Your room</CardTitle>
+								<CardDescription>This is the page everyone else sees.</CardDescription>
+							</CardHeader>
+							<CardContent>
+								<Button asChild size="sm" variant="outline">
+									<Link href={roomHref(r.RoomId, r.Name)}>
+										<Pencil aria-hidden /> Edit room
+									</Link>
+								</Button>
+							</CardContent>
+						</Card>
+					) : isStaff ? (
+						<div className="grid gap-6">
+							<StaffNotice href={`${hosts.admin}/rooms/${r.RoomId}`}>
+								Token gifts, featuring and deletion are on the staff site.
+							</StaffNotice>
+							{/* A moderation rename: the rooms worker allows staff on any room. */}
+							<StaffRoomRename room={r} />
+						</div>
 					) : null
 				}
 			/>
@@ -411,12 +444,20 @@ function OwnerView({ initial }: { initial: Room }) {
 			<RoomHeader
 				room={room}
 				back={
-					<Link
-						href="/account/rooms"
-						className="inline-flex w-fit items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
-					>
-						<ArrowLeft className="size-4" aria-hidden /> My rooms
-					</Link>
+					<div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+						<Link
+							href="/account/rooms"
+							className="inline-flex w-fit items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
+						>
+							<ArrowLeft className="size-4" aria-hidden /> My rooms
+						</Link>
+						<Link
+							href={`${roomHref(room.RoomId, room.Name)}?view=public`}
+							className="inline-flex w-fit items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
+						>
+							<Eye className="size-4" aria-hidden /> View room page
+						</Link>
+					</div>
 				}
 			/>
 			<div className="grid gap-6 lg:grid-cols-[1fr_320px]">
@@ -805,6 +846,12 @@ function RoomNameForm({ room, onRoom }: { room: Room; onRoom: (room: Room) => vo
 			</CardContent>
 		</Card>
 	)
+}
+
+/** The rename card for staff on someone else's room. It keeps its own copy so its note outlives the save. */
+function StaffRoomRename({ room }: { room: Room }) {
+	const [current, setCurrent] = useState(room)
+	return <RoomNameForm room={current} onRoom={setCurrent} />
 }
 
 function SubroomBlock({
