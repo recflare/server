@@ -214,7 +214,7 @@ describe('account dashboard', () => {
 		expect(await screen.findByRole('alert')).toHaveTextContent('That name is taken.')
 	})
 
-	it('shows the staff site link only to developers, and hides benefits when off', () => {
+	it('shows the staff site link to staff, and hides benefits when off', () => {
 		mockFetch(() => ({ json: [] }))
 		const { unmount } = renderWith(<SiteApp />, {
 			path: '/account',
@@ -226,8 +226,14 @@ describe('account dashboard', () => {
 		)
 		expect(screen.queryByRole('link', { name: 'Claim benefits' })).not.toBeInTheDocument()
 		unmount()
-		// moderators can't use the staff site, so they get no link to it
-		renderWith(<SiteApp />, { path: '/account', session: signedIn(['moderator']) })
+		// moderators get into the staff site too, so they get the link
+		const { unmount: unmount2 } = renderWith(<SiteApp />, {
+			path: '/account',
+			session: signedIn(['moderator']),
+		})
+		expect(screen.getByRole('link', { name: 'Staff site' })).toBeInTheDocument()
+		unmount2()
+		renderWith(<SiteApp />, { path: '/account', session: signedIn([]) })
 		expect(screen.queryByRole('link', { name: 'Staff site' })).not.toBeInTheDocument()
 	})
 })

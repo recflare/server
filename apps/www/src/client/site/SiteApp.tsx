@@ -34,6 +34,15 @@ function StaffRedirect({ target }: { target: string }) {
 	useEffect(() => {
 		if (config && config.hosts.admin) window.location.replace(`${config.hosts.admin}${target}`)
 	}, [config, target])
+	if (config && !config.hosts.admin)
+		return (
+			<p className="py-24 text-center text-sm text-muted-foreground">
+				Couldn't reach the server to find the staff site.{' '}
+				<a href="/" className="underline">
+					Back to the home page
+				</a>
+			</p>
+		)
 	return <Loading label="Opening the staff site…" />
 }
 

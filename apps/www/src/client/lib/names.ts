@@ -44,6 +44,9 @@ export async function resolvePlayerId(accounts: string, input: string): Promise<
 }
 
 const cache = new Map<number, PlayerSummary>()
+const fetchedAt = new Map<number, number>()
+/** A cached name is looked up again after this long, so a rename shows up without a reload. */
+const NAME_TTL_MS = 60_000
 
 /** `GET {accounts}/account/bulk?id=…` (deduplicated positive ids, one request). */
 export async function bulkNames(accounts: string, ids: number[]): Promise<PlayerSummary[]> {
@@ -51,7 +54,11 @@ export async function bulkNames(accounts: string, ids: number[]): Promise<Player
 	if (uniq.length === 0) return []
 	const r = await call<PlayerSummary[]>(`${accounts}/account/bulk?id=${uniq.join(',')}`)
 	const list = Array.isArray(r) ? r : []
-	for (const p of list) if (typeof p.accountId === 'number') cache.set(p.accountId, p)
+	for (const p of list)
+		if (typeof p.accountId === 'number') {
+			cache.set(p.accountId, p)
+			fetchedAt.set(p.accountId, Date.now())
+		}
 	return list
 }
 
@@ -73,7 +80,7 @@ export function useNames(accounts: string, ids: Array<number | null | undefined>
 		const missing = key
 			.split(',')
 			.map(Number)
-			.filter((id) => !cache.has(id))
+			.filter((id) => !cache.has(id) || Date.now() - (fetchedAt.get(id) ?? 0) > NAME_TTL_MS)
 		if (missing.length === 0) return
 		let live = true
 		bulkNames(accounts, missing)

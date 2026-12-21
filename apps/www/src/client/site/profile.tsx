@@ -164,7 +164,7 @@ function Profile({ player: p }: { player: PlayerSummary }) {
 			</div>
 			{tab === 'photos' ? <ProfilePhotos accountId={p.accountId} /> : null}
 			{tab === 'rooms' ? <ProfileRooms accountId={p.accountId} /> : null}
-			{session.status === 'signedIn' && session.roles.developer ? (
+			{session.status === 'signedIn' && session.roles.staff ? (
 				<StaffNotice href={`${hosts.admin}/players/${p.accountId}?tab=moderation`}>
 					Gifts, account fixes and moderation history for @{p.username} are on the staff site.
 				</StaffNotice>

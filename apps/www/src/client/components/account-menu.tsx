@@ -62,7 +62,7 @@ function MenuItems({ staffSite }: { staffSite: boolean }) {
 				>
 					<UserRound /> Public profile
 				</DropdownMenuItem>
-				{roles.developer ? (
+				{roles.staff ? (
 					<DropdownMenuItem onSelect={() => go(staffSite ? '/' : `${hosts.admin}/`, !staffSite)}>
 						<Shield /> Staff dashboard {staffSite ? null : <ExternalLink className="ml-auto" />}
 					</DropdownMenuItem>
