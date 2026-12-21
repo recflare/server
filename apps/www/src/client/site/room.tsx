@@ -109,7 +109,7 @@ export function RoomPage({ id, name }: { id: number; name?: string }) {
 			<PublicView
 				room={r}
 				staff={
-					session.status === 'signedIn' && session.roles.developer ? (
+					session.status === 'signedIn' && session.roles.staff ? (
 						<StaffNotice href={`${hosts.admin}/rooms/${r.RoomId}`}>
 							Token gifts, featuring and deletion are on the staff site.
 						</StaffNotice>

@@ -416,7 +416,7 @@ export function AccountPage({
 							Creator
 						</p>
 						{creatorEntries.map(menuLink)}
-						{session.roles.developer ? (
+						{session.roles.staff ? (
 							<a href={`${config.hosts.admin}/`} className={itemClass(false)}>
 								<Shield aria-hidden /> Staff site
 							</a>

@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState } from 'react'
 
+import { DISCORD_INVITE, DOWNLOAD_URL, QUEST_DOWNLOAD_URL } from '../../links'
 import { call } from './api'
 
 import type { ReactNode } from 'react'
@@ -157,9 +158,9 @@ export function recflareGaps(c: SiteConfig, origin: string, staffHost: boolean):
 		},
 		links: {
 			...l,
-			discordInvite: l.discordInvite ?? 'https://join.recflare.net',
-			pcDownload: l.pcDownload ?? 'https://github.com/recflare/client/releases',
-			questDownload: l.questDownload ?? 'https://www.meta.com/s/28NxXQCJtP',
+			discordInvite: l.discordInvite ?? DISCORD_INVITE,
+			pcDownload: l.pcDownload ?? DOWNLOAD_URL,
+			questDownload: l.questDownload ?? QUEST_DOWNLOAD_URL,
 		},
 	}
 }
