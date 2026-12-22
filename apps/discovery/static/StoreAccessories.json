@@ -8,6 +8,14 @@
 		"displayMetadata": "{\"DisplayTitle\":\"Headwear\",\"numRows\":1,\"itemCount\":12,\"minItemsToShowSection\":1,\"horizontalScrollEnabled\":true}"
 	},
 	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Accessories_StoreAccessories",
+		"sectionType": 4,
+		"sectionSubType": "Items_Accessories",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "accessoriesitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Eyes, Ears & Neck\",\"numRows\":1,\"itemCount\":12,\"minItemsToShowSection\":1,\"horizontalScrollEnabled\":true}"
+	},
+	{
 		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Shoulder_StoreAccessories",
 		"sectionType": 4,
 		"sectionSubType": "Items_Shoulder",

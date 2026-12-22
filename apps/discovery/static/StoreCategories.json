@@ -48,6 +48,14 @@
 		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Headwear\",\r\n    \"categoryDepth\":1,\r\n    \"categoryCarouselType\": 7,\r\n    \"categoryUriNames\": \"HatsItems\",\r\n    \"itemCount\": 5\r\n}"
 	},
 	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Accessories",
+		"sectionType": 4,
+		"sectionSubType": "Items_Accessories",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "accessoriesitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Eyes, Ears & Neck\",\"categoryDepth\":1,\"categoryUriNames\":\"AccessoriesItems\",\"itemCount\":5}"
+	},
+	{
 		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Shoulder",
 		"sectionType": 4,
 		"sectionSubType": "Items_Shoulder",
