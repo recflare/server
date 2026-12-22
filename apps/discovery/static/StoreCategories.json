@@ -1,11 +1,11 @@
 [
 	{
-		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Headwear",
-		"sectionType": 4,
-		"sectionSubType": "Items_Headwear",
-		"source": "UnifiedAlgorithmicList",
-		"sourceMetadata": "headwearitems",
-		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Headwear\",\r\n    \"categoryDepth\":1,\r\n    \"categoryCarouselType\": 7,\r\n    \"categoryUriNames\": \"HatsItems\",\r\n    \"itemCount\": 5\r\n}"
+		"id": "StoreCategory_Clothing",
+		"sectionType": 13,
+		"sectionSubType": "StoreCategory_Clothing",
+		"source": "PageSource",
+		"sourceMetadata": "StoreAppearance",
+		"displayMetadata": "{\"DisplayTitle\":\"Clothing\",\"categoryDepth\":0,\"categoryUriNames\":\"Clothing\"}"
 	},
 	{
 		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Tops",
@@ -32,6 +32,30 @@
 		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Footwear\",\r\n    \"categoryDepth\":1,\r\n    \"categoryCarouselType\": 18,\r\n    \"categoryUriNames\": \"ShoesItems\",\r\n    \"itemCount\": 5\r\n}"
 	},
 	{
+		"id": "StoreCategory_Accessories",
+		"sectionType": 13,
+		"sectionSubType": "StoreCategory_Accessories",
+		"source": "PageSource",
+		"sourceMetadata": "StoreAccessories",
+		"displayMetadata": "{\"DisplayTitle\":\"Accessories\",\"categoryDepth\":0,\"categoryUriNames\":\"Accessories\"}"
+	},
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Headwear",
+		"sectionType": 4,
+		"sectionSubType": "Items_Headwear",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "headwearitems",
+		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Headwear\",\r\n    \"categoryDepth\":1,\r\n    \"categoryCarouselType\": 7,\r\n    \"categoryUriNames\": \"HatsItems\",\r\n    \"itemCount\": 5\r\n}"
+	},
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Shoulder",
+		"sectionType": 4,
+		"sectionSubType": "Items_Shoulder",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "shoulderitems",
+		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Shoulders & Back\",\r\n    \"categoryDepth\":1,\r\n    \"categoryCarouselType\": 22,\r\n    \"categoryUriNames\": \"ShoulderItems\",\r\n    \"itemCount\": 5\r\n}"
+	},
+	{
 		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Waist",
 		"sectionType": 4,
 		"sectionSubType": "Items_Waist",
@@ -48,12 +72,12 @@
 		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Hands\",\r\n    \"categoryDepth\":1,\r\n    \"categoryCarouselType\": 10,\r\n    \"categoryUriNames\": \"GlovesItems\",\r\n    \"itemCount\": 5\r\n}"
 	},
 	{
-		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Shoulder",
-		"sectionType": 4,
-		"sectionSubType": "Items_Shoulder",
-		"source": "UnifiedAlgorithmicList",
-		"sourceMetadata": "shoulderitems",
-		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Shoulders & Back\",\r\n    \"categoryDepth\":1,\r\n    \"categoryCarouselType\": 22,\r\n    \"categoryUriNames\": \"ShoulderItems\",\r\n    \"itemCount\": 5\r\n}"
+		"id": "StoreCategory_Styling",
+		"sectionType": 13,
+		"sectionSubType": "StoreCategory_Styling",
+		"source": "PageSource",
+		"sourceMetadata": "StoreStyling",
+		"displayMetadata": "{\"DisplayTitle\":\"Styling\",\"categoryDepth\":0,\"categoryUriNames\":\"Styling\"}"
 	},
 	{
 		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Hairstyles",
@@ -77,6 +101,6 @@
 		"sectionSubType": "Items_Roomie",
 		"source": "UnifiedAlgorithmicList",
 		"sourceMetadata": "roomieitems",
-		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Roomie\",\r\n    \"categoryDepth\":1,\r\n    \"categoryCarouselType\": 26,\r\n    \"categoryUriNames\": \"RoomieItems\",\r\n    \"itemCount\": 5\r\n}"
+		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Roomie\",\r\n    \"categoryDepth\":0,\r\n    \"categoryCarouselType\": 26,\r\n    \"categoryUriNames\": \"RoomieItems\",\r\n    \"itemCount\": 5\r\n}"
 	}
 ]

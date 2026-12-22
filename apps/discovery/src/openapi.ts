@@ -30,7 +30,8 @@ export const PAGE_SOURCE_PARAM: OpenAPIV3_1.ParameterObject = {
 	description: [
 		'The page source — `WatchHome`, `PlayHighlight`, `CommunityBoard`, `PlayMenuTabs`,',
 		'`PlayCategories`, `StoreCategories`, `StoreFeatured`, `StoreClothing`,',
-		'`StoreConsumables` at the time of writing. It names a file in `static/`',
+		'`StoreAppearance`, `StoreAccessories`, `StoreStyling`, `StoreConsumables` at the time of',
+		'writing. It names a file in `static/`',
 		'(`<type>.json`) and is matched exactly, case included, so the set is whatever is',
 		'published rather than anything this worker enumerates.',
 		'',
@@ -126,6 +127,12 @@ export const DiscoverySection = z.object({
  *   Anything else logs "Unhandled SectionType {0}, skipping";
  * - for 13 only, a `source` of exactly `CuratedList` or `PageSource`, with `sourceMetadata`
  *   carrying the argument — a curated-list id, or another page source to recurse into.
+ *
+ * `StoreCategories` nests by array order plus `categoryDepth` in `displayMetadata` (0 = top
+ * level): a row's parent is the nearest earlier row one level up, and its children show only
+ * while it or one of them is selected. A heading is an ordinary row and needs a feed like any
+ * other — ours are type 13 `PageSource` rows. Start at depth 0 and never step more than one
+ * level deeper than the previous row, or the 20260323 client's path builder throws.
  *
  * So a store section that renders nothing is worth checking against these before assuming
  * the feed behind it is empty.

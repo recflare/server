@@ -17,6 +17,9 @@ const PAGE_SOURCES = [
 	'StoreCategories',
 	'StoreFeatured',
 	'StoreClothing',
+	'StoreAppearance',
+	'StoreAccessories',
+	'StoreStyling',
 	'StoreConsumables',
 ]
 
@@ -99,6 +102,26 @@ describe('GET /sections/pagesource/:type', () => {
 				expect(field(section, 'sourceMetadata')).toBeTruthy()
 			}
 		}
+	})
+
+	// Nesting is array order plus `categoryDepth`: a row's parent is the nearest earlier row
+	// one level up. Starting below 0 or skipping a level makes the client's path builder
+	// throw, and its paths are built from `sourceMetadata`, so each must be distinct.
+	it('StoreCategories nests its rows under headings that open a page', async () => {
+		const sections = await pageSource('StoreCategories')
+		let previous = -1
+		for (const section of sections) {
+			const display = JSON.parse(field(section, 'displayMetadata') as string)
+			expect(display.categoryDepth).toBeGreaterThanOrEqual(0)
+			expect(display.categoryDepth).toBeLessThanOrEqual(previous + 1)
+			previous = display.categoryDepth
+			if (field(section, 'source') === 'PageSource') {
+				const page = await pageSource(field(section, 'sourceMetadata') as string)
+				expect(page.length).toBeGreaterThan(0)
+			}
+		}
+		const sources = sections.map((section) => field(section, 'sourceMetadata'))
+		expect(new Set(sources).size).toBe(sources.length)
 	})
 
 	// The asset manifest is case-sensitive and there is no index to fold case against, so

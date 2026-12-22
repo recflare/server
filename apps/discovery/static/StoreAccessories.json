@@ -1,0 +1,34 @@
+[
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Headwear_StoreAccessories",
+		"sectionType": 4,
+		"sectionSubType": "Items_Headwear",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "headwearitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Headwear\",\"numRows\":1,\"itemCount\":12,\"minItemsToShowSection\":1,\"horizontalScrollEnabled\":true}"
+	},
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Shoulder_StoreAccessories",
+		"sectionType": 4,
+		"sectionSubType": "Items_Shoulder",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "shoulderitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Shoulders & Back\",\"numRows\":1,\"itemCount\":12,\"minItemsToShowSection\":1,\"horizontalScrollEnabled\":true}"
+	},
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Waist_StoreAccessories",
+		"sectionType": 4,
+		"sectionSubType": "Items_Waist",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "waistitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Waist\",\"numRows\":1,\"itemCount\":12,\"minItemsToShowSection\":1,\"horizontalScrollEnabled\":true}"
+	},
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Hands_StoreAccessories",
+		"sectionType": 4,
+		"sectionSubType": "Items_Hands",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "handsitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Hands\",\"numRows\":1,\"itemCount\":12,\"minItemsToShowSection\":1,\"horizontalScrollEnabled\":true}"
+	}
+]

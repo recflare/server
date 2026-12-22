@@ -1,0 +1,26 @@
+[
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Tops_StoreAppearance",
+		"sectionType": 4,
+		"sectionSubType": "Items_Tops",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "topsitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Tops\",\"numRows\":1,\"itemCount\":12,\"minItemsToShowSection\":1,\"horizontalScrollEnabled\":true}"
+	},
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Bottoms_StoreAppearance",
+		"sectionType": 4,
+		"sectionSubType": "Items_Bottoms",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "bottomsitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Bottoms\",\"numRows\":1,\"itemCount\":12,\"minItemsToShowSection\":1,\"horizontalScrollEnabled\":true}"
+	},
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Footwear_StoreAppearance",
+		"sectionType": 4,
+		"sectionSubType": "Items_Footwear",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "footwearitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Footwear\",\"numRows\":1,\"itemCount\":12,\"minItemsToShowSection\":1,\"horizontalScrollEnabled\":true}"
+	}
+]
