@@ -218,6 +218,18 @@ beforeAll(async () => {
 	await seedCustomItem(CUSTOM_ITEM_EXCLUDED.free, 'Free Shirt', 101, { price: 0 })
 	await seedCustomItem(CUSTOM_ITEM_EXCLUDED.playerMade, 'Player Shirt', 101, { creator: 5 })
 	await seedCustomItem(CUSTOM_ITEM_EXCLUDED.roomie, "Roomie's Cape", 501)
+	// Players' items the Community row must leave out: a custom shirt, a room badge, a draft and
+	// an unpriced one. (`playerMade`, above, is what it should serve.)
+	for (const [i, [name, slot, over]] of (
+		[
+			['Player Tee', 105, {}],
+			['Player Badge', 1000, {}],
+			['Player Draft', 0, { accessibility: 0 }],
+			['Player Freebie', 0, { price: 0 }],
+		] as const
+	).entries()) {
+		await seedCustomItem(customItemId(900 + i), name, slot, { creator: 5, ...over })
+	}
 
 	// Creation order and publish order are deliberately near-REVERSES of each other, so the
 	// `new` row and the `recentlyupdated` row can't both be passing on the same ordering.
@@ -997,6 +1009,17 @@ it('filters the GENERIC store category rows by OutfitType', async () => {
 	// The Roomie's slots, which no other row offers, have a row of their own.
 	expect(await names('roomieitems')).toEqual(["Roomie's Cape"])
 	expect(await names('HeadwearItems')).toEqual(['Top Hat'])
+	// Players' studio items, and none of the Coach's.
+	expect(await names('communityitems')).toEqual(['Player Shirt'])
+	// Its filter must match the partial index term for term, or every draw reads the table.
+	const plan = await env.DB.prepare(
+		`EXPLAIN QUERY PLAN SELECT custom_avatar_item_id FROM custom_avatar_item
+		 WHERE creator_account_id <> 1 AND accessibility <> 0 AND price > 0
+		 AND outfit_type <> 105 AND outfit_type <> 1000 ORDER BY RANDOM() LIMIT ?1`
+	)
+		.bind(GENERIC_ROW_SIZE)
+		.all<{ detail: string }>()
+	expect(plan.results.map((r) => r.detail).join('\n')).toContain('idx_custom_avatar_item_community')
 
 	// Tops are shirts AND team jerseys, still under the row size and still without the draft,
 	// free and player-made shirts.

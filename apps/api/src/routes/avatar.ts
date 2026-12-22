@@ -959,6 +959,8 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				'substring; `%` and `_` in it are literal.',
 				'`outfitTypes` may repeat and acts as a whitelist; sending none means no filter',
 				'rather than no results, since the client sends every type it can render.',
+				'With a `searchQuery`, asking for 101 (`Shirt`) also matches 105 (`CustomShirt`), so the',
+				'storefront’s search box finds player-made shirts.',
 				'`minPrice`/`maxPrice` bound the price, inclusive.',
 				'`skip`/`take` page the results, `take` capped at 200.',
 				'`includeCoachItems` says whether the Coach’s stock content (account 1) is included:',

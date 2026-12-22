@@ -110,5 +110,13 @@
 		"source": "UnifiedAlgorithmicList",
 		"sourceMetadata": "roomieitems",
 		"displayMetadata": "{\r\n    \"DisplayTitle\":\"Roomie\",\r\n    \"categoryDepth\":0,\r\n    \"categoryCarouselType\": 26,\r\n    \"categoryUriNames\": \"RoomieItems\",\r\n    \"itemCount\": 5\r\n}"
+	},
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Community",
+		"sectionType": 4,
+		"sectionSubType": "Items_Community",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "communityitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Community\",\"categoryDepth\":0,\"categoryUriNames\":\"CommunityItems\",\"itemCount\":5}"
 	}
 ]

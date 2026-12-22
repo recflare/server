@@ -469,15 +469,34 @@ const CUSTOM_ITEM_ROW_OUTFIT_TYPES: Record<string, number[]> = {
 		.map(([, slot]) => slot),
 }
 
+/** The one GENERIC row of PLAYER-made stock: the store's Community category. */
+const COMMUNITY_ITEMS_ROW = 'communityitems'
+
+/**
+ * What {@link COMMUNITY_ITEMS_ROW} draws from: items built in the studio by anyone but the
+ * Coach (1), in any slot — but not custom shirts (105), which have a store tab of their own,
+ * nor room badges (1000), which are not worn. Published and priced, like every other row.
+ *
+ * All LITERALS, matching the partial `idx_custom_avatar_item_community` (api migrations/0043)
+ * term for term: bound or rephrased, SQLite stops using it and reads every record.
+ */
+const COMMUNITY_ITEMS_WHERE = [
+	'creator_account_id <> 1',
+	'accessibility <> 0',
+	'price > 0',
+	'outfit_type <> 105',
+	'outfit_type <> 1000',
+]
+
 /**
  * A random handful of custom avatar item GUIDs for one store row, read live from the
  * `custom_avatar_item` table (owned by the `api` worker, on this same `recflare` database).
  * Random for the reason {@link randomCatalogIds} is: nothing here ranks store items yet.
  *
  * Only what the store can actually SELL: first-party items (the Coach's — a player's own shirt
- * is not stock), published (`Accessibility` 0 is a draft, which the bag refuses), and priced. A
- * price of 0 would sell the item for nothing, so an unpriced item stays out of the store rather
- * than turning up free.
+ * is not stock; {@link COMMUNITY_ITEMS_ROW} is the exception), published (`Accessibility` 0 is
+ * a draft, which the bag refuses), and priced. A price of 0 would sell the item for nothing, so
+ * an unpriced item stays out of the store rather than turning up free.
  *
  * Empty when the table was never loaded (`just cai-load`), for the reason an empty catalog
  * draw is: a fallback would hide that behind a row that looks fine.
@@ -490,17 +509,18 @@ async function randomCustomAvatarItemIds(c: Context<App>, key: string): Promise<
 	// Answered from the partial `idx_custom_avatar_item_store` (api migrations/0038) without
 	// loading a record. `accessibility <> 0` and `price > 0` must stay LITERALS, as written:
 	// bound or rephrased, SQLite stops matching the index and walks every Coach item again.
-	const where = [
-		`creator_account_id = ${bind(COACH_ACCOUNT_ID)}`,
-		'accessibility <> 0',
-		'price > 0',
-	]
-	const slots = CUSTOM_ITEM_ROW_OUTFIT_TYPES[key]
-	where.push(
-		slots === undefined
-			? `outfit_type < ${bind(ROOMIE_OUTFIT_TYPE_BASE)}`
-			: `outfit_type IN (${slots.map((t) => bind(t)).join(', ')})`
-	)
+	const where: string[] = []
+	if (key === COMMUNITY_ITEMS_ROW) {
+		where.push(...COMMUNITY_ITEMS_WHERE)
+	} else {
+		where.push(`creator_account_id = ${bind(COACH_ACCOUNT_ID)}`, 'accessibility <> 0', 'price > 0')
+		const slots = CUSTOM_ITEM_ROW_OUTFIT_TYPES[key]
+		where.push(
+			slots === undefined
+				? `outfit_type < ${bind(ROOMIE_OUTFIT_TYPE_BASE)}`
+				: `outfit_type IN (${slots.map((t) => bind(t)).join(', ')})`
+		)
+	}
 
 	const { results } = await c.env.DB.prepare(
 		`SELECT custom_avatar_item_id FROM custom_avatar_item WHERE ${where.join(' AND ')}
@@ -512,9 +532,9 @@ async function randomCustomAvatarItemIds(c: Context<App>, key: string): Promise<
 }
 
 /**
- * A GENERIC row's entities: first-party custom avatar items under the `1.` CustomAvatarItem
- * prefix that a Generic row's composite ids require. The store's `UnifiedAlgorithmicList`
- * sections are what ask for these, by slug.
+ * A GENERIC row's entities: custom avatar items (first-party, or players' in the Community row)
+ * under the `1.` CustomAvatarItem prefix that a Generic row's composite ids require. The store's
+ * `UnifiedAlgorithmicList` sections are what ask for these, by slug.
  *
  * Every entity is a custom avatar item today, but the row is one that CAN mix sorts — a
  * `0.<catalog_id>` purchasable item beside a `1.<guid>` — so the prefix goes on each id rather
@@ -940,7 +960,9 @@ const app = new Hono<App>()
 				'`topsitems` shirts and team jerseys, `handsitems` wrists, `hairitems` hair,',
 				'`facialhairitems` beards, `waistitems` waist, `accessoriesitems` ears/eyes/neck,',
 				'`footwearitems` feet, `bottomsitems` legs, `shoulderitems` shoulders, `roomieitems`',
-				'every Roomie slot (500–512). Any other slug draws every slot but the Roomie’s.',
+				'every Roomie slot (500–512). `communityitems` draws the players’ studio-built items',
+				'instead of the Coach’s, in any slot, without custom shirts (105) or room badges (1000).',
+				'Any other slug draws every slot but the Roomie’s.',
 				'`?type=4` (PurchasableItems) serves the `catalog` table instead, with BARE',
 				'`catalog_id`s: a typed row’s `Type` already says what its ids are, so only a Generic',
 				'row needs the prefix. There the SLUG picks what is drawn: `skinsitems` returns',

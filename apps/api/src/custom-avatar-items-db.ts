@@ -59,6 +59,9 @@ export const SCHEMA_DDL: string[] = [
 	// The token store's listings (search, hot, featured) in the order they page, partial over
 	// `accessibility <> 0` and TOKEN_PURCHASABLE — both literals in those queries (migrations/0039).
 	`CREATE INDEX IF NOT EXISTS idx_custom_avatar_item_token_store ON custom_avatar_item (created_at DESC, custom_avatar_item_id, outfit_type) WHERE accessibility <> 0 AND json_extract(data, '$.PurchaseCurrencyType') = 2`,
+	// The store's Community row, the same draw over the players' studio items: partial over its
+	// whole filter, literals there too (migrations/0043).
+	`CREATE INDEX IF NOT EXISTS idx_custom_avatar_item_community ON custom_avatar_item (creator_account_id, outfit_type, custom_avatar_item_id) WHERE creator_account_id <> 1 AND accessibility <> 0 AND price > 0 AND outfit_type <> 105 AND outfit_type <> 1000`,
 ]
 
 /**
@@ -171,6 +174,9 @@ export const TOKEN_PURCHASABLE = `json_extract(data, '$.PurchaseCurrencyType') =
  * `outfitTypes=105`; the outfit type is the filter, and the two are never cross-mapped.
  */
 export const OUTFIT_TYPE_CUSTOM_SHIRT = 105
+
+/** `OutfitType.Shirt` — the slot of a first-party shirt; see {@link OUTFIT_TYPE_CUSTOM_SHIRT}. */
+export const OUTFIT_TYPE_SHIRT = 101
 
 /**
  * The most tokens a PLAYER-MADE item may sell for, inclusive. Enforced on the create and
@@ -519,6 +525,11 @@ export const SEARCH_MAX_TAKE = 200
  * how an empty IN () clause reads in SQL: the client sends every type it can render, so treating
  * an absent parameter as "match nothing" would empty the store.
  *
+ * A TEXT search that asks for shirts (101) finds custom shirts (105) too. The storefront's search
+ * box sends its dozen first-party slots, never 105, so without this no player-made item could be
+ * found from it. Only with a `searchQuery`: the same slots with no text are the storefront's
+ * browse shelf, which newest-first would fill with player shirts.
+ *
  * `includeCoachItems` WIDENS, as it is named: `false` drops the Coach's items and leaves the
  * players', `true` (and absent) serves both. It was once read as a toggle between two sides —
  * `true` the Coach's alone — and the client's `outfitTypes=105&includeCoachItems=True` search
@@ -562,7 +573,14 @@ export async function searchCustomAvatarItems(
 		)
 	}
 
-	const outfitTypes = search.outfitTypes ?? []
+	const outfitTypes = [...(search.outfitTypes ?? [])]
+	if (
+		needle !== '' &&
+		outfitTypes.includes(OUTFIT_TYPE_SHIRT) &&
+		!outfitTypes.includes(OUTFIT_TYPE_CUSTOM_SHIRT)
+	) {
+		outfitTypes.push(OUTFIT_TYPE_CUSTOM_SHIRT)
+	}
 	if (outfitTypes.length > 0) {
 		where.push(`outfit_type IN (${outfitTypes.map((t) => bind(t)).join(', ')})`)
 	}

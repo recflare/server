@@ -1874,6 +1874,20 @@ describe('public endpoints', () => {
 		// "skeleton" is not a substring of "skeletal": only the shirt.
 		expect((await search('?searchQuery=skeleton')).map((i) => i.Name)).toEqual(['Skeleton Tee'])
 
+		// The storefront's search box sends its first-party slots and never 105, yet must find
+		// player-made shirts beside the Coach's items: with text, asking for shirts (101) finds
+		// custom shirts too. "skelet" matches both. A slot list without shirts stays as asked.
+		const slots = '&outfitTypes=100&outfitTypes=101&includeCoachItems=True'
+		expect((await search(`?searchQuery=skelet${slots}`)).map((i) => i.Name).sort()).toEqual([
+			'Skeletal Wings',
+			'Skeleton Tee',
+		])
+		expect(
+			(await search('?searchQuery=skelet&outfitTypes=100&includeCoachItems=True')).map(
+				(i) => i.Name
+			)
+		).toEqual(['Skeletal Wings'])
+
 		// The user-generated-content tab's query does not see it: wrong side of the catalog and
 		// wrong slot both.
 		expect(
