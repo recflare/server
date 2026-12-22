@@ -65,7 +65,10 @@ servers after its rollout ends.
 - `20230414` — default, official. Manifest `7859140924515540835` (2023).
 - `20250718` — beta, official (the `20250718.01` client). Manifest `1151455856673601091`;
   reaches this server via the [patch-2025](https://github.com/recflare/patch-2025) patch.
-- `20260323` (`20260323.14`), `20250424` (`20250424.01`), `20231207`, `20230616` — alpha.
+- `20260323` — official (the `20260323.14` client), under staged rollout by default.
+  Manifest `8867414017562658247`; reaches this server via the
+  [patch-2026](https://github.com/recflare/patch-2026) patch.
+- `20250424` (`20250424.01`), `20231207`, `20230616` — alpha.
 
 A client reports `YYYYMMDD[.NN]`; the `.NN` is a same-day point release of the same build
 and decides nothing. `gameBuild` strips it, the lists above hold bare dates, every gate

@@ -53,6 +53,7 @@ services but would require small code changes.
 - **For 2023:** A Photon Cloud Realtime and Voice account OR a custom Photon server (Luxon, OpenPhoton)
 - **For 2025:** A Photon Cloud Realtime account AND a Tachyon server, which is a custom fork of Dissonance voice that Rec Room developed. See https://discord.com/channels/1524485206550118460/1544055485336915979
   If you don't provide a Tachyon server address during deployment, your server will still work but without voice.
+- **For 2026:** A Tachyon server is required (`RECFLARE_TACHYON_HOST_PORT` in `.env`).
 
 Cloudflare's free plan is good enough for testing (100k worker requests/day) but the
 Rec Room client is very chatty. Frequent testing may exhaust that quota. The $5/month

@@ -64,6 +64,9 @@ export function gameBuild(version: string | null | undefined): string | null {
  * - `20250718` (the `20250718.01` client, manifest `1151455856673601091`, reached through
  *   the `patch-2025` patch) is BETA — supported, and the build the "newer than `20230414`"
  *   gates in `econ`/`api`/`rooms` are written and tested against.
+ * - `20260323` (the `20260323.14` client, manifest `8867414017562658247`, reached through
+ *   the `patch-2026` patch) is OFFICIAL — supported, with endpoints and response shapes of
+ *   its own, and under staged rollout by default (see {@link ROLLOUT_GAME_VERSIONS}).
  * - The rest are ALPHA: waved past the version check, but nothing else in the stack
  *   targets them, so they can still hit protocol differences this check would otherwise
  *   have caught. Expect breakage rather than treating a bug there as a regression.
@@ -78,7 +81,7 @@ export const SUPPORTED_GAME_VERSIONS: string[] = [
 	'20230616', // alpha
 	'20231207', // alpha
 	'20250424', // alpha (20250424.01)
-	'20260323', // alpha (20260323.14), under staged rollout — see ROLLOUT_GAME_VERSIONS
+	'20260323', // official (20260323.14), under staged rollout — see ROLLOUT_GAME_VERSIONS
 ]
 
 /**

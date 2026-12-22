@@ -2,7 +2,7 @@
 
 <img width="1063" height="409" alt="image" src="https://github.com/user-attachments/assets/521d5b11-fb93-4900-9158-71d51d2343ae" />
 
-![badge](https://github.com/djdevin/recflare/actions/workflows/test.yml/badge.svg?branch=main)
+![badge](https://github.com/recflare/server/actions/workflows/test.yml/badge.svg?branch=main)
 
 RecFlare is a scalable implementation of RecNet — the Rec Room backend — built on
 Cloudflare Workers. It implements the network services the Rec Room client talks
@@ -36,26 +36,27 @@ resulting in bugs getting fixed faster. I hope.
 
 ## Game client
 
-See [RecFlare Client](https://github.com/djdevin/recflare-client) for the official RecFlare build.
+See [RecFlare Client](https://github.com/recflare/client) for the official RecFlare build,
+which downloads the game and patches it for you.
 
 These game builds are supported:
 
-| Build      | Client version | Manifest              | Support                                                                                 |
-| ---------- | -------------- | --------------------- | --------------------------------------------------------------------------------------- |
-| `20230414` | `20230414`     | `7859140924515540835` | **Default**, official — the 2023 build the rest of the stack targets                    |
-| `20250718` | `20250718.01`  | `1151455856673601091` | **Beta**, official — use the [patch-2025](https://github.com/recflare/patch-2025) patch |
-| `20260323` | `20260323.14`  |                       | Alpha                                                                                   |
-| `20250424` | `20250424.01`  |                       | Alpha                                                                                   |
-| `20231207` | `20231207`     |                       | Alpha                                                                                   |
-| `20230616` | `20230616`     |                       | Alpha                                                                                   |
+| Build      | Client version | Manifest              | Support                                                                                          |
+| ---------- | -------------- | --------------------- | ------------------------------------------------------------------------------------------------ |
+| `20230414` | `20230414`     | `7859140924515540835` | **Default**, official — the 2023 build the rest of the stack targets                             |
+| `20250718` | `20250718.01`  | `1151455856673601091` | **Beta**, official — use the [patch-2025](https://github.com/recflare/patch-2025) patch          |
+| `20260323` | `20260323.14`  | `8867414017562658247` | Official, in staged rollout — use the [patch-2026](https://github.com/recflare/patch-2026) patch |
+| `20250424` | `20250424.01`  |                       | Alpha                                                                                            |
+| `20231207` | `20231207`     |                       | Alpha                                                                                            |
+| `20230616` | `20230616`     |                       | Alpha                                                                                            |
 
 A build is the `YYYYMMDD` date of the client version; the `.NN` after it is a same-day
 point release and is ignored everywhere, so `20250718.01`, `20250718.2` and `20250718`
 are all the beta build and share game sessions.
 
-Alpha builds get past the version check and largely work, but nothing else in the
-stack targets them, so expect protocol differences. Other client or game versions
-may expect different endpoints and response shapes and are not supported.
+Alpha builds get past the version check and largely work, but expect protocol
+differences: nothing else in the stack targets them. Any other client version may expect
+different endpoints and response shapes and is not supported.
 
 The table is the default. An operator narrows it with `RECFLARE_SUPPORTED_GAME_VERSIONS`
 in `.env` (a build left out is told to update and refused a sign-in, which is how players
@@ -65,7 +66,11 @@ everyone (`RECFLARE_TACHYON_ROLLOUT_GAME_VERSIONS` keeps a build on the rollout 
 servers past that). See `.env.example`.
 
 Generally speaking any client that effectively rewrites the nameserver with the
-right mods (see [RecNet Plugin](https://github.com/djdevin/recnet-plugin), [2025 patch](https://github.com/recflare/patch-2025)) can be used with this server.
+right mods can be used with this server:
+
+- 2023: [RecNet Plugin](https://github.com/recflare/patch) (PC), [RecFlare Quest](https://github.com/recflare/quest) (Quest)
+- 2025: [patch-2025](https://github.com/recflare/patch-2025)
+- 2026: [patch-2026](https://github.com/recflare/patch-2026)
 
 ## Services
 
@@ -79,9 +84,8 @@ Want to run it yourself? See [DEPLOYING.md](DEPLOYING.md)
 
 ### What year is this for?
 
-Most 2023 and 2025 clients. A few older builds work at
-alpha quality — see the table in the "Game client" section above. Other clients may not
-work.
+2023, 2025 and 2026. Only specific builds of each are supported, at varying quality — see
+the table in the "Game client" section above. Other clients may not work.
 
 See the "Game client" section above for instructions on how to modify a client to connect to this server.
 
@@ -89,7 +93,7 @@ See the "Game client" section above for instructions on how to modify a client t
 
 It's not currently supported. But theoretically, you could.
 
-See "Run the development microservices" above. It may be possible later as Wrangler will mock remote services. YMMV for now.
+See "Run the development microservices" in [DEPLOYING.md](DEPLOYING.md). It may be possible later as Wrangler will mock remote services. YMMV for now.
 
 ### Can I use this to make my own server?
 
