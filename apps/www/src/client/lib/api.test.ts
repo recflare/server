@@ -25,6 +25,12 @@ describe('errorMessage', () => {
 		).toBe('bad password')
 		expect(errorMessage(400, { error: 'invalid_grant' }, o)).toBe('invalid_grant')
 	})
+	it("reads the PascalCase Error of api's custom-item envelope", () => {
+		expect(
+			errorMessage(403, { Value: null, Success: false, Error: 'Selling needs Rec Room Plus.' }, o)
+		).toBe('Selling needs Rec Room Plus.')
+		expect(errorMessage(400, { Success: false, Error: null }, o)).toBe('Request failed (400).')
+	})
 	it('falls back to the status', () => {
 		expect(errorMessage(500, {}, o)).toBe('Request failed (500).')
 	})

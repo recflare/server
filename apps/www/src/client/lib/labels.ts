@@ -93,14 +93,13 @@ export const PHOTO_REPORT_CATEGORIES: Array<[number, string]> = [
 	[0, 'Something else'],
 ]
 
-/** The Studio extras staff grant per account; Studio itself and screenshare are everyone's. */
+/** The Avatar Studio parts staff grant per account, keyed as `/api/studio-access` reports them. */
 export const STUDIO_PERMISSIONS: Array<[key: StudioPermission, label: string, hint: string]> = [
-	['avatars', 'Avatar Studio', 'avatar items'],
-	['badges', 'Badges', 'room badges'],
-	['roomie', 'Roomie', 'roomie items'],
-	['consumables', 'Consumables', 'consumables'],
+	['avatar-items', 'Avatar items', 'avatar items'],
+	['avatar-costumes', 'Costumes', 'costumes'],
+	['avatar-badges', 'Badges', 'room badges'],
+	['avatar-consumables', 'Consumables', 'consumables'],
 ]
 
-export type StudioPermission = 'avatars' | 'badges' | 'roomie' | 'consumables'
-
-export type StudioPermissions = Record<StudioPermission, boolean>
+export type StudioPermission =
+	'avatar-items' | 'avatar-costumes' | 'avatar-badges' | 'avatar-consumables'

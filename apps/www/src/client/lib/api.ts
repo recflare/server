@@ -70,7 +70,9 @@ export function errorMessage(
 ): string {
 	if (status === 401 && opts.authed) return SESSION_EXPIRED
 	if (status === 400 && opts.emptyBody && opts.emptyBadRequest) return opts.emptyBadRequest
-	const error = typeof body.error === 'string' && body.error !== '' ? body.error : null
+	// `api`'s custom-item routes answer in the game's PascalCase `{ Success, Error }` envelope.
+	const error =
+		[body.error, body.Error].find((v): v is string => typeof v === 'string' && v !== '') ?? null
 	const description =
 		typeof body.error_description === 'string' && body.error_description !== ''
 			? body.error_description

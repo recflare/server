@@ -9,65 +9,6 @@ import { StudioAccessListPage } from './studio-access'
 
 import type { Recorded } from '@/test/utils'
 
-/** Every account has Studio and screenshare; the list is only the extras. */
-
-const none = {
-	avatars: false,
-	badges: false,
-	roomie: false,
-	consumables: false,
-}
-
-function api(extras = { ...none, badges: true }) {
-	return mockFetch(({ url, method }) => {
-		if (url === '/api/studio-access') return { json: { granted: true, extras } }
-		if (url === '/api/staff/studio-access' && method === 'GET')
-			return {
-				json: {
-					accounts: [
-						{
-							accountId: 3,
-							username: 'bob',
-							displayName: 'Bob',
-							isDeveloper: false,
-							permissions: { ...none, roomie: true },
-						},
-					],
-					restricted: [
-						{
-							accountId: 9,
-							username: 'zed',
-							displayName: 'Zed',
-							studio: false,
-							screenshare: true,
-						},
-					],
-				},
-			}
-		if (url === '/api/staff/studio-access/3' && method === 'GET')
-			return {
-				json: {
-					accountId: 3,
-					username: 'bob',
-					granted: true,
-					isDeveloper: false,
-					permissions: { ...none, screenshare: true },
-				},
-			}
-		if (url.startsWith('/api/staff/studio-access/3/') && method === 'PUT') return { json: {} }
-		if (url === '/api/staff/studio-access' && method === 'POST')
-			return {
-				json: {
-					accountId: 4,
-					username: 'amy',
-					permissions: [],
-					alreadyGranted: false,
-				},
-			}
-		return undefined
-	})
-}
-
 const sent = (calls: Recorded[], url: string, method: string) =>
 	calls.filter((c) => c.url === url && c.method === method)
 
@@ -163,29 +104,54 @@ describe('staff Studio access list', () => {
 })
 
 describe('www Studio access page', () => {
-	it('shows Studio and screenshare on, with the account’s extras', async () => {
-		api()
-		renderWith(<StudioAccessPage />, { session: signedIn() })
-		expect(await screen.findByText('Studio on')).toBeInTheDocument()
-		expect(screen.getByText('Upload room badges')).toBeInTheDocument()
-		expect(screen.queryByText(/can't upload/i)).toBeNull()
-	})
+	/** `/api/studio-access` as the www worker answers it: flat, one boolean per kind. */
+	const mine = (on: Record<string, boolean> = {}) =>
+		mockFetch(({ url }) =>
+			url === '/api/studio-access'
+				? {
+						json: {
+							'avatar-items': false,
+							'avatar-costumes': false,
+							'avatar-badges': false,
+							'avatar-consumables': false,
+							granted: false,
+							avatar: false,
+							screenshare: false,
+							...on,
+						},
+					}
+				: undefined
+		)
 
-	it('says when there are no extras', async () => {
-		api(none)
+	it('shows Studio on with the parts the account has', async () => {
+		mine({ granted: true, avatar: true, 'avatar-badges': true })
 		renderWith(<StudioAccessPage />, { session: signedIn() })
 		expect(await screen.findByText('Studio on')).toBeInTheDocument()
-		// only what the account has: Rooms and Screenshare, no locked extras
 		expect(screen.getByText('Rooms')).toBeInTheDocument()
-		expect(screen.getByText('Screenshare')).toBeInTheDocument()
+		expect(screen.getByText('Upload room badges')).toBeInTheDocument()
+		// nothing locked: parts the account lacks aren't listed
 		expect(screen.queryByText('Avatar items')).not.toBeInTheDocument()
 	})
 
-	it('says when staff turned Studio off', async () => {
-		mockFetch(({ url }) =>
-			url === '/api/studio-access' ? { json: { granted: false, extras: none } } : undefined
-		)
+	it('shows screenshare only to an account staff added to it', async () => {
+		mine({ granted: true })
+		const first = renderWith(<StudioAccessPage />, { session: signedIn() })
+		expect(await screen.findByText('Studio on')).toBeInTheDocument()
+		expect(screen.queryByText('Screenshare')).not.toBeInTheDocument()
+		first.unmount()
+
+		mine({ granted: true, screenshare: true })
+		renderWith(<StudioAccessPage />, { session: signedIn() })
+		expect(await screen.findByText('Screenshare')).toBeInTheDocument()
+	})
+
+	it('says when the account has no Studio access, and still shows its screenshare', async () => {
+		mine({ screenshare: true, 'avatar-items': true })
 		renderWith(<StudioAccessPage />, { session: signedIn() })
 		expect(await screen.findByText('Studio turned off')).toBeInTheDocument()
+		expect(screen.getByText('Screenshare')).toBeInTheDocument()
+		// an Avatar Studio part does nothing without Studio itself
+		expect(screen.queryByText('Rooms')).not.toBeInTheDocument()
+		expect(screen.queryByText('Avatar items')).not.toBeInTheDocument()
 	})
 })

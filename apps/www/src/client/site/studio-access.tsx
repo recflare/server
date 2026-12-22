@@ -1,4 +1,4 @@
-import { BadgeCheck, Bot, Check, Cookie, DoorOpen, MonitorPlay, Shirt } from 'lucide-react'
+import { BadgeCheck, Check, Cookie, DoorOpen, Drama, MonitorPlay, Shirt } from 'lucide-react'
 import { useEffect } from 'react'
 
 import { ErrorState } from '@/components/app/feedback'
@@ -16,7 +16,7 @@ import { navigate } from '@/lib/router'
 import { useSession } from '@/lib/session'
 
 import type { LucideIcon } from 'lucide-react'
-import type { StudioPermission, StudioPermissions } from '@/lib/labels'
+import type { StudioPermission } from '@/lib/labels'
 
 /** The "your access" card, also shown on the staff site's Studio access page. */
 export function StudioAccessCard() {
@@ -48,53 +48,58 @@ function StateSkeleton() {
 	)
 }
 
+/** What `/api/studio-access` answers: Studio itself, screen sharing, and each Avatar Studio part. */
+type StudioAccess = Partial<Record<'granted' | 'screenshare' | StudioPermission, boolean>>
+
 function AccessState({ username }: { username: string }) {
 	const res = useResource(
-		(signal) =>
-			call<{ granted?: boolean; extras?: Partial<StudioPermissions> }>('/api/studio-access', {
-				auth: true,
-				signal,
-			}),
+		(signal) => call<StudioAccess>('/api/studio-access', { auth: true, signal }),
 		[]
 	)
 	if (res.loading) return <StateSkeleton />
 	if (res.error)
 		return <ErrorState title="Couldn't check your access" error={res.error} onRetry={res.reload} />
-	if (!res.data?.granted) {
-		return (
-			<div className="grid justify-items-start gap-2 text-sm">
-				<StatusBadge tone="warning">Studio turned off</StatusBadge>
-				<p>
-					Studio is turned off for <strong>@{username}</strong>. Ask a staff member if you think
-					that's a mistake.
-				</p>
-			</div>
-		)
-	}
-	const extras = res.data.extras ?? {}
+	const access = res.data ?? {}
+	const studio = access.granted === true
 	// only what this account can do: nothing locked, nothing to explain
 	const tiles: Array<{ label: string; hint: string; on: boolean; icon: LucideIcon }> = [
-		{ label: 'Rooms', hint: 'Build and upload rooms', on: true, icon: DoorOpen },
-		{ label: 'Screenshare', hint: 'Video players in rooms', on: true, icon: MonitorPlay },
+		{ label: 'Rooms', hint: 'Build and upload rooms', on: studio, icon: DoorOpen },
+		// its own list: off until staff add the account, with or without Studio
+		{
+			label: 'Screenshare',
+			hint: 'Video players in rooms',
+			on: access.screenshare === true,
+			icon: MonitorPlay,
+		},
 		...STUDIO_PERMISSIONS.map(([k, label, hint]) => ({
 			label,
 			hint: `Upload ${hint}`,
-			on: extras[k] === true,
+			// an Avatar Studio part needs Studio upload access too
+			on: studio && access[k] === true,
 			icon: EXTRA_ICONS[k],
 		})),
-	]
+	].filter((t) => t.on)
 	return (
 		<div className="grid gap-5">
-			<div className="flex flex-wrap items-center gap-3 text-sm">
-				<StatusBadge tone="success">Studio on</StatusBadge>
-				<span>
-					<strong>@{username}</strong>
-				</span>
-			</div>
-			<ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-				{tiles
-					.filter((t) => t.on)
-					.map((t) => (
+			{studio ? (
+				<div className="flex flex-wrap items-center gap-3 text-sm">
+					<StatusBadge tone="success">Studio on</StatusBadge>
+					<span>
+						<strong>@{username}</strong>
+					</span>
+				</div>
+			) : (
+				<div className="grid justify-items-start gap-2 text-sm">
+					<StatusBadge tone="warning">Studio turned off</StatusBadge>
+					<p>
+						Studio is turned off for <strong>@{username}</strong>. Ask a staff member if you think
+						that's a mistake.
+					</p>
+				</div>
+			)}
+			{tiles.length ? (
+				<ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+					{tiles.map((t) => (
 						<li
 							key={t.label}
 							className="flex items-center gap-4 rounded-2xl bg-primary/10 p-4 ring-1 ring-primary/30"
@@ -111,16 +116,17 @@ function AccessState({ username }: { username: string }) {
 							</span>
 						</li>
 					))}
-			</ul>
+				</ul>
+			) : null}
 		</div>
 	)
 }
 
 const EXTRA_ICONS: Record<StudioPermission, LucideIcon> = {
-	avatars: Shirt,
-	badges: BadgeCheck,
-	roomie: Bot,
-	consumables: Cookie,
+	'avatar-items': Shirt,
+	'avatar-costumes': Drama,
+	'avatar-badges': BadgeCheck,
+	'avatar-consumables': Cookie,
 }
 
 /**
