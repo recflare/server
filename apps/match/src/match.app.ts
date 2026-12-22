@@ -2562,12 +2562,14 @@ const app = new Hono<App>()
 			description: [
 				'`?instance=<roomInstanceId>&account=<accountId>` → `{ eventId, canBroadcast }`.',
 				'`eventId` is the player event the instance was matchmade for, 0 for none.',
-				'`canBroadcast` is true when `account` created that event, it is multi-instance, and',
-				'it has not ended (five minutes of grace). There is no start bound: matchmaking lets',
-				'people in early, and the client offers Start Broadcasting whenever the creator stands',
-				'in one of the event’s instances. Unparseable parameters answer',
-				'`{ eventId: 0, canBroadcast: false }`. Ungated: it discloses an instance’s event id',
-				'and nothing more.',
+				'`canBroadcast` is true when the event is multi-instance, has not ended (five minutes',
+				'of grace), and `account` either created it and holds the `multiinstanceevent` role',
+				'(or is a developer), or is anyone else holding `guestbroadcaster`. Whether the',
+				'creator let a guest broadcast is settled between the clients and is not checked',
+				'here. There is no start bound: matchmaking lets people in early, and the client',
+				'offers Start Broadcasting whenever the creator stands in one of the event’s',
+				'instances. Unparseable parameters answer `{ eventId: 0, canBroadcast: false }`.',
+				'Ungated: it discloses an instance’s event id and that yes/no, nothing more.',
 			].join(' '),
 			parameters: [
 				{
@@ -2597,7 +2599,8 @@ const app = new Hono<App>()
 			if (event === null) return c.json({ eventId: 0, canBroadcast: false })
 			return c.json({
 				eventId,
-				canBroadcast: Number.isInteger(accountId) && canBroadcastEvent(event, accountId),
+				canBroadcast:
+					Number.isInteger(accountId) && (await canBroadcastEvent(c.env.DB, event, accountId)),
 			})
 		}
 	)
@@ -2621,8 +2624,10 @@ const app = new Hono<App>()
 			description: [
 				'JSON `{ instance, active, joined? }`, sent by Tachyon with the broadcaster’s own',
 				'bearer token when it starts (`active: true`) or stops a broadcast. A start records',
-				'the instance as the event’s broadcast if the caller may broadcast it (creator of a',
-				'multi-instance event that has not ended); a stop clears it if the caller is the',
+				'the instance as the event’s broadcast if the caller is its creator and may broadcast',
+				'it (what `/tachyon/event` answers). A guest broadcaster’s start records nothing: the',
+				'record is the creator’s broadcast, and the answer says whether one is running. A',
+				'stop clears it if the caller is the',
 				'broadcaster on record for that instance, or for any instance with `joined: true`',
 				'(the reset Tachyon sends when the creator joins an instance). A change pushes',
 				'`PlayerEventUpdated` to everyone Going and everyone in one of the event’s',
@@ -2656,9 +2661,17 @@ const app = new Hono<App>()
 
 			let changed: boolean
 			if (active) {
-				if (!canBroadcastEvent(event, id)) {
+				if (!(await canBroadcastEvent(c.env.DB, event, id))) {
 					logger.info('tachyon broadcast refused', { eventId, instanceId, accountId: id })
 					return c.json({ eventId, broadcasting: false })
+				}
+				// The record is the CREATOR's broadcast: it is what says an event is
+				// broadcasting, and only they can clear it. A guest is relayed by the room
+				// server on `/tachyon/event`'s answer alone and never writes it, so a guest
+				// (or their lost stop report) can neither end the creator's broadcast nor
+				// leave an event marked as broadcasting with nobody able to clear it.
+				if (id !== event.CreatorPlayerId) {
+					return c.json({ eventId, broadcasting: event.BroadcastingRoomInstanceId != null })
 				}
 				changed = event.BroadcastingRoomInstanceId !== instanceId
 				await startEventBroadcast(c.env.DB, eventId, instanceId, id)

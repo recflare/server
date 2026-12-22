@@ -1,6 +1,7 @@
 /**
  * Staff roles (ported from the previous client): everyone on staff with their one role, the lists a
- * developer keeps by hand (Influencers, Art Team, Sandbox), and your own sandbox switch.
+ * developer keeps by hand (Influencers, the two event-broadcasting roles, Sandbox, Art Team), each
+ * on its own tab of Access, and your own sandbox switch.
  *
  * The hierarchy is admin ⊃ developer ⊃ moderator (see `@/lib/staff-roles`). Who may assign what
  * follows it: an admin sets Developer or Moderator, a developer only Moderator, so to a developer
@@ -80,6 +81,18 @@ const FLAG_LISTS = {
 		about:
 			'Can publish avatar items as Coach in Rec Room Studio. They also need Studio access. Applies next sign-in. Removing someone blocks their pending builds from publishing.',
 	},
+	isEventBroadcaster: {
+		title: 'Broadcast events',
+		noun: 'able to make broadcast events',
+		about:
+			"Can make overflow events, here and in the game, and broadcast in their own. The game shows them the settings after their next sign-in. Once removed, they can't start another broadcast.",
+	},
+	isGuestBroadcaster: {
+		title: 'Guest broadcasters',
+		noun: 'a guest broadcaster',
+		about:
+			"Can broadcast in someone else's event when its creator lets them. Without this the server won't start their broadcast. It doesn't let them make broadcast events.",
+	},
 } as const
 
 type FlagKey = keyof typeof FLAG_LISTS
@@ -151,9 +164,53 @@ export function ProgramsPage() {
 			/>
 			<div className="grid items-start gap-6 lg:grid-cols-2">
 				<FlagList flag="isInfluencer" />
-				<FlagList flag="isArtTeam" />
+			</div>
+		</Page>
+	)
+}
+
+/** `/access/broadcasting`: who may run broadcast events, and who may broadcast in someone else's. */
+export function BroadcastAccessPage() {
+	return (
+		<Page>
+			<PageHeader
+				title="Access"
+				description="Who can make broadcast events, and who can broadcast in them as a guest."
+			/>
+			<div className="grid items-start gap-6 lg:grid-cols-2">
+				<FlagList flag="isEventBroadcaster" />
+				<FlagList flag="isGuestBroadcaster" />
+			</div>
+		</Page>
+	)
+}
+
+/** `/access/sandbox`: the accounts on the sandbox voice servers, and your own switch. */
+export function SandboxPage() {
+	return (
+		<Page>
+			<PageHeader
+				title="Access"
+				description="Accounts on the sandbox voice servers. Changes apply the next time they join a room."
+			/>
+			<div className="grid items-start gap-6 lg:grid-cols-2">
 				<FlagList flag="isSandbox" />
 				<MySandbox />
+			</div>
+		</Page>
+	)
+}
+
+/** `/access/misc`: the smaller staff permissions that have no page of their own. */
+export function MiscAccessPage() {
+	return (
+		<Page>
+			<PageHeader
+				title="Access"
+				description="Smaller staff permissions. Changes apply the next time they sign in."
+			/>
+			<div className="grid items-start gap-6 lg:grid-cols-2">
+				<FlagList flag="isArtTeam" />
 			</div>
 		</Page>
 	)

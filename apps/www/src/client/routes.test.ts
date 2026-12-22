@@ -113,6 +113,9 @@ describe('staff site routes', () => {
 		['/access', { page: 'staffRoles' }],
 		['/access/programs', { page: 'programs' }],
 		['/access/studio', { page: 'studioAccess' }],
+		['/access/broadcasting', { page: 'broadcastAccess' }],
+		['/access/sandbox', { page: 'sandbox' }],
+		['/access/misc', { page: 'miscAccess' }],
 		['/', { page: 'notFound' }],
 		['/nope', { page: 'notFound' }],
 	]

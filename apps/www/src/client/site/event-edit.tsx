@@ -290,7 +290,9 @@ function EventForm({
 }) {
 	const { hosts } = useConfig()
 	const { roles } = useSignedIn()
-	const developer = roles.developer
+	// Only these accounts may make an event multi-instance or change its settings; `api` refuses
+	// the write from anyone else, so the controls are not drawn for them.
+	const host = roles.broadcaster === true
 	const editing = mode === 'edit'
 	const [saved, setSaved] = useState(initial)
 	const [draft, setDraft] = useState(initial)
@@ -388,7 +390,7 @@ function EventForm({
 		try {
 			const r = await call<Envelope>(`${hosts.api}/api/playerevents/v2`, {
 				auth: true,
-				body: { json: createBody(draft, developer) },
+				body: { json: createBody(draft, host) },
 				emptyBadRequest: API_ENVELOPE_FALLBACK,
 			})
 			const made = r?.PlayerEvent
@@ -403,7 +405,7 @@ function EventForm({
 	const update = async () => {
 		const found = validateEvent(draft, { saved })
 		if (hasErrors(found)) return setErrors(found)
-		const requests = editRequests(saved, draft, developer)
+		const requests = editRequests(saved, draft, host)
 		if (!requests.length) return
 		setSaving(true)
 		setErrors({})
@@ -698,72 +700,79 @@ function EventForm({
 					</LabeledField>
 				</SettingsCard>
 
-				<SettingsCard
-					title="Overflow Instances"
-					description="Set if your event can expand to more copies of the room if attendance is larger than room capacity"
-				>
-					<LabeledField label="Instances" htmlFor="ev-overflow">
-						<OptionSelect
-							id="ev-overflow"
-							value={draft.multiInstance ? 'multi' : 'single'}
-							onValueChange={(v) => set('multiInstance', v === 'multi')}
-							options={OVERFLOW_OPTIONS}
-							disabled={saving}
-							className="sm:w-60"
-						/>
-					</LabeledField>
-					<ErrorText>{errors.multi}</ErrorText>
-					{draft.multiInstance ? (
-						<>
-							<div className="grid gap-1">
-								<div className="flex items-center justify-between gap-6">
-									<label htmlFor="ev-chat" className="text-sm font-medium">
-										Shared Room Chat
-									</label>
-									<Switch
-										id="ev-chat"
-										checked={draft.chat}
-										onCheckedChange={(v) => set('chat', v)}
-										disabled={saving}
-										aria-describedby="ev-chat-hint"
-									/>
+				{/* An event made multi-instance before its creator needed access can still be turned back. */}
+				{host || saved.multiInstance ? (
+					<SettingsCard
+						title="Overflow Instances"
+						description="Set if your event can expand to more copies of the room if attendance is larger than room capacity"
+					>
+						<LabeledField
+							label="Instances"
+							htmlFor="ev-overflow"
+							hint={
+								host
+									? undefined
+									: 'You can turn overflow off. Turning it on or changing it needs event broadcasting access.'
+							}
+						>
+							<OptionSelect
+								id="ev-overflow"
+								value={draft.multiInstance ? 'multi' : 'single'}
+								onValueChange={(v) => set('multiInstance', v === 'multi')}
+								options={OVERFLOW_OPTIONS}
+								disabled={saving}
+								className="sm:w-60"
+							/>
+						</LabeledField>
+						<ErrorText>{errors.multi}</ErrorText>
+						{host && draft.multiInstance ? (
+							<>
+								<div className="grid gap-1">
+									<div className="flex items-center justify-between gap-6">
+										<label htmlFor="ev-chat" className="text-sm font-medium">
+											Shared Room Chat
+										</label>
+										<Switch
+											id="ev-chat"
+											checked={draft.chat}
+											onCheckedChange={(v) => set('chat', v)}
+											disabled={saving}
+											aria-describedby="ev-chat-hint"
+										/>
+									</div>
+									<p id="ev-chat-hint" className="text-xs text-muted-foreground">
+										Attendees are able to communicate with each other across instances using room
+										chat.
+									</p>
 								</div>
-								<p id="ev-chat-hint" className="text-xs text-muted-foreground">
-									Attendees are able to communicate with each other across instances using room
-									chat.
-								</p>
-							</div>
-							{developer ? (
-								<>
-									<LabeledField
-										label="Who can Broadcast"
-										htmlFor="ev-broadcast-by"
-										hint={broadcasting ? 'This event is broadcasting now.' : undefined}
-									>
-										<OptionSelect
-											id="ev-broadcast-by"
-											value={draft.broadcastBy}
-											onValueChange={(v) => set('broadcastBy', v)}
-											options={BROADCAST_OPTIONS}
-											disabled={saving}
-											className="sm:w-60"
-										/>
-									</LabeledField>
-									<LabeledField label="Who can Request to Broadcast" htmlFor="ev-request-by">
-										<OptionSelect
-											id="ev-request-by"
-											value={draft.requestBy}
-											onValueChange={(v) => set('requestBy', v)}
-											options={REQUEST_OPTIONS}
-											disabled={saving}
-											className="sm:w-60"
-										/>
-									</LabeledField>
-								</>
-							) : null}
-						</>
-					) : null}
-				</SettingsCard>
+								<LabeledField
+									label="Who can Broadcast"
+									htmlFor="ev-broadcast-by"
+									hint={broadcasting ? 'This event is broadcasting now.' : undefined}
+								>
+									<OptionSelect
+										id="ev-broadcast-by"
+										value={draft.broadcastBy}
+										onValueChange={(v) => set('broadcastBy', v)}
+										options={BROADCAST_OPTIONS}
+										disabled={saving}
+										className="sm:w-60"
+									/>
+								</LabeledField>
+								<LabeledField label="Who can Request to Broadcast" htmlFor="ev-request-by">
+									<OptionSelect
+										id="ev-request-by"
+										value={draft.requestBy}
+										onValueChange={(v) => set('requestBy', v)}
+										options={REQUEST_OPTIONS}
+										disabled={saving}
+										className="sm:w-60"
+									/>
+								</LabeledField>
+							</>
+						) : null}
+					</SettingsCard>
+				) : null}
 
 				<ErrorText>{errors.form}</ErrorText>
 				<div className="flex flex-wrap items-center gap-2">

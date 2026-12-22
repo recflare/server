@@ -1,6 +1,7 @@
 import {
 	addUsernameChange,
 	addXp,
+	BROADCAST_HOST_ROLE,
 	clearAccountIps,
 	clearDormSaveBlob,
 	clearPasswordHash,
@@ -21,6 +22,7 @@ import {
 	getPlayerList,
 	getPresences,
 	getRoomsByIds,
+	GUEST_BROADCASTER_ROLE,
 	isCuratedRowSlug,
 	listAccountIpsFor,
 	listRoleAccounts,
@@ -2114,14 +2116,27 @@ export async function setSandboxHandler(c: Context<App>) {
  * account blob that `match` reads per room join. Developer is deliberately absent — that
  * goes through the staff-role routes below.
  */
-const ACCOUNT_FLAGS = ['isModerator', 'isInfluencer', 'isSandbox', 'isArtTeam'] as const
+const ACCOUNT_FLAGS = [
+	'isModerator',
+	'isInfluencer',
+	'isSandbox',
+	'isArtTeam',
+	'isEventBroadcaster',
+	'isGuestBroadcaster',
+] as const
 type AccountFlag = (typeof ACCOUNT_FLAGS)[number]
 type AccountFlags = Record<AccountFlag, boolean>
-/** The role behind each flag that is one; `isSandbox` is not. */
+/**
+ * The role behind each flag that is one; `isSandbox` is not. `isEventBroadcaster` may make
+ * multi-instance events and broadcast in them (the role name is the 2026 client's);
+ * `isGuestBroadcaster` may broadcast in someone else's when its creator lets them.
+ */
 const FLAG_ROLE = {
 	isModerator: 'moderator',
 	isInfluencer: 'influencer',
 	isArtTeam: 'artteam',
+	isEventBroadcaster: BROADCAST_HOST_ROLE,
+	isGuestBroadcaster: GUEST_BROADCASTER_ROLE,
 } as const
 
 /** `roles` is the account's granted roles as stored (`getAccountRoles`), not widened. */
@@ -2131,6 +2146,8 @@ function accountFlags(account: Account, roles: readonly string[]): AccountFlags 
 		isInfluencer: roles.includes('influencer'),
 		isSandbox: account.isSandbox === true,
 		isArtTeam: roles.includes('artteam'),
+		isEventBroadcaster: roles.includes(BROADCAST_HOST_ROLE),
+		isGuestBroadcaster: roles.includes(GUEST_BROADCASTER_ROLE),
 	}
 }
 
@@ -2158,8 +2175,8 @@ export async function listAccountFlagsHandler(c: Context<App>) {
 
 /**
  * Set any of a player's flags. The body names the player by `username` (a leading `@` is
- * fine) or `accountId`, and some of `isModerator`, `isInfluencer`, `isSandbox` as booleans;
- * the flags it leaves out are left alone. Developer-only — two are privileges, and the third
+ * fine) or `accountId`, and some of the {@link ACCOUNT_FLAGS} as booleans; the flags it
+ * leaves out are left alone. Developer-only — all but one are privileges, and `isSandbox`
  * moves someone else's voice server. An unknown player is a 404 rather than a flag on an
  * account that doesn't exist. Idempotent; answers the player, every flag's resulting value
  * and `changed`, the flags that moved, and logs it on `audit_log` as `set_account_flags`.
@@ -2192,6 +2209,13 @@ export async function setAccountFlagsHandler(c: Context<App>) {
 		!(await can(c.get('staffRoles'), PERMISSIONS.GRANT_ARTTEAM))
 	) {
 		return c.json({ error: 'Granting Art Team needs staff-role:grant-artteam' }, 403)
+	}
+
+	if (
+		(wanted.isEventBroadcaster !== undefined || wanted.isGuestBroadcaster !== undefined) &&
+		!(await can(c.get('staffRoles'), PERMISSIONS.GRANT_BROADCASTER))
+	) {
+		return c.json({ error: 'Granting event broadcasting needs staff-role:grant-broadcaster' }, 403)
 	}
 
 	const username = typeof rawUsername === 'string' ? rawUsername.trim().replace(/^@/, '') : ''

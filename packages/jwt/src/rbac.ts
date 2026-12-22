@@ -81,7 +81,7 @@ export const PERMISSIONS = {
 	LISTS_MANAGE: 'lists:manage',
 	/** Opt oneself into the sandbox voice servers. */
 	SANDBOX_USE: 'sandbox:use',
-	/** List and set account flags (moderators, influencers, sandbox players). */
+	/** List and set account flags: the hand-kept role lists, and the sandbox players. */
 	ACCOUNT_FLAGS_MANAGE: 'account-flags:manage',
 	/** Grant or revoke the Moderator role from the web panel. */
 	GRANT_MODERATOR: 'staff-role:grant-moderator',
@@ -89,6 +89,8 @@ export const PERMISSIONS = {
 	GRANT_INFLUENCER: 'staff-role:grant-influencer',
 	/** Grant or revoke first-party Avatar Studio authoring access. */
 	GRANT_ARTTEAM: 'staff-role:grant-artteam',
+	/** Grant or revoke the two event-broadcasting roles (make broadcast events, guest broadcaster). */
+	GRANT_BROADCASTER: 'staff-role:grant-broadcaster',
 
 	// ---- Admin ---------------------------------------------------------------------------
 	/** Grant or revoke the Developer role from the web panel. Admin itself is CLI-only. */
@@ -135,6 +137,7 @@ export const RBAC_ROLES: Roles = {
 			P.GRANT_MODERATOR,
 			P.GRANT_INFLUENCER,
 			P.GRANT_ARTTEAM,
+			P.GRANT_BROADCASTER,
 		],
 		inherits: ['moderator'],
 	},

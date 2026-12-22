@@ -31,7 +31,13 @@ import { CuratedListsPage } from './curated-lists'
 import { BroadcastsPage, TokenDropsPage } from './dashboard'
 import { PlaceContext } from './kit'
 import { BanPage, BansPage, ReportsPage } from './moderation'
-import { ProgramsPage, StaffRolesPage } from './permissions'
+import {
+	BroadcastAccessPage,
+	MiscAccessPage,
+	ProgramsPage,
+	SandboxPage,
+	StaffRolesPage,
+} from './permissions'
 import { PlayerPage } from './player'
 import { ReportPage } from './report-page'
 import { RoomPage } from './room'
@@ -278,6 +284,12 @@ function StaffPage({
 			return <ProgramsPage />
 		case 'studioAccess':
 			return <StudioAccessListPage />
+		case 'broadcastAccess':
+			return <BroadcastAccessPage />
+		case 'sandbox':
+			return <SandboxPage />
+		case 'miscAccess':
+			return <MiscAccessPage />
 		default:
 			return (
 				<EmptyState

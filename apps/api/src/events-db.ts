@@ -19,7 +19,11 @@
 
 import {
 	Accessibility,
+	accountHasAnyRole,
+	accountHasRole,
+	BROADCAST_HOST_ROLE,
 	glyphLength,
+	GUEST_BROADCASTER_ROLE,
 	MAX_EVENT_DESCRIPTION_LENGTH,
 	MAX_EVENT_DURATION_MS,
 	MAX_EVENT_NAME_LENGTH,
@@ -1319,16 +1323,57 @@ export async function searchEvents(
 export const BROADCAST_GRACE_MS = 5 * 60 * 1000
 
 /**
- * Whether `accountId` may broadcast `event` right now: its creator, on a multi-instance
- * event that has not ended (see {@link BROADCAST_GRACE_MS}). There is no broadcast
- * permission beyond that: whoever made the event runs it.
+ * Whether an account may make multi-instance events and broadcast in its own: it holds
+ * {@link BROADCAST_HOST_ROLE}, or is a developer (an admin with it). Read from `account_role`
+ * rather than the token, so taking the role away stops the account's next broadcast, not the
+ * one after its next sign-in.
  */
-export function canBroadcastEvent(event: PlayerEvent, accountId: number, now = Date.now()): boolean {
+export function mayHostBroadcasts(db: D1Database, accountId: number): Promise<boolean> {
+	return accountHasAnyRole(db, accountId, [BROADCAST_HOST_ROLE, 'developer'])
+}
+
+/**
+ * Whether a write is one only {@link mayHostBroadcasts} accounts may make: it leaves the
+ * event multi-instance, and either turns that on or changes one of its settings (shared chat,
+ * who may broadcast, who may ask to). `existing` is the stored event of an edit, absent on a
+ * create.
+ *
+ * An event that was multi-instance before its creator needed a role stays editable in every
+ * other way, and can be made single-instance again: neither is a write this names.
+ */
+export function changesMultiInstance(input: EventInput, existing?: PlayerEvent): boolean {
+	if (!(input.isMultiInstance ?? existing?.IsMultiInstance ?? false)) return false
+	if (!existing?.IsMultiInstance) return true
+	const moved = <T>(next: T | undefined, stored: T) => next !== undefined && next !== stored
 	return (
-		event.CreatorPlayerId === accountId &&
-		event.IsMultiInstance &&
-		now <= Date.parse(event.EndTime) + BROADCAST_GRACE_MS
+		moved(input.supportMultiInstanceRoomChat, existing.SupportMultiInstanceRoomChat) ||
+		moved(input.defaultBroadcastPermissions, existing.DefaultBroadcastPermissions) ||
+		moved(input.canRequestBroadcastPermissions, existing.CanRequestBroadcastPermissions)
 	)
+}
+
+/**
+ * Whether `accountId` may broadcast `event` right now. Only a multi-instance event that has
+ * not ended (see {@link BROADCAST_GRACE_MS}) is broadcast at all, and then by:
+ *
+ * - its creator, while they {@link mayHostBroadcasts};
+ * - anyone else who holds {@link GUEST_BROADCASTER_ROLE}. Whether the creator let them is
+ *   settled between the clients in the room and never reaches this server, so the role is
+ *   the whole of what is checked here: without it the room server is told no, whatever the
+ *   creator answered.
+ */
+export async function canBroadcastEvent(
+	db: D1Database,
+	event: PlayerEvent,
+	accountId: number,
+	now = Date.now()
+): Promise<boolean> {
+	// Written so an unreadable `EndTime` (NaN) refuses rather than allows.
+	const running = now <= Date.parse(event.EndTime) + BROADCAST_GRACE_MS
+	if (!event.IsMultiInstance || !running) return false
+	return event.CreatorPlayerId === accountId
+		? mayHostBroadcasts(db, accountId)
+		: accountHasRole(db, accountId, GUEST_BROADCASTER_ROLE)
 }
 
 /**

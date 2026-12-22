@@ -1060,9 +1060,10 @@ const app = new Hono<App>()
 	// moderators get moderation tools and nothing else; `match` honours it on the next join.
 	.get('/api/staff/sandbox', requirePermission(PERMISSIONS.SANDBOX_USE), sandboxStatusHandler)
 	.put('/api/staff/sandbox', requirePermission(PERMISSIONS.SANDBOX_USE), setSandboxHandler)
-	// The admin page's Moderators / Influencers / Sandbox lists (`?flag=` picks one), and the
-	// setter for all three. Developer-only: two are roles, and the third
-	// moves someone else onto the sandbox Tachyon servers.
+	// The staff site's hand-kept account lists (`?flag=` picks one: moderators, influencers,
+	// sandbox, art team, the two event-broadcasting roles), and the setter for all of them.
+	// Developer-only: all but one are roles, and `isSandbox` moves someone else onto the
+	// sandbox Tachyon servers.
 	.get(
 		'/api/staff/account-flags',
 		requirePermission(PERMISSIONS.ACCOUNT_FLAGS_MANAGE),

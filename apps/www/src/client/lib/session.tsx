@@ -27,6 +27,11 @@ export interface Roles {
 	 * on servers without it
 	 */
 	admin?: boolean
+	/**
+	 * May make multi-instance events and broadcast in them: a developer, or the
+	 * `multiinstanceevent` role the game reads for the same thing
+	 */
+	broadcaster?: boolean
 }
 
 /** Decode the token's payload without verifying it (cosmetic role gate). */
@@ -48,7 +53,12 @@ export function rolesFromToken(token: string | null): Roles {
 		const admin = roles.includes('admin')
 		const developer = admin || roles.includes('developer')
 		// Any staff role makes the session staff, a moderator included.
-		return { admin, developer, staff: developer || roles.some(isStaffRole) }
+		return {
+			admin,
+			developer,
+			staff: developer || roles.some(isStaffRole),
+			broadcaster: developer || roles.includes('multiinstanceevent'),
+		}
 	} catch {
 		return none
 	}

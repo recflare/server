@@ -89,7 +89,7 @@ export interface EventValues {
 	imageName: string | null
 	/** shared room chat across overflow instances */
 	chat: boolean
-	/** broadcast settings: developers only */
+	/** broadcast settings: only for accounts that may run multi-instance events */
 	broadcastBy: Permission
 	requestBy: Permission
 }
@@ -170,8 +170,11 @@ export const hasErrors = (e: EventErrors) => Object.values(e).some(Boolean)
 
 const iso = (local: string) => new Date(fromLocalInput(local)).toISOString()
 
-/** The JSON body of `POST /api/playerevents/v2`. Shared chat goes with overflow; broadcast settings only when a developer asks. */
-export function createBody(v: EventValues, developer: boolean): Record<string, unknown> {
+/**
+ * The JSON body of `POST /api/playerevents/v2`. Shared chat goes with overflow; broadcast settings
+ * only from an account that may run multi-instance events (`host`, the session's `broadcaster`).
+ */
+export function createBody(v: EventValues, host: boolean): Record<string, unknown> {
 	const body: Record<string, unknown> = {
 		Name: v.name.trim(),
 		Description: v.description,
@@ -185,7 +188,7 @@ export function createBody(v: EventValues, developer: boolean): Record<string, u
 	if (v.imageName) body.ImageName = v.imageName
 	if (v.subRoomId !== null) body.SubRoomId = v.subRoomId
 	if (v.multiInstance) body.SupportMultiInstanceRoomChat = v.chat
-	if (developer && v.multiInstance) {
+	if (host && v.multiInstance) {
 		body.DefaultBroadcastPermissions = PERMISSION_VALUE[v.broadcastBy]
 		body.CanRequestBroadcastPermissions = PERMISSION_VALUE[v.requestBy]
 	}
@@ -208,11 +211,7 @@ export interface EditRequest {
  * (the room and the picture have none, so they go to the whole-event update, alone). Nothing changed,
  * nothing sent.
  */
-export function editRequests(
-	saved: EventValues,
-	d: EventValues,
-	developer: boolean
-): EditRequest[] {
+export function editRequests(saved: EventValues, d: EventValues, host: boolean): EditRequest[] {
 	const out: EditRequest[] = []
 	const name = d.name.trim()
 	if (name !== saved.name.trim())
@@ -262,7 +261,7 @@ export function editRequests(
 	if (d.multiInstance !== saved.multiInstance)
 		multi.isMultiInstance = d.multiInstance ? 'True' : 'False'
 	if (d.chat !== saved.chat) multi.supportsMultiInstanceRoomChat = d.chat ? 'True' : 'False'
-	if (developer) {
+	if (host) {
 		if (d.broadcastBy !== saved.broadcastBy)
 			multi.defaultBroadcastPermissions = PERMISSION_NAME[d.broadcastBy]
 		if (d.requestBy !== saved.requestBy)
