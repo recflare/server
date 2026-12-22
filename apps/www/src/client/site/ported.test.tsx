@@ -277,6 +277,41 @@ describe('room page interactions and owner tools', () => {
 		expect(clear.headers.Authorization).toMatch(/^Bearer /)
 	})
 
+	it('links the owner straight to a save on the CDN, which answers no CORS', async () => {
+		const owned = {
+			...ROOM,
+			SubRooms: [
+				{
+					SubRoomId: 7,
+					Name: 'Home',
+					Accessibility: 1,
+					DataBlob: '2026-01-02/sub.room',
+					CurrentSave: { SubRoomDataSaveId: 3, DataBlob: '2026-01-02/save.room' },
+				},
+			],
+		}
+		const calls = mockFetch(({ url }) => {
+			if (url === `${HOSTS.rooms}/rooms?id=5`) return { json: owned }
+			if (url === `${HOSTS.rooms}/rooms/ownedby/me`) return { json: [owned] }
+			return undefined
+		})
+		const user = userEvent.setup()
+		renderWith(<SiteApp />, { path: '/rooms/5', session: signedIn([]) })
+		await screen.findByText('Save DataBlob')
+		// the site's own Download page is linked from the nav too
+		const links = screen
+			.getAllByRole('link', { name: 'Download' })
+			.filter((a) => a.getAttribute('href') !== '/download')
+		expect(links.map((a) => a.getAttribute('href'))).toEqual([
+			`${HOSTS.cdn}/room/2026-01-02/save.room`,
+			`${HOSTS.cdn}/room/2026-01-02/sub.room`,
+		])
+		for (const a of links) expect(a).toHaveAttribute('download')
+		// jsdom doesn't follow the link; the page must not fetch the bytes itself
+		await user.click(links[0]!)
+		expect(calls.some((c) => c.url.startsWith(HOSTS.cdn))).toBe(false)
+	})
+
 	it('lets the owner open the public page and come back to the editor', async () => {
 		const owned = { ...ROOM, hasAnticheat: false, SubRooms: [] }
 		mockFetch(({ url }) => {

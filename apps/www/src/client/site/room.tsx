@@ -39,7 +39,7 @@ import { call, messageOf } from '@/lib/api'
 import { isJpegOrPng } from '@/lib/badge'
 import { useConfig } from '@/lib/config'
 import { imageUrl } from '@/lib/domain'
-import { cn, localDate, localDateTime, plural, roomName, safeFileName } from '@/lib/format'
+import { cn, localDate, localDateTime, plural, roomName } from '@/lib/format'
 import { useResource } from '@/lib/hooks'
 import { accessibilityLabel } from '@/lib/labels'
 import { roomHref } from '@/lib/links'
@@ -866,21 +866,9 @@ function SubroomBlock({
 	const { hosts } = useConfig()
 	const subName = sub.Name || `Subroom ${sub.SubRoomId}`
 	const save = sub.CurrentSave ?? null
-	const downloads: Array<{ label: string; blobKey: string; file: string }> = []
-	if (save?.DataBlob) {
-		downloads.push({
-			label: 'Save DataBlob',
-			blobKey: save.DataBlob,
-			file: safeFileName(`${room.Name}-${subName}-save-${save.SubRoomDataSaveId}.bin`),
-		})
-	}
-	if (sub.DataBlob) {
-		downloads.push({
-			label: 'Subroom DataBlob',
-			blobKey: sub.DataBlob,
-			file: safeFileName(`${room.Name}-${subName}-datablob.bin`),
-		})
-	}
+	const downloads: Array<{ label: string; blobKey: string }> = []
+	if (save?.DataBlob) downloads.push({ label: 'Save DataBlob', blobKey: save.DataBlob })
+	if (sub.DataBlob) downloads.push({ label: 'Subroom DataBlob', blobKey: sub.DataBlob })
 	return (
 		<Card>
 			<CardHeader>
@@ -918,7 +906,6 @@ function SubroomBlock({
 								key={d.label}
 								label={d.label}
 								blobKey={d.blobKey}
-								file={d.file}
 								href={`${hosts.cdn}/room/${d.blobKey}`}
 							/>
 						))}
@@ -931,19 +918,13 @@ function SubroomBlock({
 	)
 }
 
-function BlobDownload({
-	label,
-	blobKey,
-	file,
-	href,
-}: {
-	label: string
-	blobKey: string
-	file: string
-	href: string
-}) {
-	const [error, setError] = useState<string | null>(null)
-	const [busy, setBusy] = useState(false)
+/**
+ * A plain link, not a fetch: the CDN host can be the bucket's own domain, which sends no CORS
+ * header, so this page can't read the bytes to save them itself. The browser ignores `download`
+ * on another origin for the same reason, so the file saves under its key's last segment. The
+ * blobs are served as binary, so the link downloads instead of opening.
+ */
+function BlobDownload({ label, blobKey, href }: { label: string; blobKey: string; href: string }) {
 	return (
 		<div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted/50 px-3 py-2 text-sm">
 			<span className="font-medium">{label}</span>
@@ -951,39 +932,10 @@ function BlobDownload({
 				{blobKey}
 			</code>
 			<Button asChild size="sm" variant="outline">
-				<a
-					href={href}
-					onClick={async (e) => {
-						e.preventDefault()
-						if (busy) return
-						setError(null)
-						setBusy(true)
-						try {
-							const res = await fetch(href)
-							if (!res.ok) {
-								setError(`Couldn't download, the CDN answered ${res.status}.`)
-								return
-							}
-							const blob = await res.blob()
-							const url = URL.createObjectURL(blob)
-							const a = document.createElement('a')
-							a.href = url
-							a.download = file
-							document.body.appendChild(a)
-							a.click()
-							a.remove()
-							setTimeout(() => URL.revokeObjectURL(url), 10_000)
-						} catch {
-							setError("Couldn't download, the CDN didn't answer.")
-						} finally {
-							setBusy(false)
-						}
-					}}
-				>
-					{busy ? <Spinner aria-hidden /> : <Download />} {busy ? 'Downloading…' : 'Download'}
+				<a href={href} download>
+					<Download /> Download
 				</a>
 			</Button>
-			<ErrorText>{error}</ErrorText>
 		</div>
 	)
 }
