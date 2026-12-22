@@ -264,7 +264,8 @@ async function bearer(
 	sub = '42',
 	roles?: string[],
 	version?: string,
-	plus?: boolean
+	plus?: boolean,
+	platform?: number
 ): Promise<Record<string, string>> {
 	const now = Math.floor(Date.now() / 1000)
 	const signingInput = `${b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))}.${b64url(
@@ -274,6 +275,7 @@ async function bearer(
 			...(roles && { role: roles }),
 			...(version && { 'rn.ver': version }),
 			...(plus && { 'rn.plus': true }),
+			...(platform !== undefined && { 'rn.plat': String(platform) }),
 		})
 	)}`
 	const key = await crypto.subtle.importKey(
@@ -3199,7 +3201,7 @@ describe('public endpoints', () => {
 		expect(await editInvention(env.DB, 987654, (i) => i)).toBeNull()
 	})
 
-	test('deleting an invention drops its versions, so a reused id starts clean', async () => {
+	test('a deleted invention’s id is never reused', async () => {
 		const headers = { ...(await bearer('5164')), 'Content-Type': 'application/json' }
 		const save = async (file: string) =>
 			((await (
@@ -3222,25 +3224,13 @@ describe('public endpoints', () => {
 			body: JSON.stringify({ InventionId: id }),
 		})
 
-		// It was the newest, so the next save reuses its id (MAX(id) + 1).
-		const reused = await save('2026-12-20/new-1.inv')
-		expect(reused).toBe(id)
-		// Updating it archives ITS version 1; a leftover row would win that insert.
-		await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
-			method: 'POST',
-			headers,
-			body: JSON.stringify({ inventionId: reused, inventionDataFilename: '2026-12-20/new-2.inv' }),
-		})
-		const versions = await exports.default.fetch(
-			`${ORIGIN}/api/inventions/v1/versions?inventionId=${reused}`
-		)
-		expect(
-			((await versions.json()) as Array<{ BlobName: string }>).map((v) => v.BlobName)
-		).toEqual(['2026-12-20/new-1.inv', '2026-12-20/new-2.inv'])
-		const first = await exports.default.fetch(
-			`${ORIGIN}/api/inventions/v1/version?inventionId=${reused}&version=1`
-		)
-		expect(((await first.json()) as { BlobName: string }).BlobName).toBe('2026-12-20/new-1.inv')
+		// It was the newest, and MAX(id) + 1 must still not hand its id out again.
+		expect(await save('2026-12-20/new-1.inv')).toBeGreaterThan(id)
+
+		// Nor the id of one hard-deleted before the soft delete, which left only a buyer's row.
+		const orphan = id + 50
+		await grantInvention(env.DB, 5165, orphan)
+		expect(await save('2026-12-20/new-2.inv')).toBeGreaterThan(orphan)
 	})
 
 	test('POST /api/inventions/v2/updateprice answers the v9 envelope', async () => {
@@ -4242,11 +4232,11 @@ describe('public endpoints', () => {
 			inventionId
 		)
 
-		// And the row itself, tags and all, rather than a hidden record still taking the id.
-		const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM invention WHERE id = ?1')
+		// The row stays, marked gone for everyone since nobody had bought it.
+		const row = await env.DB.prepare('SELECT deleted FROM invention WHERE id = ?1')
 			.bind(inventionId)
-			.first<{ n: number }>()
-		expect(row?.n).toBe(0)
+			.first<{ deleted: number }>()
+		expect(row?.deleted).toBe(2)
 
 		// Deleting it twice is a refusal, not a second success: the id resolves to nothing.
 		const again = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
@@ -4262,7 +4252,7 @@ describe('public endpoints', () => {
 		})
 	})
 
-	test('POST /api/inventions/v2/delete refuses anyone but the creator, in-band', async () => {
+	test('POST /api/inventions/v2/delete refuses a player with no claim to it, in-band', async () => {
 		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
 			method: 'POST',
 			headers: { ...(await bearer('5181')), 'Content-Type': 'application/json' },
@@ -4270,8 +4260,7 @@ describe('public endpoints', () => {
 		})
 		const inventionId = ((await save.json()) as InventionSaveV9Result).Value?.Invention.InventionId
 
-		// 5182 BOUGHT it — owning a copy is still not the right to delete it.
-		await grantInvention(env.DB, 5182, inventionId as number)
+		// 5182 neither made it nor bought it.
 		const theirs = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
 			method: 'POST',
 			headers: { ...(await bearer('5182')), 'Content-Type': 'application/json' },
@@ -4315,6 +4304,65 @@ describe('public endpoints', () => {
 		expect(one.status).toBe(200)
 	})
 
+	test('POST /api/inventions/v2/delete by a buyer only drops it from their inventory', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5185')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'Bought By Many', inventionDataFilename: 'many.inv' }),
+		})
+		const inventionId = ((await save.json()) as InventionSaveV9Result).Value?.Invention
+			.InventionId as number
+		for (const id of [5186, 5187, 5188]) await grantInvention(env.DB, id, inventionId)
+
+		const remove = async (auth: Record<string, string>) => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
+				method: 'POST',
+				headers: { ...auth, 'Content-Type': 'application/json' },
+				body: JSON.stringify({ InventionId: inventionId }),
+			})
+			return (await res.json()) as { Success: boolean; Error: string | null }
+		}
+		const shelf = async (id: string) => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/mine`, {
+				headers: await bearer(id),
+			})
+			return ((await res.json()) as SavedInvention[]).map((i) => i.InventionId)
+		}
+
+		expect(await remove(await bearer('5186'))).toEqual({
+			Value: null,
+			Success: true,
+			Error: null,
+			error_id: null,
+		})
+		expect(await shelf('5186')).not.toContain(inventionId)
+		// The creator and the other buyers still have it, and the count follows the rows.
+		expect(await shelf('5187')).toContain(inventionId)
+		expect(await shelf('5185')).toContain(inventionId)
+		const read = async () =>
+			exports.default.fetch(`${ORIGIN}/api/inventions/v1?inventionId=${inventionId}`)
+		expect(((await (await read()).json()) as SavedInvention).NumDownloads).toBe(2)
+		// Nothing left of theirs to remove.
+		expect(await remove(await bearer('5186'))).toMatchObject({
+			Success: false,
+			Error: 'Not your invention',
+		})
+
+		// Staff in the game drop their own copy; on the website (platform 4) it is a takedown,
+		// even for staff who own one.
+		expect(
+			await remove(await bearer('5187', ['moderator'], undefined, undefined, 0))
+		).toMatchObject({ Success: true })
+		expect(await shelf('5187')).not.toContain(inventionId)
+		expect((await read()).status).toBe(200)
+		expect(
+			await remove(await bearer('5188', ['moderator'], undefined, undefined, 4))
+		).toMatchObject({ Success: true })
+		expect((await read()).status).toBe(404)
+		// The takedown reaches 5188's shelf too, though the row is kept.
+		expect(await shelf('5188')).not.toContain(inventionId)
+	})
+
 	test('POST /api/inventions/v2/delete lets staff take down anyone’s invention, audited', async () => {
 		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
 			method: 'POST',
@@ -4345,38 +4393,65 @@ describe('public endpoints', () => {
 		})
 	})
 
-	test('POST /api/inventions/v2/delete leaves a buyer’s ownership row behind', async () => {
-		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
-			method: 'POST',
-			headers: { ...(await bearer('5183')), 'Content-Type': 'application/json' },
-			body: JSON.stringify({ name: 'Sold Then Binned', inventionDataFilename: 'sold.inv' }),
+	test('POST /api/inventions/v2/delete by the creator leaves it with its buyers', async () => {
+		const post = async (path: string, auth: Record<string, string>, body: unknown) => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/inventions/${path}`, {
+				method: 'POST',
+				headers: { ...auth, 'Content-Type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+			return (await res.json()) as InventionSaveV9Result
+		}
+		const get = async (path: string, auth: Record<string, string>) =>
+			exports.default.fetch(`${ORIGIN}/api/inventions/${path}`, { headers: auth })
+		const ids = async (path: string, sub: string) =>
+			((await (await get(path, await bearer(sub))).json()) as SavedInvention[]).map(
+				(i) => i.InventionId
+			)
+		const creator = await bearer('5183')
+		const saved = await post('v9/save', creator, {
+			name: 'Sold Then Binned',
+			inventionDataFilename: 'sold.inv',
 		})
-		const inventionId = ((await save.json()) as InventionSaveV9Result).Value?.Invention
-			.InventionId as number
-		await grantInvention(env.DB, 5184, inventionId)
+		const id = saved.Value!.Invention.InventionId
+		await post('v4/publish', creator, { InventionId: id, Accessibility: 1 })
+		await grantInvention(env.DB, 5184, id)
+		await grantInvention(env.DB, 5189, id)
 
-		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
-			method: 'POST',
-			headers: { ...(await bearer('5183')), 'Content-Type': 'application/json' },
-			body: JSON.stringify({ InventionId: inventionId }),
-		})
-		expect((await res.json()) as { Success: boolean }).toMatchObject({ Success: true })
+		expect(await post('v2/delete', creator, { InventionId: id })).toMatchObject({ Success: true })
 
-		// The purchase record is not rewritten by someone else's delete...
-		const owned = await env.DB.prepare(
-			'SELECT COUNT(*) AS n FROM inventory_invention WHERE invention_id = ?1'
-		)
-			.bind(inventionId)
-			.first<{ n: number }>()
-		expect(owned?.n).toBe(1)
+		// Gone for the creator, who can neither edit it, put it back on sale nor delete it again.
+		expect(await ids('v2/mine', '5183')).not.toContain(id)
+		for (const path of ['v4/publish', 'v2/unpublish', 'v2/delete']) {
+			expect(await post(path, creator, { InventionId: id, Accessibility: 1 })).toMatchObject({
+				Success: false,
+				Error: 'No such invention',
+			})
+		}
+		expect(await editInvention(env.DB, id, (i) => ({ ...i, IsPublished: true }))).toBeNull()
 
-		// ...but with no invention row behind it, it drops out of the buyer's shelf anyway.
-		const mine = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/mine`, {
-			headers: await bearer('5184'),
-		})
-		expect(((await mine.json()) as SavedInvention[]).map((i) => i.InventionId)).not.toContain(
-			inventionId
-		)
+		// Out of the store and the creator's portfolio, and not visible to a stranger.
+		expect(await ids('v2/search?value=Sold+Then+Binned', '5190')).not.toContain(id)
+		expect(await ids('v1/fromcreators?id=5183', '5190')).not.toContain(id)
+		expect(await ids(`v2/batch?id=${id}`, '5190')).toEqual([])
+
+		// The buyer still has it, and can load and build with it.
+		const buyer = await bearer('5184')
+		expect(await ids('v2/mine', '5184')).toContain(id)
+		expect(await ids(`v2/batch?id=${id}`, '5184')).toEqual([id])
+		expect((await get(`v1/version?inventionId=${id}&version=1`, buyer)).status).toBe(200)
+		expect(await (await get(`v1/fulllineageowner?id=${id}`, buyer)).json()).toBe(true)
+
+		// They can still drop their own copy, without touching the other buyer's.
+		expect(await post('v2/delete', buyer, { InventionId: id })).toMatchObject({ Success: true })
+		expect(await ids('v2/mine', '5184')).not.toContain(id)
+		expect(await ids('v2/mine', '5189')).toContain(id)
+
+		// Staff can still take it down after that, from everyone.
+		const staff = await bearer('5192', ['moderator'])
+		expect(await post('v2/delete', staff, { InventionId: id })).toMatchObject({ Success: true })
+		expect(await ids('v2/mine', '5189')).not.toContain(id)
+		expect((await get(`v1?inventionId=${id}`, staff)).status).toBe(404)
 	})
 
 	test('GET /api/inventions/v2/mine lists bought inventions alongside the caller’s own', async () => {

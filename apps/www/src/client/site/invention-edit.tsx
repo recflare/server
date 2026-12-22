@@ -683,7 +683,8 @@ function Editor({ inv }: { inv: Invention }) {
 			<section className="grid gap-3 rounded-3xl border border-dashed p-6">
 				<h2 className="font-display text-lg font-bold">Delete invention</h2>
 				<p className="text-sm text-muted-foreground">
-					It's removed for everyone. Players who bought it lose it. This can't be undone.
+					It leaves the store and your inventions. Players who bought it keep it. This can't be
+					undone.
 				</p>
 				<div>
 					<ConfirmButton
@@ -693,7 +694,7 @@ function Editor({ inv }: { inv: Invention }) {
 							</>
 						}
 						title={`Delete ${shownName || 'this invention'}?`}
-						description="It's deleted for everyone and comes out of the store. Players who bought it lose it from their lists. This can't be undone."
+						description="It comes out of the store and your inventions. Players who bought it keep it. This can't be undone."
 						confirmLabel="Delete invention"
 						pendingLabel="Deleting…"
 						onConfirm={remove}

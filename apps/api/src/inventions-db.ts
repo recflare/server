@@ -39,7 +39,8 @@ export const SCHEMA_DDL: string[] = [
 		creator_player_id INTEGER GENERATED ALWAYS AS (json_extract(data, '$.CreatorPlayerId')) VIRTUAL,
 		is_featured INTEGER GENERATED ALWAYS AS (json_extract(data, '$.IsFeatured')) VIRTUAL,
 		is_published INTEGER GENERATED ALWAYS AS (json_extract(data, '$.IsPublished')) VIRTUAL,
-		hide_from_player INTEGER GENERATED ALWAYS AS (json_extract(data, '$.HideFromPlayer')) VIRTUAL
+		hide_from_player INTEGER GENERATED ALWAYS AS (json_extract(data, '$.HideFromPlayer')) VIRTUAL,
+		deleted INTEGER NOT NULL DEFAULT 0
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_invention_id ON invention (id)`,
 	`CREATE INDEX IF NOT EXISTS idx_invention_creator ON invention (creator_player_id)`,
@@ -531,9 +532,16 @@ export async function createInvention(
 	bucket: R2Bucket,
 	input: NewInvention
 ): Promise<SavedInvention> {
-	// Sequential id: one past the current max (the table starts empty).
+	// Sequential id: one past the current max (the table starts empty). Deletes keep their
+	// row, but ones from before migrations/0042 didn't, and left their buyers' ownership rows
+	// behind — so an id somebody owns is taken too, or they would own this new invention.
 	const row = await db
-		.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS next FROM invention')
+		.prepare(
+			`SELECT MAX(
+				COALESCE((SELECT MAX(id) FROM invention), 0),
+				COALESCE((SELECT MAX(invention_id) FROM inventory_invention), 0)
+			) + 1 AS next`
+		)
 		.first<{ next: number }>()
 	const inventionId = row?.next ?? 1
 	const now = new Date().toISOString()
@@ -602,7 +610,9 @@ export async function getInventionsByCreator(
 	creatorPlayerId: number
 ): Promise<SavedInvention[]> {
 	const { results } = await db
-		.prepare('SELECT data FROM invention WHERE creator_player_id = ?1')
+		.prepare(
+			`SELECT data FROM invention WHERE creator_player_id = ?1 AND deleted = ${INVENTION_DELETED.no}`
+		)
 		.bind(creatorPlayerId)
 		.all<InventionRow>()
 	return results
@@ -617,9 +627,9 @@ export async function getInventionsByCreator(
  * never listed there (they own theirs through `CreatorPlayerId`), so the two sets are
  * disjoint in practice and merged by id anyway.
  *
- * Bought inventions are returned whatever their state: unpublished or hidden since the
- * purchase, they are still on the shelf of the player who paid for them. An owned id
- * with no invention row left (deleted) simply drops out. Newest first, like the other
+ * Bought inventions are returned whatever their state: unpublished, hidden or deleted by
+ * their creator since the purchase, they are still on the shelf of the player who paid for
+ * them. One taken down by staff drops out, as does an owned id with no invention row. Newest first, like the other
  * invention lists; not paginated.
  *
  * Each row is the stored record WITH the client's `RRInvention` laid over it
@@ -694,7 +704,7 @@ export async function getInventionsByCreators(
  * which the client runs when saving an invention BUILT OUT OF other inventions: it is
  * asking whether this player may use each piece. An invention is the player's if they
  * created it (`CreatorPlayerId`) or acquired it (a row in `inventory_invention`); an id
- * with no invention row is not owned, so a deleted or made-up id makes the whole answer
+ * with no invention row is not owned, so a taken-down or made-up id makes the whole answer
  * false.
  *
  * Ownership is the whole test — price and `GeneralPermission` deliberately don't enter
@@ -870,7 +880,7 @@ export async function getTopInventions(
 	if (counts.length === 0) return []
 
 	// getInventionsByIds answers in the order it is asked, so the ranking survives the
-	// load; ids with no invention row left (deleted) simply drop out.
+	// load; ids taken down or with no invention row simply drop out.
 	const ranked = await getInventionsByIds(
 		db,
 		counts.map((c) => c.inventionId)
@@ -1170,39 +1180,50 @@ export async function setInventionPrice(
 	return editInvention(db, inventionId, (invention) => ({ ...invention, Price: price }))
 }
 
+/** The `deleted` column (migrations/0042): who an invention has been deleted for. */
+export const INVENTION_DELETED = {
+	/** Live. */
+	no: 0,
+	/** Deleted by its creator: off their shelf and out of the store, kept by its buyers. */
+	byCreator: 1,
+	/** Gone for everyone; every read treats the row as absent. */
+	forEveryone: 2,
+} as const
+
 /**
- * Delete an invention (`v2/delete`), returning the record that was removed, or null
- * when there's no such row. The whole invention lives in the one JSON blob, so its
- * versions, tags and referenced-invention lists go with it in a single DELETE.
+ * Delete an invention (`v2/delete`). A SOFT delete: the row, its versions, its cheers and
+ * its blob all stay, and only the `deleted` column and the published state change. Keeping
+ * the row is also what keeps its id from being handed to the next save.
  *
- * Two things are deliberately LEFT behind.
+ * A creator's delete unpublishes it and takes it off their shelf, but the players who
+ * bought it keep it: `getMyInventions`, `ownsAllInventions` and the by-id reads still
+ * resolve it. When nobody bought it there is no one to keep it for, so it is gone outright,
+ * as is one staff take down (`forEveryone`), whoever bought it.
  *
- * The data blob in R2 stays: it is named by the file the creator uploaded through the
- * `storage` worker, and nothing here knows whether another record still points at that
- * name (a converted invention carries the same lineage, and a save that reuses a
- * filename reuses the object). An orphan blob costs storage; a missing one breaks
- * whatever still references it.
- *
- * The `inventory_invention` rows stay too — deleting a creator's invention must not
- * rewrite what other players bought. They already fall out of every list on their own:
- * `getMyInventions` resolves owned ids against this table and an id with no row left
- * simply drops out, and `ownsAllInventions` reads a missing row as not-owned. Purging
- * them would also erase the acquisition history that ranks the "top today" feed.
+ * Returns false when there was nothing to delete: no such row, or already deleted. A
+ * takedown still applies to one its creator deleted, since its buyers have it.
  */
 export async function deleteInvention(
 	db: D1Database,
-	inventionId: number
-): Promise<SavedInvention | null> {
-	const invention = await getInventionById(db, inventionId)
-	if (invention === null) return null
-	await db.batch([
-		db.prepare('DELETE FROM invention WHERE id = ?1').bind(inventionId),
-		db.prepare('DELETE FROM invention_interaction WHERE invention_id = ?1').bind(inventionId),
-		// Ids are reused (MAX(id) + 1), so history left behind would be served as the next
-		// invention's, and would win over its own archive (INSERT OR IGNORE).
-		db.prepare('DELETE FROM invention_version WHERE invention_id = ?1').bind(inventionId),
-	])
-	return invention
+	inventionId: number,
+	forEveryone = false
+): Promise<boolean> {
+	const { byCreator, forEveryone: gone, no } = INVENTION_DELETED
+	const deleted = forEveryone
+		? `${gone}`
+		: `CASE WHEN EXISTS (SELECT 1 FROM inventory_invention WHERE invention_id = ?1)
+			THEN ${byCreator} ELSE ${gone} END`
+	const { meta } = await db
+		.prepare(
+			`UPDATE invention
+			 SET deleted = ${deleted},
+			     data = json_set(data, '$.IsPublished', json('false'),
+			       '$.Accessibility', ${INVENTION_ACCESSIBILITY.private})
+			 WHERE id = ?1 AND ${forEveryone ? `deleted <> ${gone}` : `deleted = ${no}`}`
+		)
+		.bind(inventionId)
+		.run()
+	return meta.changes > 0
 }
 
 /**
@@ -1316,7 +1337,7 @@ export async function getInventionTagFilters(db: D1Database): Promise<InventionT
  * Look up a batch of inventions by id (`v2/batch?id=1&id=2`). Returns whatever
  * exists, in the order the ids were asked for; unknown ids are simply absent. The
  * caller decides who may see what — an unpublished invention is visible only to its
- * creator — so this returns the rows unfiltered.
+ * creator — so this returns the rows unfiltered, but for ones gone for everyone.
  */
 export async function getInventionsByIds(
 	db: D1Database,
@@ -1326,7 +1347,10 @@ export async function getInventionsByIds(
 	// One bound JSON array rather than a placeholder per id: D1 caps a statement at 100
 	// bound variables, and the top-today window or a big collection easily passes that.
 	const { results } = await db
-		.prepare(`SELECT data FROM invention WHERE id IN (SELECT value FROM json_each(?1))`)
+		.prepare(
+			`SELECT data FROM invention
+			 WHERE id IN (SELECT value FROM json_each(?1)) AND deleted <> ${INVENTION_DELETED.forEveryone}`
+		)
 		.bind(JSON.stringify(inventionIds))
 		.all<InventionRow>()
 
@@ -1606,7 +1630,7 @@ export async function addInventionVersion(
 			.bind(invention.InventionId, invention.CurrentVersionNumber, JSON.stringify(archived), now),
 		db
 			.prepare(
-				"UPDATE invention SET data = ?1 WHERE id = ?2 AND json_extract(data, '$.CurrentVersionNumber') = ?3"
+				"UPDATE invention SET data = ?1 WHERE id = ?2 AND json_extract(data, '$.CurrentVersionNumber') = ?3 AND deleted = 0"
 			)
 			.bind(JSON.stringify(updated), invention.InventionId, invention.CurrentVersionNumber),
 		...(versionNumber > MAX_INVENTION_VERSIONS
@@ -1627,8 +1651,9 @@ export async function addInventionVersion(
  * Read an invention, apply `build` to it and store the result, bumping ModifiedAt. The whole
  * record is one JSON blob, so the write is guarded on the version number that was read: if
  * a `v8/addversion` landed in between, the write matches no row, and rather than revert that
- * version this reads the record again and applies the change to it. Returns the stored
- * invention, or null when there's no such row. Throws if the record keeps changing under it.
+ * version this reads the record again and applies the change to it. Guarded on `deleted`
+ * too, so an edit can't put a deleted invention back on sale. Returns the stored invention,
+ * or null when there's no such row or it is deleted. Throws if the record keeps changing under it.
  */
 export async function editInvention(
 	db: D1Database,
@@ -1636,12 +1661,13 @@ export async function editInvention(
 	build: (invention: SavedInvention) => SavedInvention | Promise<SavedInvention>
 ): Promise<SavedInvention | null> {
 	for (let attempt = 0; attempt < 2; attempt++) {
-		const invention = await getInventionById(db, inventionId)
-		if (invention === null) return null
+		const found = await getInventionRecord(db, inventionId)
+		if (found === null || found.deleted) return null
+		const { invention } = found
 		const updated = { ...(await build(invention)), ModifiedAt: new Date().toISOString() }
 		const write = await db
 			.prepare(
-				"UPDATE invention SET data = ?1 WHERE id = ?2 AND json_extract(data, '$.CurrentVersionNumber') = ?3"
+				"UPDATE invention SET data = ?1 WHERE id = ?2 AND json_extract(data, '$.CurrentVersionNumber') = ?3 AND deleted = 0"
 			)
 			.bind(JSON.stringify(updated), inventionId, invention.CurrentVersionNumber)
 			.run()
@@ -1664,14 +1690,32 @@ export async function getInventionTags(
 	return invention === null ? null : (invention.Tags ?? [])
 }
 
-/** Look up a single invention by its numeric id, or null when there's no such row. */
+/**
+ * Look up a single invention by its numeric id, or null when there's no such row or it is
+ * gone for everyone. One its creator deleted is still found, for the players who bought it.
+ */
 export async function getInventionById(
 	db: D1Database,
 	inventionId: number
 ): Promise<SavedInvention | null> {
+	return (await getInventionRecord(db, inventionId))?.invention ?? null
+}
+
+/** {@link getInventionById}, plus whether its creator deleted it — for them it is gone. */
+export async function getInventionRecord(
+	db: D1Database,
+	inventionId: number
+): Promise<{ invention: SavedInvention; deleted: boolean } | null> {
 	const row = await db
-		.prepare('SELECT data FROM invention WHERE id = ?1')
+		.prepare(
+			`SELECT data, deleted FROM invention
+			 WHERE id = ?1 AND deleted <> ${INVENTION_DELETED.forEveryone}`
+		)
 		.bind(inventionId)
-		.first<InventionRow>()
-	return row ? (JSON.parse(row.data) as SavedInvention) : null
+		.first<InventionRow & { deleted: number }>()
+	if (row === null) return null
+	return {
+		invention: JSON.parse(row.data) as SavedInvention,
+		deleted: row.deleted !== INVENTION_DELETED.no,
+	}
 }

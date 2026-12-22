@@ -1,6 +1,7 @@
 export {
 	validateAndGetAccountId,
 	validateAndGetBuild,
+	validateAndGetPlatform,
 	validateAndGetPlus,
 	validateAndGetRoles,
 	validateAndGetVersion,

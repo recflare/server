@@ -14,8 +14,9 @@
  * way `CheerCount` is re-derived from `invention_interaction` on every cheer.
  *
  * The `econ` worker owns the schema/migration (apps/econ/migrations/
- * 0008_inventory_invention.sql) and is the only writer; `api` only reads, to fold bought
- * inventions into `GET /api/inventions/v2/mine`. Both import these helpers so the table
+ * 0008_inventory_invention.sql) and writes the grants; `api` reads them, to fold bought
+ * inventions into `GET /api/inventions/v2/mine`, and removes one when its owner deletes the
+ * invention from their inventory (`v2/delete`). Both import these helpers so the table
  * name and row shape live in one place — the same split as gifts-db.ts.
  */
 
@@ -57,7 +58,30 @@ export async function grantInvention(
 		)
 		.bind(accountId, inventionId, new Date().toISOString())
 		.run()
+	return syncInventionDownloads(db, inventionId)
+}
 
+/**
+ * Take a bought invention out of one player's inventory, leaving the invention itself and
+ * everyone else's ownership alone. Returns whether they had it. Resyncs `NumDownloads`,
+ * as a grant does. Getting it back means buying it again.
+ */
+export async function removeOwnedInvention(
+	db: D1Database,
+	accountId: number,
+	inventionId: number
+): Promise<boolean> {
+	const { meta } = await db
+		.prepare('DELETE FROM inventory_invention WHERE account_id = ?1 AND invention_id = ?2')
+		.bind(accountId, inventionId)
+		.run()
+	if (meta.changes === 0) return false
+	await syncInventionDownloads(db, inventionId)
+	return true
+}
+
+/** Re-derive an invention's `NumDownloads` from the rows here, and return it. */
+async function syncInventionDownloads(db: D1Database, inventionId: number): Promise<number> {
 	const row = await db
 		.prepare('SELECT COUNT(*) AS n FROM inventory_invention WHERE invention_id = ?1')
 		.bind(inventionId)

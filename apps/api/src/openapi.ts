@@ -861,17 +861,19 @@ export const UnpublishInventionRequest = z.object({
 
 /** `POST /api/inventions/v2/delete` JSON body — the id and nothing else. */
 export const DeleteInventionRequest = z.object({
-	InventionId: z.int().describe('The invention to delete; the caller must have created it'),
+	InventionId: z
+		.int()
+		.describe('The invention to delete, or to drop from the inventory of a caller who bought it'),
 })
 
 /**
  * What `v2/delete` answers — the same `{ Value, Success, Error, error_id }` envelope the
  * other newer-client invention routes use, with `Value` always null. The invention is
- * gone, so there is nothing for the client to redraw from: it reads `Success`, and
- * `Error` when that is false.
+ * gone (or out of the caller's inventory), so there is nothing for the client to redraw
+ * from: it reads `Success`, and `Error` when that is false.
  */
 export const InventionDeleteResult = z.object({
-	Value: z.null().describe('Always null — the invention no longer exists'),
+	Value: z.null().describe('Always null — there is no invention to redraw from'),
 	Success: z.boolean(),
 	Error: z.string().nullable().describe('The refusal message; null on success'),
 	error_id: z.string().nullable().describe('Always null'),

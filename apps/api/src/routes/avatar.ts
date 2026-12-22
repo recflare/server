@@ -6,11 +6,13 @@ import {
 	getOutfit,
 	getOutfits,
 	getOutfitsByAccounts,
+	getOwnedInventionIds,
 	inventionDescriptionRejection,
 	inventionLongDescriptionRejection,
 	inventionNameRejection,
 	inventionTagRejection,
 	MAX_BULK_OUTFIT_ACCOUNTS,
+	removeOwnedInvention,
 	setOutfit,
 	writeAuditLog,
 } from '@repo/domain'
@@ -33,7 +35,14 @@ import {
 	toQuestCustomAvatarItem,
 	updateCustomAvatarItem,
 } from '../custom-avatar-items-db'
-import { authedId, authedPlus, authedRoles, authedStaff, unauthorized } from '../http'
+import {
+	authedFromWeb,
+	authedId,
+	authedPlus,
+	authedRoles,
+	authedStaff,
+	unauthorized,
+} from '../http'
 import {
 	addInventionVersion,
 	createInvention,
@@ -41,6 +50,7 @@ import {
 	getDormSkinIds,
 	getFeaturedInventions,
 	getInventionById,
+	getInventionRecord,
 	getInventionsByCreators,
 	getInventionsByIds,
 	getInventionsByRoom,
@@ -286,12 +296,15 @@ async function creatorsInventionResult(
 	if (playerId === null) return { rejection: 'Unauthorized', status: 401 }
 	if (Number.isNaN(inventionId)) return { rejection: 'inventionId is required', status: 400 }
 
-	const invention = await getInventionById(c.env.DB, inventionId)
-	if (invention === null) return { rejection: 'No such invention', status: 404 }
+	const found = await getInventionRecord(c.env.DB, inventionId)
+	if (found === null) return { rejection: 'No such invention', status: 404 }
+	const { invention, deleted } = found
 	if (invention.CreatorPlayerId !== playerId) {
 		if (allowStaff && (await authedStaff(c))) return { invention, playerId, byStaff: true }
 		return { rejection: 'Not your invention', status: 403 }
 	}
+	// Kept only for the players who bought it; its creator deleted it.
+	if (deleted) return { rejection: 'No such invention', status: 404 }
 	return { invention, playerId, byStaff: false }
 }
 
@@ -479,9 +492,16 @@ async function visibleInventions(c: Context<App>, ids: number[]): Promise<Listed
 	const playerId = await authedId(c)
 	const staff = await authedStaff(c)
 	const inventions = await getInventionsByIds(c.env.DB, ids)
-	return inventions
-		.filter((i) => i.IsPublished || staff || (playerId !== null && i.CreatorPlayerId === playerId))
-		.map(withClientInvention)
+	const visible = (i: SavedInvention) =>
+		i.IsPublished || staff || (playerId !== null && i.CreatorPlayerId === playerId)
+	// A buyer keeps what they bought after it is unpublished or its creator deletes it. Only
+	// looked up when something would otherwise be left out.
+	const owned = new Set(
+		playerId === null || inventions.every(visible)
+			? []
+			: await getOwnedInventionIds(c.env.DB, playerId)
+	)
+	return inventions.filter((i) => visible(i) || owned.has(i.InventionId)).map(withClientInvention)
 }
 
 // ---- Avatar gifts ----------------------------------------------------------
@@ -1492,7 +1512,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 	// A batch of inventions by id (`?id=1&id=2`, and each `id` may itself be a
 	// comma-separated list). Unknown ids are dropped rather than 404ing, and an empty
 	// request is an empty list. Auth is optional and only widens what you see: an
-	// unpublished invention comes back only to its creator or staff. Bare array.
+	// unpublished invention comes back only to its creator, its buyers or staff. Bare array.
 	.get(
 		'/api/inventions/v2/batch',
 		describeRoute({
@@ -1501,7 +1521,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			description:
 				'Look up several inventions at once. Unknown ids are dropped rather than 404ing, ' +
 				'and an empty request is an empty list. Auth is optional and only widens what you ' +
-				'see: an unpublished invention comes back only to its creator or staff.',
+				'see: an unpublished invention comes back only to its creator, its buyers or staff.',
 			parameters: [intQuery('id', 'Repeatable; each value may be a comma-separated list of ids')],
 			responses: {
 				200: json(
@@ -1524,7 +1544,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				'`GET /api/inventions/v2/batch` with the repeated `id` posted as a form instead of ' +
 				'the query string. Unknown ids are dropped, including official-game ids that have ' +
 				'no local invention; auth is optional and adds unpublished inventions for their ' +
-				'creator or staff.',
+				'creator, their buyers or staff.',
 			requestBody: form(InventionBatchRequest, 'The invention ids to resolve'),
 			responses: {
 				200: json(
@@ -3006,27 +3026,28 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 	)
 
 	// Delete an invention. The newer client's shape: a POST with a PascalCase body
-	// carrying nothing but the id. Auth-gated, creator only — the only thing that may
-	// remove an invention is the account that made it, not a co-owner and not a buyer.
+	// carrying nothing but the id. Creator and buyer post the same id, so who is asking
+	// decides what goes: the creator deletes the invention, a buyer only drops it from
+	// their own inventory.
 	//
-	// The record and everything inside it (versions, tags, referenced-invention lists)
-	// go in one DELETE; the data blob in R2 and the `inventory_invention` rows of
-	// players who bought it are left alone. See `deleteInvention` for why.
+	// Deletes are soft. The creator's leaves the invention with the players who bought it;
+	// a staff takedown takes it from them too. See `deleteInvention`.
 	.post(
 		'/api/inventions/v2/delete',
 		describeRoute({
 			tags: ['Inventions'],
 			summary: 'Delete an invention',
 			description:
-				'Creator only — a buyer or a co-owner cannot delete someone else’s invention — ' +
-				'except staff (a `moderator`/`developer` token), whose takedown is audit-logged. ' +
-				'The record goes entirely: its versions, tags and referenced-invention lists live ' +
-				'in the same row.\n\n' +
-				'What survives is deliberate. The data blob stays in storage, because nothing ' +
-				'here knows whether another record still points at that filename. The ownership ' +
-				'rows of players who bought it stay too — a delete must not rewrite what someone ' +
-				'else paid for — and they fall out of every list on their own, since an owned id ' +
-				'with no invention row behind it is skipped.\n\n' +
+				'What goes depends on the caller. A player who BOUGHT the invention only drops it ' +
+				'from their own inventory: the invention and every other owner are untouched, and ' +
+				'getting it back means buying it again. The creator deletes the invention itself, ' +
+				'as do staff (a `moderator`/`developer` token), whose takedown is audit-logged — ' +
+				'except that staff who own a copy drop just the copy when asking from the game ' +
+				'rather than the website. Anyone else is refused.\n\n' +
+				'The creator’s delete unpublishes it and takes it off their own shelf for good, but ' +
+				'the players who bought it KEEP it: it stays in their `v2/mine`, loadable and ' +
+				'usable. One nobody bought is simply gone. A staff takedown is gone for everyone, ' +
+				'buyers included. The row is kept either way, so an id is never reused.\n\n' +
 				'Answers the `{ Value, Success, Error, error_id }` envelope the other v2+ ' +
 				'invention routes use, with `Value` NULL: the invention is gone, so there is ' +
 				'nothing to redraw from and the client reads only `Success`. Refusals — an ' +
@@ -3050,6 +3071,22 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				typeof body.InventionId === 'number' ? body.InventionId : Number.NaN,
 				true
 			)
+
+			// Not the caller's own invention: if they bought it, "delete" means their copy.
+			// Staff on the website mean the takedown even when they own one; in the game the
+			// button is on their own shelf.
+			const notCreator =
+				'rejection' in gate ? gate.status === 403 : gate.byStaff && !(await authedFromWeb(c))
+			if (notCreator) {
+				const playerId = await authedId(c)
+				if (
+					playerId !== null &&
+					(await removeOwnedInvention(c.env.DB, playerId, body.InventionId as number))
+				) {
+					return c.json(inventionDeleteResult())
+				}
+			}
+
 			// As on those two: only a missing token is a transport failure. An unknown
 			// invention or someone else's is a domain answer the client reads out of the
 			// envelope, where the message reaches a human.
@@ -3059,10 +3096,10 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 					: c.json(inventionDeleteResult(gate.rejection))
 			}
 
-			// The gate already loaded the row, so a null here is a race — someone deleted it
+			// The gate already loaded the row, so a false here is a race — someone deleted it
 			// between the two reads — and lands where the client would put it anyway: gone.
-			const deleted = await deleteInvention(c.env.DB, gate.invention.InventionId)
-			if (deleted !== null && gate.byStaff) {
+			const deleted = await deleteInvention(c.env.DB, gate.invention.InventionId, gate.byStaff)
+			if (deleted && gate.byStaff) {
 				await writeAuditLog(c.env.DB, {
 					playerId: gate.playerId,
 					action: 'delete_invention',
@@ -3073,8 +3110,6 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 					},
 				})
 			}
-			return c.json(
-				deleted === null ? inventionDeleteResult('No such invention') : inventionDeleteResult()
-			)
+			return c.json(deleted ? inventionDeleteResult() : inventionDeleteResult('No such invention'))
 		}
 	)
