@@ -3049,6 +3049,26 @@ describe('rooms endpoints', () => {
 		expect(await roleOf(852)).toBeUndefined()
 	})
 
+	it('PUT /rooms/:id/roles/:accountId with role=0 lets a co-owner step down, but not the owner', async () => {
+		expect((await putForm('/rooms/2/roles/853/invite', { role: '30' }, '1')).status).toBe(200)
+		expect((await putForm('/rooms/2/roles/853', { role: '30' }, '853')).status).toBe(200)
+		expect(await storedRoleOf(2, 853)).toMatchObject({ Role: 30, InvitedRole: 0 })
+
+		// The invite is long spent, so this is giving the role up rather than declining one.
+		const left = await envOf(await putForm('/rooms/2/roles/853', { role: '0' }, '853'))
+		expect(left).toMatchObject({ success: true, error: '' })
+		expect(
+			(left.value?.Roles as Array<{ AccountId: number }>).some((r) => r.AccountId === 853)
+		).toBe(false)
+		expect(await storedRoleOf(2, 853)).toBeUndefined()
+
+		// The owner cannot abandon the room this way — ownership moves only by transfer.
+		expect(await envOf(await putForm('/rooms/2/roles/1', { role: '0' }, '1'))).toMatchObject({
+			success: false,
+		})
+		expect(await storedRoleOf(2, 1)).toMatchObject({ Role: 255 })
+	})
+
 	it('accepting an invite pushes a RoomUpdate to everyone in the room', async () => {
 		type Sent = {
 			playerId: number

@@ -1410,7 +1410,8 @@ export async function setRoomRole(
  *    {@link transferRoomOwnership} and nowhere else. Without this a co-owner could remove the
  *    creator's entry, and on an older room whose creator has no entry at all they could not —
  *    so the check is on `CreatorAccountId` as well as on the tier.
- *  - A CO-OWNER entry, unless the caller is the room's owner. Co-owners are peers: letting one
+ *  - A CO-OWNER entry, unless the caller is the room's owner or that co-owner themselves,
+ *    stepping down. Co-owners are peers: letting one
  *    remove another means whichever of them asks first wins, and the room's owner is the only
  *    person who is not a peer of theirs. A co-owner may still revoke the helper tiers.
  *
@@ -1442,7 +1443,13 @@ export async function removeRoomRole(
 
 	const entry = roles[index]
 	if (entry.Role === Role.Creator) return null
-	if (entry.Role === Role.CoOwner && !isRoomOwner(room, removedByAccountId)) return null
+	if (
+		entry.Role === Role.CoOwner &&
+		targetAccountId !== removedByAccountId &&
+		!isRoomOwner(room, removedByAccountId)
+	) {
+		return null
+	}
 
 	roles.splice(index, 1)
 	const updated: Room = { ...room, Roles: roles }

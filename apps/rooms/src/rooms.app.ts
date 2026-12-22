@@ -3107,7 +3107,8 @@ const app = new Hono<App>()
 	//   - the room's owner/co-owner GRANTING a role to somebody else, which takes effect
 	//     immediately — the helper tiers are theirs to hand out;
 	//   - the invited player ANSWERING their own standing co-owner invite, accepting it by
-	//     naming the offered tier or declining with `role=0`.
+	//     naming the offered tier or declining with `role=0` — or giving up a role they
+	//     already hold, also with `role=0`.
 	//
 	// Which one it is comes from whether the path account IS the caller. CoOwner is the one
 	// tier a grant cannot reach: it has to be offered (`…/invite`) and accepted, so the
@@ -3152,6 +3153,10 @@ const app = new Hono<App>()
 				'that this takes any role they already held with it. No entry, no invite standing,',
 				'and the wrong role are all the same rejection, so probing tells the caller nothing.',
 				'',
+				'**A player giving up their own role** — `role=0` on their own entry when they already',
+				'hold one, co-owners included. The entry is removed, along with any pending invite on',
+				'it. The room’s owner is refused: ownership moves only by transfer.',
+				'',
 				'Everyone standing in the room right now gets the `RoomUpdate` push, and so does the',
 				'affected player wherever they are — a role change alters what the room lets people',
 				'do, and every client showing it re-renders from the room they are pushed. The',
@@ -3164,13 +3169,14 @@ const app = new Hono<App>()
 					name: 'accountId',
 					in: 'path',
 					required: true,
-					description: 'The player whose role changes — the caller’s own id to answer an invite',
+					description:
+						'The player whose role changes — the caller’s own id to answer an invite or step down',
 					schema: { type: 'string', pattern: '^[0-9]+$' },
 				},
 			],
 			requestBody: form(
 				RoleRequest,
-				'The role tier; 0 or absent to revoke, or 0 to decline your own invite'
+				'The role tier; 0 or absent to revoke, or 0 to decline your own invite or give up your own role'
 			),
 			responses: {
 				200: json(RoomEnvelope, 'The updated room, or a rejection with `success: false`'),
@@ -3200,12 +3206,22 @@ const app = new Hono<App>()
 
 			// Acting on your OWN entry is answering an invite — the only thing a player with
 			// no standing in the room may do here, and the only way a co-owner role is ever
-			// taken. An owner targeting themselves lands here too, and has no invite to answer.
+			// taken — or giving up a role you already hold.
 			if (targetAccountId === accountId) {
 				// Answering an invite still has to NAME the answer: accepting names the tier offered
 				// and declining is an explicit `role=0`. An empty body is a removal, and removing
 				// your own entry is not what this branch does.
 				if (!namesRole) return roomEnvelope(c, null, 'You must provide a valid role!')
+				// `role=0` from someone who already HOLDS a role is them giving it up, not declining:
+				// an accepted invite is spent, so there is nothing left to answer. Any invite still
+				// standing on the entry goes with it. The owner is refused — ownership only transfers.
+				const own = roomRoles(room).find((r) => r.AccountId === accountId)
+				if (role === Role.None && own && own.Role !== Role.None) {
+					const left = await removeRoomRole(c.env.DB, roomId, accountId, accountId, room)
+					if (!left) return roomEnvelope(c, null, 'You cannot remove that role!')
+					await pushRoomUpdateToRoom(c, roomId, left, [accountId])
+					return roomEnvelope(c, left)
+				}
 				const answered = await answerRoomRoleInvite(c.env.DB, roomId, accountId, role, room)
 				if (!answered) return roomEnvelope(c, null, 'You have no such invite to this room!')
 				await pushRoomUpdateToRoom(c, roomId, answered)
@@ -3217,10 +3233,10 @@ const app = new Hono<App>()
 
 			// `role=0` on SOMEONE ELSE'S entry is the owner-side revoke: there is no "holds no
 			// role" tier, so removing the role means removing the record. (The same value on your
-			// own entry is a decline, handled above — whose entry it is, is what tells them
-			// apart.) `removeRoomRole` owns the two protections: ownership is never revoked this
-			// way, and only the room's owner may revoke a co-owner, so co-owners cannot strip
-			// each other.
+			// own entry is a decline or stepping down, handled above — whose entry it is, is what
+			// tells them apart.) `removeRoomRole` owns the two protections: ownership is never
+			// revoked this way, and only the room's owner may revoke a co-owner, so co-owners
+			// cannot strip each other.
 			if (role === Role.None) {
 				const removed = await removeRoomRole(c.env.DB, roomId, targetAccountId, accountId, room)
 				if (!removed) return roomEnvelope(c, null, 'You cannot remove that role!')
