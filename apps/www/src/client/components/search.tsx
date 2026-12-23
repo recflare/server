@@ -1,5 +1,5 @@
 import { CalendarDays, DoorOpen, Footprints, Search, Users } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 
 import { PlayerAvatar } from '@/components/app/data'
 import { EmptyState, ErrorState } from '@/components/app/feedback'
@@ -23,16 +23,25 @@ import { cn } from '@/lib/utils'
 import type { ReactNode } from 'react'
 import type { GameEvent } from './event-card'
 
-export type SearchTab = 'people' | 'events' | 'rooms' | 'clubs'
+type SearchKind = 'people' | 'rooms' | 'events' | 'clubs'
+export type SearchTab = 'all' | SearchKind
 
 const TABS: Array<[SearchTab, string]> = [
+	['all', 'All'],
 	['people', 'People'],
-	['events', 'Events'],
 	['rooms', 'Rooms'],
+	['events', 'Events'],
 	['clubs', 'Clubs'],
 ]
 
+/** What All searches, in the order it lists them. */
+const KINDS = TABS.filter((t): t is [SearchKind, string] => t[0] !== 'all')
+/** How many of each kind All lists; a kind's own tab lists `TAKE`. */
+const TAKE_EACH = 5
+const TAKE = 10
+
 const HINTS: Record<SearchTab, string> = {
+	all: 'Search players, rooms, events and clubs.',
 	people: 'Search players by username.',
 	events: 'Search public events by name or description.',
 	rooms: 'Search rooms by name.',
@@ -46,14 +55,16 @@ let lastText = ''
 function readTab(): SearchTab {
 	try {
 		const v = sessionStorage.getItem(TAB_KEY)
-		return TABS.some(([k]) => k === v) ? (v as SearchTab) : 'people'
+		return TABS.some(([k]) => k === v) ? (v as SearchTab) : 'all'
 	} catch {
-		return 'people'
+		return 'all'
 	}
 }
 
 /** One row as the modal lists it. */
 export interface SearchRow {
+	/** the heading above this row: the first of its kind in All */
+	heading?: string
 	key: string
 	/** where Enter / a click goes; null = show `details` inline instead */
 	href: string | null
@@ -77,17 +88,18 @@ interface FoundRoom {
 	Stats?: { VisitCount?: number }
 }
 
-/** Run one tab's search (the search modal); at most 10 rows. */
-export async function runSearch(
-	tab: SearchTab,
+/** Search one kind; at most `take` rows. */
+async function searchKind(
+	tab: SearchKind,
 	text: string,
 	hosts: ReturnType<typeof useConfig>['hosts'],
-	signal: AbortSignal
+	signal: AbortSignal,
+	take: number
 ): Promise<SearchRow[]> {
 	const q = encodeURIComponent(text)
 	if (tab === 'people') {
 		const people = await searchPlayers(hosts.accounts, text, signal)
-		return people.slice(0, 10).map((p) => ({
+		return people.slice(0, take).map((p) => ({
 			key: `p${p.accountId}`,
 			href: `/u/${encodeURIComponent(p.username)}`,
 			media: (
@@ -102,13 +114,16 @@ export async function runSearch(
 		}))
 	}
 	if (tab === 'events') {
-		const list = await call<unknown>(`${hosts.api}/api/playerevents/v1/search?query=${q}&take=10`, {
-			signal,
-		})
+		const list = await call<unknown>(
+			`${hosts.api}/api/playerevents/v1/search?query=${q}&take=${take}`,
+			{
+				signal,
+			}
+		)
 		const now = Date.now()
 		return (Array.isArray(list) ? (list as GameEvent[]) : [])
 			.filter((e) => e && typeof e.PlayerEventId === 'number' && e.Accessibility === 1)
-			.slice(0, 10)
+			.slice(0, take)
 			.map((e) => {
 				const live = Date.parse(e.StartTime) <= now && now <= Date.parse(e.EndTime)
 				return {
@@ -142,7 +157,7 @@ export async function runSearch(
 	if (tab === 'rooms') {
 		// the prefix search (an index seek) rather than the substring `/rooms/search`, which reads
 		// every public room per call
-		const r = await call<unknown>(`${hosts.rooms}/rooms/search/name?query=${q}&take=10`, {
+		const r = await call<unknown>(`${hosts.rooms}/rooms/search/name?query=${q}&take=${take}`, {
 			signal,
 		})
 		const list: FoundRoom[] = Array.isArray(r)
@@ -150,7 +165,7 @@ export async function runSearch(
 			: Array.isArray((r as { Results?: unknown }).Results)
 				? (r as { Results: FoundRoom[] }).Results
 				: []
-		return list.slice(0, 10).map((room) => ({
+		return list.slice(0, take).map((room) => ({
 			key: `r${room.RoomId}`,
 			href: roomHref(room.RoomId, room.Name),
 			media: (
@@ -169,11 +184,11 @@ export async function runSearch(
 		}))
 	}
 	if (!hosts.clubs) throw new Error("Club search isn't available yet.")
-	const r = await call<{ Clubs?: unknown }>(`${hosts.clubs}/club/search?query=${q}&count=10`, {
+	const r = await call<{ Clubs?: unknown }>(`${hosts.clubs}/club/search?query=${q}&count=${take}`, {
 		signal,
 	})
 	const clubs = Array.isArray(r.Clubs) ? (r.Clubs as Club[]) : []
-	return clubs.slice(0, 10).map((c) => ({
+	return clubs.slice(0, take).map((c) => ({
 		key: `c${c.ClubId}`,
 		href: `/clubs/${c.ClubId}`,
 		media: (
@@ -190,6 +205,37 @@ export async function runSearch(
 			</span>
 		),
 	}))
+}
+
+/**
+ * Run a tab's search. All asks for every kind at once and lists what answered; the kinds that
+ * didn't are named in `failed`, and it only throws when none did.
+ */
+async function runSearch(
+	tab: SearchTab,
+	text: string,
+	hosts: ReturnType<typeof useConfig>['hosts'],
+	signal: AbortSignal
+): Promise<{ rows: SearchRow[]; failed: string[] }> {
+	if (tab !== 'all') return { rows: await searchKind(tab, text, hosts, signal, TAKE), failed: [] }
+	const kinds = KINDS.filter(([kind]) => kind !== 'clubs' || hosts.clubs)
+	const found = await Promise.allSettled(
+		kinds.map(([kind]) => searchKind(kind, text, hosts, signal, TAKE_EACH))
+	)
+	const rows: SearchRow[] = []
+	const failed: string[] = []
+	let reason: unknown
+	found.forEach((r, i) => {
+		const label = kinds[i]![1]
+		if (r.status === 'fulfilled')
+			rows.push(...r.value.map((row, j) => (j === 0 ? { ...row, heading: label } : row)))
+		else {
+			failed.push(label.toLowerCase())
+			reason = r.reason
+		}
+	})
+	if (failed.length === kinds.length) throw reason
+	return { rows, failed }
 }
 
 /** The header's one search bar: looks like an input, opens the search modal. */
@@ -243,6 +289,7 @@ function SearchDialog({ onClose }: { onClose: () => void }) {
 	const [text, setText] = useState(lastText)
 	const [tab, setTabState] = useState<SearchTab>(readTab)
 	const [rows, setRows] = useState<SearchRow[] | null>(null)
+	const [failed, setFailed] = useState<string[]>([])
 	const [loading, setLoading] = useState(false)
 	const [error, setError] = useState<string | null>(null)
 	const [active, setActive] = useState(0)
@@ -267,6 +314,7 @@ function SearchDialog({ onClose }: { onClose: () => void }) {
 		setActive(0)
 		setExpanded(null)
 		setError(null)
+		setFailed([])
 		if (!q) {
 			setRows(null)
 			setLoading(false)
@@ -277,7 +325,9 @@ function SearchDialog({ onClose }: { onClose: () => void }) {
 		const t = window.setTimeout(() => {
 			runSearch(tab, q, hosts, ctl.signal)
 				.then((r) => {
-					setRows(r)
+					if (ctl.signal.aborted) return
+					setRows(r.rows)
+					setFailed(r.failed)
 					setLoading(false)
 				})
 				.catch((e: unknown) => {
@@ -336,7 +386,7 @@ function SearchDialog({ onClose }: { onClose: () => void }) {
 			>
 				<DialogTitle className="sr-only">Search</DialogTitle>
 				<DialogDescription className="sr-only">
-					Search people, events, rooms and clubs. Use the arrow keys to move and Enter to open.
+					Search people, rooms, events and clubs. Use the arrow keys to move and Enter to open.
 				</DialogDescription>
 				<div className="flex items-center gap-2 border-b px-3">
 					<Search className="size-4 shrink-0 text-muted-foreground" />
@@ -381,37 +431,59 @@ function SearchDialog({ onClose }: { onClose: () => void }) {
 					) : rows && rows.length === 0 ? (
 						<EmptyState icon={Search} className="border-0 py-8">
 							No results for “{q}”.
+							{failed.length ? ` Couldn't search ${failed.join(' or ')}.` : null}
 						</EmptyState>
 					) : (
-						<ul ref={listRef} role="listbox" aria-label={`${tab} results`} className="grid gap-0.5">
-							{(rows ?? []).map((r, i) => (
-								<li
-									key={r.key}
-									role="option"
-									data-index={i}
-									aria-selected={i === active}
-									onMouseEnter={() => setActive(i)}
-									onClick={() => open(r)}
-									className={cn(
-										'cursor-pointer rounded-lg px-2 py-2',
-										i === active && 'bg-accent text-accent-foreground'
-									)}
-								>
-									<div className="flex items-center gap-3">
-										{r.media}
-										<div className="grid min-w-0 flex-1 leading-tight">
-											<span className="truncate font-medium">{r.title}</span>
-											{r.meta ? (
-												<span className="truncate text-xs text-muted-foreground">{r.meta}</span>
+						<>
+							<ul
+								ref={listRef}
+								role="listbox"
+								aria-label={`${tab} results`}
+								className="grid gap-0.5"
+							>
+								{(rows ?? []).map((r, i) => (
+									<Fragment key={r.key}>
+										{r.heading ? (
+											<li
+												role="presentation"
+												className="px-2 pt-3 pb-1 text-xs font-semibold text-muted-foreground first:pt-1"
+											>
+												{r.heading}
+											</li>
+										) : null}
+										<li
+											role="option"
+											data-index={i}
+											aria-selected={i === active}
+											onMouseEnter={() => setActive(i)}
+											onClick={() => open(r)}
+											className={cn(
+												'cursor-pointer rounded-lg px-2 py-2',
+												i === active && 'bg-accent text-accent-foreground'
+											)}
+										>
+											<div className="flex items-center gap-3">
+												{r.media}
+												<div className="grid min-w-0 flex-1 leading-tight">
+													<span className="truncate font-medium">{r.title}</span>
+													{r.meta ? (
+														<span className="truncate text-xs text-muted-foreground">{r.meta}</span>
+													) : null}
+												</div>
+											</div>
+											{expanded === r.key && r.details ? (
+												<div className="mt-2 rounded-lg bg-muted/50 p-3">{r.details}</div>
 											) : null}
-										</div>
-									</div>
-									{expanded === r.key && r.details ? (
-										<div className="mt-2 rounded-lg bg-muted/50 p-3">{r.details}</div>
-									) : null}
-								</li>
-							))}
-						</ul>
+										</li>
+									</Fragment>
+								))}
+							</ul>
+							{failed.length ? (
+								<p className="px-2 pt-3 pb-1 text-xs text-muted-foreground">
+									Couldn't search {failed.join(' or ')}.
+								</p>
+							) : null}
+						</>
 					)}
 				</div>
 			</DialogContent>

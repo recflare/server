@@ -1,4 +1,4 @@
-import { CalendarDays, Camera, DoorOpen, House, UserRound, Users } from 'lucide-react'
+import { CalendarDays, Camera, DoorOpen, House, Shield, UserRound, Users } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
 import { PlayerAvatar } from '@/components/app/data'
@@ -6,9 +6,9 @@ import { EmptyState, ErrorState } from '@/components/app/feedback'
 import { Page } from '@/components/app/page'
 import { IconTabs } from '@/components/app/tab-bars'
 import { BLEED, FadeBackdrop } from '@/components/backdrop'
-import { StaffNotice } from '@/components/media'
 import { PhotoFeedSkeleton, RecordFeed } from '@/components/photo-feed'
 import { RoomCard, RoomCardSkeleton, RoomGrid } from '@/components/room-card'
+import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { call } from '@/lib/api'
 import { useConfig } from '@/lib/config'
@@ -156,6 +156,13 @@ function Profile({ player: p }: { player: PlayerSummary }) {
 							<Subscribers accountId={p.accountId} />
 						</div>
 					</div>
+					{session.status === 'signedIn' && session.roles.staff ? (
+						<Button asChild>
+							<a href={`${hosts.admin}/players/${p.accountId}?tab=moderation`}>
+								<Shield /> Open on the staff site
+							</a>
+						</Button>
+					) : null}
 				</div>
 			</section>
 			<div className="relative -mt-28 grid gap-6 lg:-mt-32">
@@ -164,11 +171,6 @@ function Profile({ player: p }: { player: PlayerSummary }) {
 			</div>
 			{tab === 'photos' ? <ProfilePhotos accountId={p.accountId} /> : null}
 			{tab === 'rooms' ? <ProfileRooms accountId={p.accountId} /> : null}
-			{session.status === 'signedIn' && session.roles.staff ? (
-				<StaffNotice href={`${hosts.admin}/players/${p.accountId}?tab=moderation`}>
-					Gifts, account fixes and moderation history for @{p.username} are on the staff site.
-				</StaffNotice>
-			) : null}
 		</Page>
 	)
 }

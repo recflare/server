@@ -1095,6 +1095,19 @@ describe('clubs endpoints', () => {
 		}
 	})
 
+	test('answers browsers with CORS, as the website calls it from another origin', async () => {
+		for (const path of [
+			'/club/search?query=a',
+			'/club/999999',
+			'/subscription/subscriberCount/42',
+		]) {
+			const res = await exports.default.fetch(`${ORIGIN}${path}`, {
+				headers: { Origin: 'https://www.example.com' },
+			})
+			expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
+		}
+	})
+
 	test('GET /club/search filters by category/query and sorts', async () => {
 		type Result = {
 			Clubs: Array<{ ClubId: number; Name: string; Category: string }>
