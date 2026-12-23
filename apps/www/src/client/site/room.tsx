@@ -39,7 +39,7 @@ import { call, messageOf } from '@/lib/api'
 import { isJpegOrPng } from '@/lib/badge'
 import { useConfig } from '@/lib/config'
 import { imageUrl } from '@/lib/domain'
-import { cn, localDate, localDateTime, plural, roomName } from '@/lib/format'
+import { cn, localDate, localDateTime, plural, roomName, roomTags } from '@/lib/format'
 import { useResource } from '@/lib/hooks'
 import { accessibilityLabel } from '@/lib/labels'
 import { roomHref } from '@/lib/links'
@@ -229,7 +229,7 @@ function PublicView({ room: r, staff }: { room: Room; staff: ReactNode }) {
 	const { hosts } = useConfig()
 	const { query, pathname, search } = useLocation()
 	const tab = roomTab(query.get('tab'))
-	const tags = (r.Tags ?? []).map((t) => `#${t.Tag}`)
+	const tags = roomTags(r.Tags).map((t) => `#${t}`)
 	const base = roomHref(r.RoomId, r.Name)
 	const name = useNames(hosts.accounts, [r.CreatorAccountId])
 	const creator = name(r.CreatorAccountId)
@@ -527,7 +527,7 @@ function OwnerView({ initial }: { initial: Room }) {
 									['Max players', room.MaxPlayers ?? '—'],
 									['Cloning', room.CloningAllowed ? 'Anyone may clone it' : 'Not allowed'],
 									['Plays on', plays.length ? plays.join(', ') : 'No platform is enabled'],
-									['Tags', (room.Tags ?? []).map((t) => t.Tag).join(', ') || 'None'],
+									['Tags', roomTags(room.Tags).join(', ') || 'None'],
 									['Created', localDate(room.CreatedAt, ', ')],
 								]}
 							/>

@@ -7,6 +7,27 @@ import { RoomCard } from './room-card'
 
 const room = { RoomId: 5, Name: 'Treehouse', CreatorAccountId: 77 }
 
+describe('RoomCard tags', () => {
+	it('leaves out system tags, which do not use up the three shown', () => {
+		mockFetch(() => undefined)
+		const Tags = [
+			{ Tag: 'beta', Type: 1 },
+			{ Tag: 'limitsv2', Type: 1 },
+			{ Tag: 'rro', Type: 2 },
+			{ Tag: 'hangout', Type: 0 },
+			{ Tag: 'social', Type: 0 },
+		]
+		renderWith(
+			<RoomCard room={{ ...room, Tags }} creator={{ accountId: 77, username: 'listed' }} />
+		)
+		expect(screen.getAllByText(/^#/).map((e) => e.textContent)).toEqual([
+			'#rro',
+			'#hangout',
+			'#social',
+		])
+	})
+})
+
 describe('RoomCard creator', () => {
 	it('looks the creator up itself when the list did not, so it never shows a bare #id', async () => {
 		const calls = mockFetch(({ url }) =>

@@ -12,6 +12,8 @@ import { useNearViewport } from '@/lib/hooks'
 import { useNames } from '@/lib/names'
 import { useLocation } from '@/lib/router'
 
+import type { RoomTag } from '@/lib/format'
+
 /** The room fields the site reads (the rooms service's room object). */
 export interface Room {
 	RoomId: number
@@ -23,7 +25,7 @@ export interface Room {
 	MaxPlayers?: number
 	CloningAllowed?: boolean
 	CreatedAt?: string
-	Tags?: Array<{ Tag: string }>
+	Tags?: RoomTag[]
 	Stats?: { VisitCount?: number; CheerCount?: number; FavoriteCount?: number }
 	SupportsScreens?: boolean
 	SupportsWalkVR?: boolean

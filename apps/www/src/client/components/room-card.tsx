@@ -5,11 +5,12 @@ import { ImageBox } from '@/components/media'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useConfig } from '@/lib/config'
 import { imageUrl } from '@/lib/domain'
-import { compact, roomName } from '@/lib/format'
+import { compact, roomName, roomTags } from '@/lib/format'
 import { roomHref } from '@/lib/links'
 import { useNames } from '@/lib/names'
 import { Link } from '@/lib/router'
 
+import type { RoomTag } from '@/lib/format'
 import type { PlayerSummary } from '@/lib/names'
 
 export interface RoomCardData {
@@ -18,7 +19,7 @@ export interface RoomCardData {
 	Description?: string
 	ImageName?: string
 	CreatorAccountId?: number
-	Tags?: Array<{ Tag: string }>
+	Tags?: RoomTag[]
 	Stats?: { VisitCount?: number; CheerCount?: number }
 	/** active boost units */
 	BoostCount?: number
@@ -42,10 +43,7 @@ export function RoomCard({
 	// a list resolves its creators in one lookup and passes them in; a lone card looks its own up
 	const lookup = useNames(creator ? '' : hosts.accounts, [creator ? null : r.CreatorAccountId])
 	const by = creator ?? lookup(r.CreatorAccountId)
-	const tags = (r.Tags ?? [])
-		.map((t) => t.Tag)
-		.filter(Boolean)
-		.slice(0, 3)
+	const tags = roomTags(r.Tags).slice(0, 3)
 	return (
 		<Link
 			href={roomHref(r.RoomId, r.Name)}

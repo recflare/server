@@ -149,3 +149,14 @@ export function banEnd(expires: string | null | undefined, now = Date.now()): Ba
 					: `Expired ${Math.floor(h / 24)}d ago`
 	return { state: 'expired', label, exact: `Ended ${when}` }
 }
+
+export interface RoomTag {
+	Tag: string
+	/** 0 creator-picked, 1 system (`beta`, `limitsv2`), 2 the game's own (`rro`) */
+	Type?: number
+}
+
+/** The room tags worth showing: all but the system ones, which say what the scene needs to run. */
+export function roomTags(tags: RoomTag[] | null | undefined): string[] {
+	return (tags ?? []).filter((t) => t.Tag && t.Type !== 1).map((t) => t.Tag)
+}
