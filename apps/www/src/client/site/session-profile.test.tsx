@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 
 import { ConfigProvider } from '@/lib/config'
 import { SessionProvider, useSession } from '@/lib/session'
-import { HOSTS, mockFetch, renderWith, testConfig, tokenWith } from '@/test/utils'
+import { HOSTS, mockFetch, renderWith, signedIn, testConfig, tokenWith } from '@/test/utils'
 
 import { profileTab } from './profile'
 import SiteApp from './SiteApp'
@@ -65,6 +65,23 @@ describe('profile tabs', () => {
 		expect(profileTab('events')).toBe('photos')
 		expect(profileTab('rooms')).toBe('rooms')
 		expect(profileTab('nope')).toBe('photos')
+	})
+
+	it('puts the staff link in the header, before the photos, and only for staff', async () => {
+		mockFetch(({ url }) =>
+			url.startsWith(`${HOSTS.accounts}/account/search`)
+				? { json: [{ accountId: 3, username: 'bob', displayName: 'Bob' }] }
+				: { json: [] }
+		)
+		const view = renderWith(<SiteApp />, { path: '/u/bob', session: signedIn(['moderator']) })
+		const link = await screen.findByRole('link', { name: 'Open on the staff site' })
+		expect(link.getAttribute('href')).toMatch(/\/players\/3\?tab=moderation$/)
+		const photos = screen.getByRole('tab', { name: 'Photos' })
+		expect(link.compareDocumentPosition(photos)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+		view.unmount()
+		renderWith(<SiteApp />, { path: '/u/bob', session: signedIn([]) })
+		await screen.findByRole('tab', { name: 'Photos' })
+		expect(screen.queryByRole('link', { name: 'Open on the staff site' })).toBeNull()
 	})
 
 	it('defaults to Photos and links each tab', async () => {

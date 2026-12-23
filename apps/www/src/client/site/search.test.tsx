@@ -83,7 +83,7 @@ describe('search modal', () => {
 		renderWith(<SiteApp />, { path: '/settings/recroomstudio' })
 		await user.keyboard('{Control>}k{/Control}')
 		const dialog = await screen.findByRole('dialog')
-		expect(within(dialog).getByText('Search players by username.')).toBeInTheDocument()
+		expect(within(dialog).getByText('Search players, rooms, events and clubs.')).toBeInTheDocument()
 		expect(calls.some((c) => c.url.includes('/account/search'))).toBe(false)
 		await user.clear(within(dialog).getByLabelText('Search text'))
 		await user.type(within(dialog).getByLabelText('Search text'), 'bob')
@@ -91,6 +91,58 @@ describe('search modal', () => {
 		await user.keyboard('{ArrowDown}{Enter}')
 		await waitFor(() => expect(window.location.pathname).toBe('/u/bobby'))
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+	})
+
+	it('All lists every kind under its heading, and arrows cross between them', async () => {
+		const calls = api()
+		sessionStorage.clear()
+		const user = userEvent.setup()
+		renderWith(<SiteApp />, { path: '/settings/recroomstudio', config: WITH_CLUBS })
+		await user.click(screen.getByRole('button', { name: 'Search' }))
+		const dialog = await screen.findByRole('dialog')
+		expect(within(dialog).getByRole('tab', { name: 'All' })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		)
+		await user.clear(within(dialog).getByLabelText('Search text'))
+		await user.type(within(dialog).getByLabelText('Search text'), 'bo')
+		await within(dialog).findByText('Builders')
+		const list = within(dialog).getByRole('listbox')
+		expect([...list.children].map((li) => li.textContent)).toEqual([
+			'People',
+			expect.stringContaining('@bob'),
+			expect.stringContaining('@bobby'),
+			'Rooms',
+			expect.stringContaining('^Lounge'),
+			'Events',
+			expect.stringContaining('Event 1'),
+			expect.stringContaining('Event 2'),
+			'Clubs',
+			expect.stringContaining('Builders'),
+		])
+		expect(calls.some((c) => c.url === 'https://clubs.test/club/search?query=bo&count=5')).toBe(
+			true
+		)
+		await user.keyboard('{ArrowUp}{Enter}')
+		await waitFor(() => expect(window.location.pathname).toBe('/clubs/7'))
+	})
+
+	it('All still lists the rest when one search fails, and names it', async () => {
+		sessionStorage.clear()
+		mockFetch(({ url }) => {
+			if (url.startsWith(`${HOSTS.accounts}/account/search`))
+				return { json: [{ accountId: 3, username: 'bob', displayName: 'Bob' }] }
+			if (url.startsWith('https://clubs.test/')) return { status: 500, json: {} }
+			return { json: [] }
+		})
+		const user = userEvent.setup()
+		renderWith(<SiteApp />, { path: '/settings/recroomstudio', config: WITH_CLUBS })
+		await user.click(screen.getByRole('button', { name: 'Search' }))
+		const dialog = await screen.findByRole('dialog')
+		await user.clear(within(dialog).getByLabelText('Search text'))
+		await user.type(within(dialog).getByLabelText('Search text'), 'bob')
+		expect(await within(dialog).findByText('@bob')).toBeInTheDocument()
+		expect(within(dialog).getByText("Couldn't search clubs.")).toBeInTheDocument()
 	})
 
 	it('events: public only, Live badge, room events tab, inline details without a room', async () => {

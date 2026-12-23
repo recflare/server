@@ -73,7 +73,7 @@ export function HomePage() {
 	)
 	const rooms = Array.isArray(hot.data?.Results) ? hot.data!.Results : []
 	return (
-		<Page className="gap-14">
+		<Page className="gap-10">
 			<PhotoHero shots={shots} />
 			<StatRow stats={stats} />
 			<HotRooms rooms={rooms.slice(0, 10)} loading={hot.loading} />
@@ -181,22 +181,19 @@ function PhotoHero({ shots }: { shots: Shot[] }) {
 	}, [count])
 	const shot = count > 0 ? shots[at % count]! : null
 	return (
-		<section
-			aria-label="Welcome"
-			className={cn(BLEED, 'flex min-h-128 flex-col justify-end sm:min-h-144 lg:min-h-176')}
-		>
+		<section aria-label="Welcome" className={cn(BLEED, 'flex flex-col justify-end')}>
 			<FadeBackdrop
 				src={shot ? imageUrl(hosts.img, shot.imageName, 1024) : null}
 				imageKey={shot?.id}
 			>
 				<span
 					aria-hidden
-					className="brand-mark absolute top-1/3 right-24 hidden h-64 -translate-y-1/2 text-primary opacity-20 md:block"
+					className="brand-mark absolute top-2/5 right-24 hidden h-40 -translate-y-1/2 text-primary opacity-20 md:block"
 				/>
 			</FadeBackdrop>
-			<div className="mx-auto flex w-full max-w-screen-2xl flex-wrap items-end justify-between gap-6 px-4 pt-24 pb-36 sm:pb-52 md:px-8 lg:pb-64 xl:px-12">
-				<div className="grid min-w-0 max-w-2xl justify-items-start gap-5">
-					<h1 className="text-6xl leading-none font-extrabold tracking-tighter text-balance sm:text-7xl xl:text-8xl">
+			<div className="mx-auto flex w-full max-w-screen-2xl flex-wrap items-end justify-between gap-6 px-4 pt-10 pb-20 sm:pt-12 sm:pb-24 md:px-8 xl:px-12">
+				<div className="grid min-w-0 max-w-2xl justify-items-start gap-4">
+					<h1 className="text-4xl leading-none font-extrabold tracking-tighter text-balance sm:text-5xl lg:text-6xl">
 						Jump back in.
 					</h1>
 					<p className="max-w-md text-base opacity-85 sm:text-lg">
@@ -284,10 +281,7 @@ function StatRow({ stats }: { stats: OnlineStats | null | 'failed' }) {
 	]
 	const shown = items.filter(([, v]) => v !== null)
 	return (
-		<section
-			aria-label="Players"
-			className="relative -mt-16 px-2 sm:-mt-24 sm:px-6 lg:-mt-28 dark:-mt-24 dark:sm:-mt-44 dark:lg:-mt-52"
-		>
+		<section aria-label="Players" className="relative -mt-20 px-2 sm:-mt-22 sm:px-6">
 			<dl className="grid grid-cols-2 gap-x-6 gap-y-6 sm:gap-x-12 sm:gap-y-8 lg:grid-cols-4 lg:justify-items-center">
 				{shown.map(([Icon, value, label, text]) => (
 					<div key={label} className="flex flex-col items-start gap-2 sm:flex-row sm:gap-4">
