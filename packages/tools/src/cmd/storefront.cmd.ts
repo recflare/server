@@ -59,7 +59,7 @@ import type { StoreListing } from '../../../../apps/econ/src/catalog-load'
  *   thumbnails every skin listing — the game's own 99 and the appended ones alike — and every
  *              consumable listing has its `ThumbnailImageName` set to `""`. The dump names a
  *              PNG per item that this server does not have.
- *   gold       a skin whose name carries `(Gold)` sells at `GOLD_SKIN_PRICE`, 5,000,000 tokens,
+ *   gold       a skin whose name carries `(Gold)` sells at `GOLD_SKIN_PRICE`, 87,000,000 tokens,
  *              subscriber price the same: no discount, no sale.
  *   boosts     the room boost bundles, which the dump lists unpriced, sell at the game's
  *              announced token prices, `ROOM_BOOST_PRICES`, with the usual subscriber discount.

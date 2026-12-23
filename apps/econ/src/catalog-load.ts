@@ -191,7 +191,7 @@ export const UNLISTED_SKIN_RARITY = 50
  * What a GOLD skin costs — any skin whose name carries `(Gold)`, sixteen of them, all from the
  * capture. A prestige price, and the same for a subscriber: no discount, no sale.
  */
-export const GOLD_SKIN_PRICE = 5_000_000
+export const GOLD_SKIN_PRICE = 87_000_000
 
 /**
  * What the room boost bundles cost, in RecCenterTokens, by `PurchasableItemId` — the game's
