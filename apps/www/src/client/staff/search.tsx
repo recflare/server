@@ -59,7 +59,10 @@ export interface RoomHit {
 	ImageName?: string | null
 }
 
-/** Rooms whose name starts with `query` (a leading `^` is dropped). */
+/**
+ * Rooms whose name starts with `query` (a leading `^` is dropped). The name search only lists
+ * public rooms, so the exact name is looked up too, as staff: that one answers a private room.
+ */
 export function searchRoomsByName(
 	rooms: string,
 	query: string,
@@ -68,10 +71,20 @@ export function searchRoomsByName(
 ): Promise<RoomHit[]> {
 	const q = query.trim().replace(/^\^/, '')
 	if (!q) return Promise.resolve([])
-	return call<unknown>(`${rooms}/rooms/search/name?query=${encodeURIComponent(q)}&take=${take}`, {
+	const isRoom = (x: unknown): x is RoomHit => typeof (x as RoomHit | null)?.RoomId === 'number'
+	const listed = call<unknown>(
+		`${rooms}/rooms/search/name?query=${encodeURIComponent(q)}&take=${take}`,
+		{ signal }
+	).then((r) => (Array.isArray(r) ? r.filter(isRoom) : []))
+	const exact = call<unknown>(`${rooms}/rooms?name=${encodeURIComponent(q)}`, {
+		auth: true,
 		signal,
-	}).then((r) =>
-		Array.isArray(r) ? (r as RoomHit[]).filter((x) => typeof x.RoomId === 'number') : []
+	})
+		.then((r) => (isRoom(r) ? [r] : []))
+		// an extra: the list still shows without it
+		.catch(() => [] as RoomHit[])
+	return Promise.all([exact, listed]).then(([first, rest]) =>
+		[...first, ...rest.filter((r) => r.RoomId !== first[0]?.RoomId)].slice(0, take)
 	)
 }
 

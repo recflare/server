@@ -20,6 +20,8 @@ export interface Room {
 	ImageName?: string
 	CreatorAccountId?: number
 	Accessibility?: number
+	/** a player's dorm, which is theirs alone whatever its accessibility says */
+	IsDorm?: boolean
 	MaxPlayers?: number
 	CloningAllowed?: boolean
 	CreatedAt?: string
@@ -45,6 +47,9 @@ export interface SubRoom {
 	CurrentSave?: {
 		SubRoomDataSaveId: number
 		DataBlob?: string
+		/** the Studio build drawn with the scene; null for a maker-pen save */
+		UnityAssetId?: string | null
+		ReferencedUnityAssetIds?: string[] | null
 		Description?: string
 		CreatedAt?: string
 	} | null

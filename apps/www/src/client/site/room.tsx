@@ -80,17 +80,20 @@ export function RoomPage({ id, name }: { id: number; name?: string }) {
 	const { hosts } = useConfig()
 	const { session } = useSession()
 	const signedIn = session.status === 'signedIn'
+	const isStaff = session.status === 'signedIn' && session.roles.staff
 	const { query } = useLocation()
-	const asPublic = query.get('view') === 'public'
+	const view = query.get('view')
+	// Staff send their token: the name lookup answers a private room only to people allowed to see it.
 	const room = useResource(
 		(signal) =>
 			call(
 				name
 					? `${hosts.rooms}/rooms?name=${encodeURIComponent(name)}`
 					: `${hosts.rooms}/rooms?id=${id}`,
-				{ signal }
+				{ auth: isStaff || undefined, signal }
 			).then(asRoom),
-		[id, name]
+		[id, name, isStaff],
+		session.status !== 'unknown'
 	)
 	const owned = useResource(
 		(signal) =>
@@ -101,7 +104,8 @@ export function RoomPage({ id, name }: { id: number; name?: string }) {
 		signedIn
 	)
 
-	if (session.status === 'unknown' || room.loading || (signedIn && owned.loading))
+	const waiting = room.loading || (room.data === undefined && !room.error)
+	if (session.status === 'unknown' || waiting || (signedIn && owned.loading))
 		return <RoomSkeleton />
 	// The public lookup doesn't return a private or unpublished room, but the owner's own list does:
 	// match it by id, or by name for a `/rooms/<name>` link, so an owner can always open their room.
@@ -117,9 +121,18 @@ export function RoomPage({ id, name }: { id: number; name?: string }) {
 	const r = room.data ?? mine ?? null
 	const isOwner = !!r && signedIn && (owned.data ?? []).some((x) => x.RoomId === r.RoomId)
 	// An owner sees the editor; `?view=public` shows them the page everyone else gets.
-	if (r && isOwner && !asPublic) return <OwnerView initial={r} />
-	if (r && (isOwner || r.Accessibility === 1 || r.Accessibility === 2)) {
-		const isStaff = session.status === 'signedIn' && session.roles.staff
+	if (r && isOwner && view !== 'public') return <OwnerView initial={r} onSaved={room.set} />
+	// Staff act on any room from the same editor; `rooms` checks the role on every write and logs it.
+	if (r && isStaff && !isOwner && view === 'edit')
+		return <OwnerView initial={r} onSaved={room.set} asStaff />
+	// A dorm can be Unlisted, which opens other rooms to anyone with the link: not a dorm. The
+	// owner's list leaves dorms out, so its creator is matched here.
+	const isMyDorm =
+		r?.IsDorm === true &&
+		session.status === 'signedIn' &&
+		r.CreatorAccountId === session.account.accountId
+	const open = r?.IsDorm !== true && (r?.Accessibility === 1 || r?.Accessibility === 2)
+	if (r && (isOwner || isStaff || isMyDorm || open)) {
 		return (
 			<PublicView
 				room={r}
@@ -140,11 +153,24 @@ export function RoomPage({ id, name }: { id: number; name?: string }) {
 						</Card>
 					) : isStaff ? (
 						<div className="grid gap-6">
+							<Card className="border-dashed">
+								<CardHeader>
+									<CardTitle className="text-sm">Edit this room</CardTitle>
+									<CardDescription>Subrooms, save downloads, picture and settings.</CardDescription>
+								</CardHeader>
+								<CardContent>
+									<Button asChild size="sm" variant="outline">
+										<Link href={`${roomHref(r.RoomId, r.Name)}?view=edit`}>
+											<Pencil aria-hidden /> Edit room
+										</Link>
+									</Button>
+								</CardContent>
+							</Card>
 							<StaffNotice href={`${hosts.admin}/rooms/${r.RoomId}`}>
 								Token gifts, featuring and deletion are on the staff site.
 							</StaffNotice>
 							{/* A moderation rename: the rooms worker allows staff on any room. */}
-							<StaffRoomRename room={r} />
+							<StaffRoomRename room={r} onSaved={room.set} />
 						</div>
 					) : null
 				}
@@ -387,9 +413,28 @@ const PLATFORMS: Array<[keyof Room, string]> = [
 	['SupportsJuniors', 'Juniors'],
 ]
 
-function OwnerView({ initial }: { initial: Room }) {
+/**
+ * The room editor: the owner's, or with `asStaff` a staff member's on someone else's room.
+ * `onSaved` hands each saved change back to the page, so the public view shows it too.
+ */
+function OwnerView({
+	initial,
+	onSaved,
+	asStaff = false,
+}: {
+	initial: Room
+	onSaved: (r: Room) => void
+	asStaff?: boolean
+}) {
 	const { hosts } = useConfig()
-	const [room, setRoom] = useState(initial)
+	const [room, setLocal] = useState(initial)
+	// The newest copy, for a save that finishes after another one changed the room.
+	const latest = useRef(initial)
+	const setRoom = (next: Room) => {
+		latest.current = next
+		setLocal(next)
+		onSaved(next)
+	}
 	const [imageName, setImageName] = useState(initial.ImageName || null)
 	const [uploading, setUploading] = useState(false)
 	const [imgError, setImgError] = useState<string | null>(null)
@@ -429,6 +474,7 @@ function OwnerView({ initial }: { initial: Room }) {
 					typeof res.Error === 'string' && res.Error ? res.Error : 'The picture was refused.'
 				)
 			setImageName(up.filename)
+			setRoom({ ...latest.current, ImageName: up.filename })
 			setImgOk('New picture saved. It is live in game now.')
 		} catch (e) {
 			setImgError(messageOf(e))
@@ -445,14 +491,16 @@ function OwnerView({ initial }: { initial: Room }) {
 				room={room}
 				back={
 					<div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+						{asStaff ? null : (
+							<Link
+								href="/account/rooms"
+								className="inline-flex w-fit items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
+							>
+								<ArrowLeft className="size-4" aria-hidden /> My rooms
+							</Link>
+						)}
 						<Link
-							href="/account/rooms"
-							className="inline-flex w-fit items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
-						>
-							<ArrowLeft className="size-4" aria-hidden /> My rooms
-						</Link>
-						<Link
-							href={`${roomHref(room.RoomId, room.Name)}?view=public`}
+							href={`${roomHref(room.RoomId, room.Name)}${asStaff ? '' : '?view=public'}`}
 							className="inline-flex w-fit items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
 						>
 							<Eye className="size-4" aria-hidden /> View room page
@@ -460,6 +508,11 @@ function OwnerView({ initial }: { initial: Room }) {
 					</div>
 				}
 			/>
+			{asStaff ? (
+				<Callout variant="warning" title="This isn't your room">
+					You can edit it because you're staff. Changes go live and are on the audit log.
+				</Callout>
+			) : null}
 			<div className="grid gap-6 lg:grid-cols-[1fr_320px]">
 				<div className="grid min-w-0 content-start gap-6">
 					<Description text={room.Description} empty="No description set." />
@@ -849,9 +902,17 @@ function RoomNameForm({ room, onRoom }: { room: Room; onRoom: (room: Room) => vo
 }
 
 /** The rename card for staff on someone else's room. It keeps its own copy so its note outlives the save. */
-function StaffRoomRename({ room }: { room: Room }) {
+function StaffRoomRename({ room, onSaved }: { room: Room; onSaved: (r: Room) => void }) {
 	const [current, setCurrent] = useState(room)
-	return <RoomNameForm room={current} onRoom={setCurrent} />
+	return (
+		<RoomNameForm
+			room={current}
+			onRoom={(next) => {
+				setCurrent(next)
+				onSaved(next)
+			}}
+		/>
+	)
 }
 
 function SubroomBlock({
@@ -947,6 +1008,39 @@ export function sceneExtension(name: string): '.room' | '.binpb' | null {
 	return null
 }
 
+/** The Studio build a save is drawn with, as `POST …/data` takes it. */
+interface StudioBuild {
+	UnityAssetId?: string
+	ReferencedUnityAssetIds?: string[]
+}
+
+/**
+ * The Studio build of the save a new one builds on (the staged save when there is one, else the
+ * published one). `rooms` carries nothing forward by itself: a save sent without it loses its
+ * build. Read fresh, since the room may have been saved in game after this page opened.
+ */
+async function currentStudioBuild(
+	rooms: string,
+	roomId: number,
+	subRoomId: number
+): Promise<StudioBuild> {
+	const room = await call<unknown>(`${rooms}/rooms?id=${roomId}`, { auth: true }).then(asRoom)
+	const sub = room?.SubRooms?.find((s) => s.SubRoomId === subRoomId)
+	if (!sub) throw new Error("Couldn't read this subroom's current save. Nothing was changed.")
+	const staged = sub.StagedSubRoomDataSaveId
+	const save =
+		staged === null || staged === undefined
+			? sub.CurrentSave
+			: await call<NonNullable<SubRoom['CurrentSave']>>(
+					`${rooms}/rooms/${roomId}/subrooms/${subRoomId}/saves/${staged}`,
+					{ auth: true }
+				)
+	return {
+		UnityAssetId: save?.UnityAssetId || undefined,
+		ReferencedUnityAssetIds: save?.ReferencedUnityAssetIds ?? undefined,
+	}
+}
+
 function ReplaceSceneForm({
 	room,
 	sub,
@@ -998,6 +1092,7 @@ function ReplaceSceneForm({
 				bytes = out.bytes
 				converted = true
 			}
+			const build = await currentStudioBuild(hosts.rooms, room.RoomId, sub.SubRoomId)
 			const fd = new FormData()
 			fd.append('FileType', '1')
 			fd.append('File', new Blob([bytes as BlobPart]), file.name)
@@ -1017,6 +1112,7 @@ function ReplaceSceneForm({
 					body: {
 						json: {
 							SubRoomData: { Filename: up.filename, Hash: hash },
+							...build,
 							Description: comment.trim(),
 							AutoPublish: publish,
 						},

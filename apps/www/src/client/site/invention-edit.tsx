@@ -125,7 +125,7 @@ function valuesOf(inv: Invention): Values {
 /** `/account/inventions/<id>`: one invention of yours, open for editing. */
 export function InventionEdit({ id }: { id: number }) {
 	const { hosts } = useConfig()
-	const { account } = useSignedIn()
+	const { account, roles } = useSignedIn()
 	const res = useResource(
 		(signal) =>
 			call<unknown>(`${hosts.api}/api/inventions/v2/mine`, { auth: true, signal }).then(
@@ -143,7 +143,17 @@ export function InventionEdit({ id }: { id: number }) {
 	const inv = res.data
 	if (!inv)
 		return (
-			<EmptyState icon={Puzzle} title="Invention not found">
+			<EmptyState
+				icon={Puzzle}
+				title="Invention not found"
+				action={
+					roles.staff ? (
+						<ButtonLink href={`/d/store/invention/${id}`} variant="outline">
+							Open its page as staff
+						</ButtonLink>
+					) : undefined
+				}
+			>
 				It was deleted, or it isn't on your list.
 			</EmptyState>
 		)

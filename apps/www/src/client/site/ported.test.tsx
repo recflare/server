@@ -376,6 +376,128 @@ describe('room page interactions and owner tools', () => {
 		expect(put.body).toEqual({ name: 'Tidy Name' })
 	})
 
+	describe("staff on someone else's private room", () => {
+		const PRIVATE = {
+			...ROOM,
+			CreatorAccountId: 2,
+			Accessibility: 0,
+			SubRooms: [
+				{
+					SubRoomId: 11,
+					Name: 'Home',
+					Accessibility: 0,
+					MaxPlayers: 8,
+					StagedSubRoomDataSaveId: null as number | null,
+					CurrentSave: {
+						SubRoomDataSaveId: 90,
+						DataBlob: '2026-01-02/save.room',
+						UnityAssetId: 'build-1',
+						ReferencedUnityAssetIds: ['ref-1'],
+						CreatedAt: '2026-01-02T00:00:00Z',
+					},
+				},
+			],
+		}
+		/** `rooms`: the name lookup answers a private room only to a caller with a token. */
+		const api = (room = PRIVATE) =>
+			mockFetch(({ url, method, headers }) => {
+				if (url === `${HOSTS.rooms}/rooms?id=5`) return { json: room }
+				if (url === `${HOSTS.rooms}/rooms?name=Lounge`)
+					return { json: headers.Authorization ? room : {} }
+				if (url === `${HOSTS.rooms}/rooms/ownedby/me`) return { json: [] }
+				if (url === `${HOSTS.rooms}/rooms/5/subrooms/11/saves/95`)
+					return { json: { UnityAssetId: 'build-2', ReferencedUnityAssetIds: ['ref-2'] } }
+				if (url === `${HOSTS.storage}/upload`) return { json: { filename: 'new.room' } }
+				if (url === `${HOSTS.rooms}/rooms/5/subrooms/11/data` && method === 'POST')
+					return { json: { success: true, value: { room } } }
+				return undefined
+			})
+
+		it.each(['/rooms/Lounge', '/rooms/5'])(
+			'opens %s for staff, with a way to edit it',
+			async (path) => {
+				api()
+				renderWith(<SiteApp />, { path, session: signedIn(['developer']) })
+				expect(await screen.findByRole('link', { name: 'Edit room' })).toHaveAttribute(
+					'href',
+					'/rooms/Lounge?view=edit'
+				)
+				expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Lounge')
+			}
+		)
+
+		it.each(['/rooms/Lounge', '/rooms/5', '/rooms/5?view=edit'])(
+			'keeps %s from a plain player',
+			async (path) => {
+				api()
+				renderWith(<SiteApp />, { path, session: signedIn([]) })
+				expect(await screen.findByText(/private or doesn't exist/)).toBeInTheDocument()
+				expect(screen.queryByText('Save DataBlob')).toBeNull()
+			}
+		)
+
+		it('shows staff the subrooms and their saves', async () => {
+			api()
+			renderWith(<SiteApp />, {
+				path: '/rooms/Lounge?view=edit',
+				session: signedIn(['moderator']),
+			})
+			expect(await screen.findByText("This isn't your room")).toBeInTheDocument()
+			expect(screen.getByText('Save DataBlob')).toBeInTheDocument()
+			expect(screen.getByText(/Published save #90/)).toBeInTheDocument()
+			expect(screen.queryByRole('link', { name: 'My rooms' })).toBeNull()
+		})
+
+		it.each([
+			['published', null, 'build-1', 'ref-1'],
+			['staged', 95, 'build-2', 'ref-2'],
+		])(
+			'keeps the Studio build of the %s save when replacing a scene',
+			async (_, staged, build, ref) => {
+				const calls = api({
+					...PRIVATE,
+					SubRooms: [{ ...PRIVATE.SubRooms[0]!, StagedSubRoomDataSaveId: staged }],
+				})
+				const user = userEvent.setup()
+				renderWith(<SiteApp />, { path: '/rooms/5?view=edit', session: signedIn(['developer']) })
+				const file = new File(['scene'], 'a.room')
+				// jsdom's File has no arrayBuffer
+				file.arrayBuffer = async () => new TextEncoder().encode('scene').buffer as ArrayBuffer
+				await user.upload(await screen.findByLabelText(/Scene file/), file)
+				await user.click(screen.getByRole('button', { name: 'Upload scene' }))
+				await screen.findByText(/The new scene is live now/)
+				const save = calls.find((c) => c.url.endsWith('/subrooms/11/data'))!
+				expect(save.body).toMatchObject({
+					UnityAssetId: build,
+					ReferencedUnityAssetIds: [ref],
+					AutoPublish: true,
+				})
+			}
+		)
+	})
+
+	it('shows a dorm to its owner and staff only, even when it is unlisted', async () => {
+		const dorm = { ...ROOM, Name: "@tester's Dorm", Accessibility: 2, IsDorm: true }
+		mockFetch(({ url }) => {
+			if (url.startsWith(`${HOSTS.rooms}/rooms?name=`)) return { json: dorm }
+			// the owner's own list leaves dorms out
+			if (url === `${HOSTS.rooms}/rooms/ownedby/me`) return { json: [] }
+			return undefined
+		})
+		const path = '/rooms/%40tester%27s%20Dorm'
+		const visitors = [undefined, signedIn([], { accountId: 8 })]
+		for (const session of visitors) {
+			const { unmount } = renderWith(<SiteApp />, { path, session })
+			expect(await screen.findByText(/private or doesn't exist/)).toBeInTheDocument()
+			unmount()
+		}
+		for (const session of [signedIn([]), signedIn(['moderator'], { accountId: 8 })]) {
+			const { unmount } = renderWith(<SiteApp />, { path, session })
+			expect(await screen.findByRole('heading', { level: 1 })).toHaveTextContent('Dorm')
+			unmount()
+		}
+	})
+
 	it('does not offer a rename to a plain player', async () => {
 		mockFetch(({ url }) => {
 			if (url === `${HOSTS.rooms}/rooms?id=5`) return { json: ROOM }

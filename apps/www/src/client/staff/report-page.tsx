@@ -4,7 +4,7 @@ import { Facts } from '@/components/app/data'
 import { EmptyState, ErrorState, ListSkeleton } from '@/components/app/feedback'
 import { ButtonLink } from '@/components/app/links'
 import { BanEndText } from '@/components/app/status'
-import { ApiError } from '@/lib/api'
+import { ApiError, call } from '@/lib/api'
 import { useConfig } from '@/lib/config'
 import { banState, imageUrl, reportKind } from '@/lib/domain'
 import { utcMinute } from '@/lib/format'
@@ -43,6 +43,30 @@ function statusOf(row: ReportRow): { tone: Tone; label: string } {
 
 function RoomLink({ id }: { id: number }) {
 	return <Link href={`/rooms/${id}`}>Room #{id}</Link>
+}
+
+/**
+ * The reported invention by name, opening its page on the player site, where staff can see an
+ * unpublished one and delete it. Falls back to its id when it can't be read (it may be deleted).
+ */
+function InventionLink({ id }: { id: number }) {
+	const { hosts } = useConfig()
+	const res = useResource(
+		(signal) =>
+			call<unknown>(`${hosts.api}/api/inventions/v2/batch?id=${id}`, { auth: true, signal }).then(
+				(list) =>
+					(Array.isArray(list)
+						? (list as Array<{ InventionId?: number; Name?: string }>)
+						: []
+					).find((i) => i?.InventionId === id)?.Name || null
+			),
+		[id, hosts.api]
+	)
+	return (
+		<a href={`${hosts.www}/d/store/invention/${id}`} target="_blank" rel="noreferrer">
+			{res.data ? `${res.data} (#${id})` : `Invention #${id}`}
+		</a>
+	)
 }
 
 /** `/reports/<id>`: one report in full, with what staff can do about it. */
@@ -106,7 +130,8 @@ export function ReportPage({ reportId }: { reportId: number }) {
 	if (row.target_room_id)
 		facts.push(['Reported room', <RoomLink key="target" id={row.target_room_id} />])
 	if (row.event_id) facts.push(['Reported event', `Event #${row.event_id}`])
-	if (row.invention_id) facts.push(['Reported invention', `Invention #${row.invention_id}`])
+	if (row.invention_id)
+		facts.push(['Reported invention', <InventionLink key="invention" id={row.invention_id} />])
 	if (row.custom_avatar_item_id)
 		facts.push(['Reported avatar item', `Avatar item ${row.custom_avatar_item_id}`])
 	if (row.image_id) {

@@ -128,6 +128,27 @@ describe('report page', () => {
 		expect(screen.getByText('Event #9')).toBeInTheDocument()
 	})
 
+	it('names a reported invention and links its page', async () => {
+		const calls = api((url) => {
+			if (url === '/api/staff/reports/5') return { json: { ...report, invention_id: 9 } }
+			if (url === `${HOSTS.api}/api/inventions/v2/batch?id=9`)
+				return { json: [{ InventionId: 9, Name: 'Jetpack', IsPublished: false }] }
+			return undefined
+		})
+		renderWith(<StaffApp />, { path: '/reports/5', session: session() })
+		expect(await screen.findByRole('link', { name: 'Jetpack (#9)' })).toHaveAttribute(
+			'href',
+			`${HOSTS.www}/d/store/invention/9`
+		)
+		// an unpublished invention is only answered to a staff token
+		expect(calls.find((c) => c.url.includes('/v2/batch'))!.headers.Authorization).toBeTruthy()
+	})
+
+	it('still links a reported invention whose name cannot be read', async () => {
+		await open({ ...report, invention_id: 9 })
+		expect(screen.getByRole('link', { name: 'Invention #9' })).toBeInTheDocument()
+	})
+
 	it('shows the reported message', async () => {
 		await open({
 			...report,
@@ -375,5 +396,21 @@ describe('clickable rows: a player’s history', () => {
 		const user = userEvent.setup()
 		await user.click(within(number.closest('tr')!).getAllByRole('cell')[1]!)
 		expect(window.location.pathname).toBe('/reports/5')
+	})
+})
+
+describe('room search', () => {
+	it('finds a private room by its exact name, once, ahead of the listed ones', async () => {
+		api((url) => {
+			if (url.startsWith(`${HOSTS.rooms}/rooms/search/name`))
+				return { json: [{ RoomId: 41, Name: 'Hideout2' }] }
+			if (url === `${HOSTS.rooms}/rooms?name=Hideout`)
+				return { json: { RoomId: 40, Name: 'Hideout', Accessibility: 0 } }
+			return undefined
+		})
+		renderWith(<StaffApp />, { path: '/rooms?q=^Hideout', session: session() })
+		await screen.findByRole('link', { name: '^Hideout' })
+		const hits = screen.getAllByRole('link', { name: /^\^Hideout/ })
+		expect(hits.map((a) => a.getAttribute('href'))).toEqual(['/rooms/40', '/rooms/41'])
 	})
 })
