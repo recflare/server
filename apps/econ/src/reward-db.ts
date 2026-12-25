@@ -41,11 +41,11 @@ export const DAILY_REWARD_COOLDOWN_MS = 24 * 60 * 60 * 1000
 /**
  * The game reward's per-PLAYER daily allowances, each kept in `reward_status` as one row under
  * its reserved type and the empty context: `grant_count` is the AMOUNT paid in the current
- * window (tokens, or XP — not a count of claims) and `granted_at` is when that window opened.
+ * window (tokens, XP, or item selections — not a count of claims) and `granted_at` is when that window opened.
  * The `$` keeps them apart from the client's own type names (`FirstActivityOfDay`,
  * `PostGameActivity`), which a client-sent type could otherwise forge.
  */
-export type Allowance = '$tokens' | '$xp'
+export type Allowance = '$tokens' | '$xp' | '$selections'
 
 /**
  * How long an allowance window lasts: a rolling 24h from the first grant in it, rather than a
@@ -94,6 +94,28 @@ export async function claimReward(
 		.bind(accountId, rewardType, giftContext, now.toISOString(), cutoff)
 		.first<{ grant_count: number }>()
 	return row?.grant_count ?? null
+}
+
+/**
+ * Give back a claim made at `claimedAt` whose reward was never handed over, so the player can
+ * ask again without waiting out the cooldown. Only that claim: a later one has its own
+ * `granted_at` and is left alone. The row it replaced was already past its cooldown, so an
+ * empty `granted_at` (which sorts before every cutoff) loses nothing.
+ */
+export async function releaseReward(
+	db: D1Database,
+	accountId: number,
+	rewardType: string,
+	giftContext: string,
+	claimedAt: Date
+): Promise<void> {
+	await db
+		.prepare(
+			`UPDATE reward_status SET granted_at = '', grant_count = grant_count - 1
+			 WHERE account_id = ?1 AND reward_type = ?2 AND gift_context = ?3 AND granted_at = ?4`
+		)
+		.bind(accountId, rewardType, giftContext, claimedAt.toISOString())
+		.run()
 }
 
 /**
