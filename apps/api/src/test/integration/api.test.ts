@@ -11,9 +11,9 @@ import {
 	GAME_VERSION,
 	getImageByName,
 	grantInvention,
-	isImageNameDeleted,
 	IMAGE_SCHEMA_DDL,
 	INVENTORY_INVENTION_SCHEMA_DDL,
+	isImageNameDeleted,
 	LEVEL_REQUIRED_XP,
 	LEVEL_REWARDS,
 	markPlayerImagesDeleted,
@@ -36,7 +36,6 @@ import {
 import '../../api.app'
 
 import { PLATFORM_SCHEMA_DDL } from '../../../../auth/src/platform-db'
-import { INVENTORY_CUSTOM_SCHEMA_DDL } from '../../../../econ/src/inventory-custom-db'
 import { SCHEMA_DDL as MESSAGE_SCHEMA_DDL } from '../../../../chat/src/message-db'
 import {
 	createThread,
@@ -44,6 +43,7 @@ import {
 	SYSTEM_SENDER_ID,
 	THREAD_SCHEMA_DDL,
 } from '../../../../chat/src/thread-db'
+import { INVENTORY_CUSTOM_SCHEMA_DDL } from '../../../../econ/src/inventory-custom-db'
 import priceCapSql from '../../../migrations/0032_custom_avatar_item_price_cap.sql?raw'
 import inventionPriceCapSql from '../../../migrations/0033_invention_price_cap.sql?raw'
 import { banEvasionMatch, linkedAccounts, resolveBan } from '../../bans-db'
@@ -495,6 +495,34 @@ describe('public endpoints', () => {
 		// Every other build has no Roomie, whatever its player's setting.
 		for (const version of ['20250718.01', '20250424.01', '20231207']) {
 			expect((await configsFor('4301', version))['RoomieAI.System.Enabled'], version).toBe('False')
+		}
+	})
+
+	test('GET /api/gameconfigs/v1/all turns AutoCreateAccount on for the 2026 build only', async () => {
+		const autoCreate = async (version?: string) => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/gameconfigs/v1/all`, {
+				headers: version === undefined ? {} : await bearer('42', undefined, version),
+			})
+			const entries = (await res.json()) as Array<{ Key: string; Value: string }>
+			return entries.find((e) => e.Key === 'BootSequence.AutoCreateAccount')?.Value
+		}
+		const original = env.ROLLOUT_GAME_VERSIONS
+		try {
+			for (const rollout of [undefined, 'off']) {
+				if (rollout === undefined) delete env.ROLLOUT_GAME_VERSIONS
+				else env.ROLLOUT_GAME_VERSIONS = rollout
+				for (const version of ['20260323', '20260323.14']) {
+					expect(await autoCreate(version), version).toBe('true')
+				}
+				for (const version of [GAME_VERSION, '20231207', '20250424.01', '20250718.01']) {
+					expect(await autoCreate(version), version).toBe('false')
+				}
+				// No token, so no build to go by: on only once the 2026 build is open to everyone.
+				expect(await autoCreate()).toBe(rollout === 'off' ? 'true' : 'false')
+			}
+		} finally {
+			if (original === undefined) delete env.ROLLOUT_GAME_VERSIONS
+			else env.ROLLOUT_GAME_VERSIONS = original
 		}
 	})
 
@@ -1930,7 +1958,10 @@ describe('public endpoints', () => {
 		// No token is nobody's shelf — empty, not a 401 and not the whole catalog.
 		expect(await owned(null)).toEqual([])
 		// Anything but true is no filter.
-		expect((await owned('301', '?isOwned=False')).sort()).toEqual(['Skeletal Wings', 'Skeleton Tee'])
+		expect((await owned('301', '?isOwned=False')).sort()).toEqual([
+			'Skeletal Wings',
+			'Skeleton Tee',
+		])
 		await env.DB.prepare('DELETE FROM inventory_custom').run()
 
 		// A player-made shirt still carries the full shape — empty saves, empty tags — so the
@@ -8653,9 +8684,7 @@ describe('images', () => {
 			// Never refused: the photo is stored either way, with or without the room.
 			expect(res.status).toBe(200)
 			const { ImageName } = (await res.json()) as { ImageName: string }
-			const row = await env.DB.prepare(
-				'SELECT room_id, player_id FROM image WHERE image_name = ?1'
-			)
+			const row = await env.DB.prepare('SELECT room_id, player_id FROM image WHERE image_name = ?1')
 				.bind(ImageName)
 				.first<{ room_id: number | null; player_id: number }>()
 			expect(row?.player_id).toBe(7750)
@@ -9639,7 +9668,8 @@ describe('images', () => {
 
 		// It can still be deleted for real.
 		expect(
-			(await postImageJson('/api/images/v1/deletesaved', owner, { ImageName: 'grief/a.jpg' })).status
+			(await postImageJson('/api/images/v1/deletesaved', owner, { ImageName: 'grief/a.jpg' }))
+				.status
 		).toBe(200)
 		expect(await getImageByName(env.DB, 'grief/a.jpg', { includeDeleted: true })).toBeNull()
 		expect(await env.IMAGES.get('grief/a.jpg')).toBeNull()
@@ -12392,7 +12422,9 @@ describe('player events', () => {
 				.ImageName
 		).toBe(FALLBACK_EVENT_IMAGE)
 		// The fallback is served, never stored: the record itself still holds null.
-		const raw = await env.DB.prepare("SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1")
+		const raw = await env.DB.prepare(
+			"SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1"
+		)
 			.bind(event.PlayerEventId)
 			.first<{ img: string | null }>()
 		expect(raw!.img).toBeNull()
@@ -12410,19 +12442,25 @@ describe('player events', () => {
 				.ImageName
 		expect(await read()).toBe('room-pic.png')
 		const stored = async () =>
-			(
-				await env.DB.prepare("SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1")
-					.bind(event.PlayerEventId)
-					.first<{ img: string | null }>()
-			)!.img
+			(await env.DB.prepare(
+				"SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1"
+			)
+				.bind(event.PlayerEventId)
+				.first<{ img: string | null }>())!.img
 		expect(await stored()).toBeNull()
 
 		// An RSVP rewrites the event (its attendee count) and must not save the fallback.
-		await post('/api/playerevents/v1/respond', { PlayerEventId: event.PlayerEventId, Type: 0 }, '43')
+		await post(
+			'/api/playerevents/v1/respond',
+			{ PlayerEventId: event.PlayerEventId, Type: 0 },
+			'43'
+		)
 		expect(await stored()).toBeNull()
 
 		// A picture of its own wins.
-		await env.DB.prepare("UPDATE event SET data = json_set(data, '$.ImageName', 'own.png') WHERE id = ?1")
+		await env.DB.prepare(
+			"UPDATE event SET data = json_set(data, '$.ImageName', 'own.png') WHERE id = ?1"
+		)
 			.bind(event.PlayerEventId)
 			.run()
 		expect(await read()).toBe('own.png')

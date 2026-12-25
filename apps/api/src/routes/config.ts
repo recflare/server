@@ -2,9 +2,13 @@ import { Hono } from 'hono'
 import { describeRoute } from 'hono-openapi'
 
 import {
+	GAME_ONBOARDING_BUILD,
 	GAME_VERSION,
+	hasGameOnboarding,
+	isRolloutGameVersion,
 	isSupportedGameVersion,
 	readPlayerSettings,
+	rolloutGameBuilds,
 	roomieEnabled,
 	supportedGameBuilds,
 } from '@repo/domain'
@@ -43,6 +47,19 @@ const roomieCompanionConfigs = gameConfigsV1All2025.map((entry) =>
 		? { ...entry, Value: 'true' }
 		: entry
 )
+
+/**
+ * A catalog with `BootSequence.AutoCreateAccount` on: with no cached account, the client
+ * creates one itself instead of stopping at manual login. Only for the build that has the
+ * game's own new-player flow; the archived catalogs keep it off.
+ */
+const withAutoCreateAccount = <T extends { Key: string; Value: string }>(catalog: T[]): T[] =>
+	catalog.map((entry) =>
+		entry.Key === 'BootSequence.AutoCreateAccount' ? { ...entry, Value: 'true' } : entry
+	)
+const onboardingConfigs2025 = withAutoCreateAccount(gameConfigsV1All2025)
+const onboardingRoomieConfigs = withAutoCreateAccount(roomieCompanionConfigs)
+const onboardingConfigsNoToken = withAutoCreateAccount(gameConfigsV1All)
 
 /** The one build Roomie exists on. A build, so `20260323.01` and `20260323.14` are both it. */
 const ROOMIE_BUILD = '20260323'
@@ -178,6 +195,12 @@ export const configRoutes = new Hono<App>({ strict: false })
 	// route has always served: unauthenticated is not evidence of a newer client, and this
 	// stack targets `GAME_VERSION`. Like the version gate on `featuredrooms`, the claim is
 	// unverified — a client that lies about its build only misconfigures itself.
+	//
+	// `BootSequence.AutoCreateAccount` is on for the 20260323 build only. The client reads it
+	// when it has no cached account, which is also when it has no token to name its build with,
+	// and nothing else on the request does either. So a tokenless request gets it only once
+	// 20260323 is open to everyone (served, and not under staged rollout): before that, such a
+	// client's `create_account` would be refused anyway, and older builds keep manual login.
 	.get(
 		'/api/gameconfigs/v1/all',
 		describeRoute({
@@ -193,7 +216,8 @@ export const configRoutes = new Hono<App>({ strict: false })
 				'date-stamped, so they compare as strings. The build is read from the token’s ' +
 				'`rn.ver` claim — the request carries no version of its own — so auth is optional ' +
 				'here and only selects the catalog; a request without a readable token version gets ' +
-				'the 2023 one.',
+				'the 2023 one. `BootSequence.AutoCreateAccount` is `true` only for the 20260323 build, ' +
+				'and for a request without a token once that build is served outside staged rollout.',
 			responses: { 200: json(JsonObject, 'The game config catalog for the caller’s build') },
 		}),
 		async (c) => {
@@ -207,7 +231,14 @@ export const configRoutes = new Hono<App>({ strict: false })
 					id === null
 						? null
 						: await readPlayerSettings(c.env.RECFLARE_PLAYER_SETTINGS, id).catch(() => null)
-				if (roomieEnabled(settings)) return c.json(roomieCompanionConfigs)
+				if (roomieEnabled(settings)) return c.json(onboardingRoomieConfigs)
+			}
+			if (hasGameOnboarding(build)) return c.json(onboardingConfigs2025)
+			if (build === null && c.req.header('authorization') === undefined) {
+				const open =
+					isSupportedGameVersion(GAME_ONBOARDING_BUILD, supportedGameBuilds(c.env)) &&
+					!isRolloutGameVersion(GAME_ONBOARDING_BUILD, rolloutGameBuilds(c.env))
+				if (open) return c.json(onboardingConfigsNoToken)
 			}
 			const newerThanTarget = build !== null && build > GAME_VERSION
 			return c.json(newerThanTarget ? gameConfigsV1All2025 : gameConfigsV1All)

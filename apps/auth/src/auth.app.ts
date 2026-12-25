@@ -23,6 +23,8 @@ import {
 	getAccountsByIds,
 	getPasswordHash,
 	getRoomById,
+	getRoomByName,
+	hasGameOnboarding,
 	hashPassword,
 	isRolloutGameVersion,
 	isSupportedGameVersion,
@@ -341,6 +343,19 @@ const ORIENTATION_ROOM_ID = 13
  * client treats presence as out-of-sync and bounces the player to the dorm.
  */
 const ORIENTATION_INSTANCE_ID = -2
+/**
+ * The multiplayer orientation room. The 2026 client's orientation config targets it by
+ * NAME, starting in its `LandingZone` subroom, and loads it offline as instance -3. When
+ * the room exists, new players are seeded there instead: a seed pointing at the solo
+ * Orientation room (-2) arrives while the client is joining -3, the two joins collide
+ * ("data desync"), and the client logs out and falls back to the dorm. Older builds load
+ * the solo room as -2, so they keep that seed.
+ */
+const SOCIAL_ORIENTATION_ROOM_NAME = 'SocialOrientation'
+const SOCIAL_ORIENTATION_SUBROOM_NAME = 'LandingZone'
+const SOCIAL_ORIENTATION_INSTANCE_ID = -3
+/** The account that owns the stock rooms; a player's room of the same name is not ours. */
+const STOCK_ROOM_OWNER_ID = 1
 
 /**
  * Seed a freshly created account's match presence to the Orientation room. The
@@ -353,22 +368,31 @@ const ORIENTATION_INSTANCE_ID = -2
 async function placeNewPlayerInOrientation(
 	env: App['Bindings'],
 	accountId: number,
-	deviceClass: number
+	deviceClass: number,
+	version?: string
 ): Promise<void> {
-	// getRoomById hydrates the room's SubRooms from the subroom table (they no longer
-	// live in the room blob), so the Orientation scene resolves the same way match does.
-	const room = await getRoomById(env.DB, ORIENTATION_ROOM_ID)
+	// getRoomById/getRoomByName hydrate the room's SubRooms from the subroom table (they no
+	// longer live in the room blob), so the scene resolves the same way match does.
+	const named = hasGameOnboarding(version)
+		? await getRoomByName(env.DB, SOCIAL_ORIENTATION_ROOM_NAME)
+		: null
+	const social = named?.CreatorAccountId === STOCK_ROOM_OWNER_ID ? named : null
+	const room = social ?? (await getRoomById(env.DB, ORIENTATION_ROOM_ID))
 	if (!room) return
+	const roomId = typeof room.RoomId === 'number' ? room.RoomId : ORIENTATION_ROOM_ID
 
-	const subRooms = room.SubRooms
-	const sub = (Array.isArray(subRooms) ? subRooms[0] : undefined) as
-		Record<string, unknown> | undefined
+	const subRooms = (Array.isArray(room.SubRooms) ? room.SubRooms : []) as Array<
+		Record<string, unknown>
+	>
+	const sub =
+		(social ? subRooms.find((s) => s.Name === SOCIAL_ORIENTATION_SUBROOM_NAME) : undefined) ??
+		subRooms[0]
 	const str = (v: unknown, fallback = '') => (typeof v === 'string' ? v : fallback)
 	const num = (v: unknown, fallback: number) => (typeof v === 'number' ? v : fallback)
 
 	const roomInstance = {
-		roomInstanceId: ORIENTATION_INSTANCE_ID,
-		roomId: ORIENTATION_ROOM_ID,
+		roomInstanceId: social ? SOCIAL_ORIENTATION_INSTANCE_ID : ORIENTATION_INSTANCE_ID,
+		roomId,
 		subRoomId: num(sub?.SubRoomId, 1),
 		roomInstanceType: RoomInstanceType.Public,
 		location: str(sub?.UnitySceneId),
@@ -378,7 +402,7 @@ async function placeNewPlayerInOrientation(
 		roomCode: '',
 		photonRegion: 'us',
 		photonRegionId: 'us',
-		photonRoomId: `rec.${ORIENTATION_ROOM_ID}`,
+		photonRoomId: `rec.${roomId}`,
 		name: `^${str(room.Name, 'Orientation')}`,
 		maxCapacity: num(sub?.MaxPlayers, 4),
 		isFull: false,
@@ -1805,6 +1829,11 @@ const app = new Hono<App>()
 					deviceClass: deviceId ? deviceClass : undefined,
 					signupIp: clientIp || undefined,
 					lastLoginIp: clientIp || undefined,
+					// A fresh game account starts on a placeholder birthday; reporting that is
+					// what sends the client through its "Welcome to Rec Room" account-creation
+					// flow. Cleared when the player enters their birthday there. Only on the build
+					// that has the flow: another would never clear it.
+					fakeJuniorBirthday: hasGameOnboarding(version) ? true : undefined,
 				})
 				accountId = String(account.accountId)
 				if (verifiedPlatformId !== null) {
@@ -1821,7 +1850,7 @@ const app = new Hono<App>()
 					await setPasswordHash(c.env.DB, account.accountId, await hashPassword(password))
 				}
 				// Place the new player in Orientation (they don't explicitly matchmake into it).
-				await placeNewPlayerInOrientation(c.env, account.accountId, deviceClass)
+				await placeNewPlayerInOrientation(c.env, account.accountId, deviceClass, version)
 			} else if (grantType === 'refresh_token') {
 				const presented = typeof body.refresh_token === 'string' ? body.refresh_token : ''
 				const refreshed = presented ? await consumeRefreshToken(c.env.DB, presented) : null
@@ -2110,6 +2139,32 @@ const app = new Hono<App>()
 				// @kludge Why is this necessary? Who knows.
 				key: '8oQ+e+WQaOBPbEcakhqs3dwZZdOmmyDUmJSD9u4AHMY=',
 			})
+		}
+	)
+
+	// Whether the caller's account has a password. The game's account-creation flow asks
+	// this to decide whether to show its "create a password" screen, so a fresh account
+	// (no password yet) answers `false`. A bare JSON boolean, as the client deserializes it.
+	.get(
+		'/account/me/haspassword',
+		describeRoute({
+			tags: ['Account'],
+			summary: 'Whether the caller has a password',
+			description: [
+				'A bare JSON `true`/`false`. The game reads it during account creation to decide',
+				'whether to show its password screen.',
+			].join(' '),
+			security: [{ bearerAuth: [] }],
+			responses: {
+				200: { description: 'A JSON boolean' },
+				401: { description: 'Missing or invalid bearer token (empty body)' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return c.body(null, 401)
+			const hash = await getPasswordHash(c.env.DB, id)
+			return c.json(!!hash)
 		}
 	)
 
