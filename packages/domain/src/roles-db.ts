@@ -34,6 +34,20 @@ export const BUILT_IN_ROLES = [
 export type BuiltInRole = (typeof BUILT_IN_ROLES)[number]['name']
 
 /**
+ * May make multi-instance events and broadcast in its own. The name is the 2026 client's: it
+ * reads `multiinstanceevent` off its token's `role` claim at sign-in and only then offers an
+ * event's multi-instance settings, so the row has to be called exactly this.
+ */
+export const BROADCAST_HOST_ROLE = 'multiinstanceevent'
+
+/**
+ * May broadcast in someone else's event once its creator lets them. This server's own role:
+ * no client reads it. It makes nothing and offers nothing, it only decides whether the room
+ * server is told to start that account's broadcast.
+ */
+export const GUEST_BROADCASTER_ROLE = 'guestbroadcaster'
+
+/**
  * Schema DDL — the head schema plus the built-in rows. `account_role` is WITHOUT ROWID and
  * keyed `(account_id, role_id)`, which is the "roles of this account" read; the second index
  * is the reverse, "accounts with this role".
@@ -57,6 +71,9 @@ export const ROLE_SCHEMA_DDL: string[] = [
 	).join(', ')}`,
 	// Added by name so existing operator-defined role ids cannot collide.
 	`INSERT OR IGNORE INTO role (name, description) VALUES ('artteam', 'May publish first-party avatar items as Coach')`,
+	`INSERT OR IGNORE INTO role (name, description) VALUES
+		('${BROADCAST_HOST_ROLE}', 'May make multi-instance events and broadcast in them'),
+		('${GUEST_BROADCASTER_ROLE}', 'May broadcast in an event when its creator lets them')`,
 ]
 
 /**
@@ -119,6 +136,27 @@ export async function accountHasRole(
 	role: string
 ): Promise<boolean> {
 	return (await filterRoleHolders(db, role, [accountId])).length > 0
+}
+
+/**
+ * Whether an account holds ANY of `roles`, hierarchy-aware like {@link accountHasRole}, in one
+ * read: `['multiinstanceevent', 'developer']` is true for an admin too.
+ */
+export async function accountHasAnyRole(
+	db: D1Database,
+	accountId: number,
+	roles: readonly string[]
+): Promise<boolean> {
+	const names = [...new Set(roles.flatMap(rolesConferring))]
+	if (names.length === 0) return false
+	const row = await db
+		.prepare(
+			`SELECT 1 FROM account_role ar JOIN role r ON r.role_id = ar.role_id
+			 WHERE ar.account_id = ?1 AND r.name IN (${bindPlaceholders(names, 1)}) LIMIT 1`
+		)
+		.bind(accountId, ...names)
+		.first()
+	return row !== null
 }
 
 /**

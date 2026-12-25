@@ -302,7 +302,10 @@ describe('Create an event', () => {
 	it('chooses overflow in a select, single instance first', async () => {
 		const user = userEvent.setup()
 		const calls = server()
-		renderWith(<SiteApp />, { path: '/account/events/new', session: signedIn([]) })
+		renderWith(<SiteApp />, {
+			path: '/account/events/new',
+			session: signedIn(['multiinstanceevent']),
+		})
 		await fillCreate(user)
 		expect(
 			screen.getByText(
@@ -319,14 +322,40 @@ describe('Create an event', () => {
 		expect(writes(calls)[0]!.body).toMatchObject({
 			IsMultiInstance: true,
 			SupportMultiInstanceRoomChat: false,
+			DefaultBroadcastPermissions: 0,
+			CanRequestBroadcastPermissions: 0,
 		})
+	})
+
+	it('offers no overflow to an account that may not run multi-instance events', async () => {
+		const user = userEvent.setup()
+		const calls = server()
+		// neither staff nor the guest role stands in for the role that makes these events
+		for (const roles of [[], ['moderator'], ['guestbroadcaster']]) {
+			const view = renderWith(<SiteApp />, {
+				path: '/account/events/new',
+				session: signedIn(roles),
+			})
+			await screen.findByLabelText('Name')
+			expect(screen.queryByLabelText('Instances')).toBeNull()
+			expect(screen.queryByText('Overflow Instances')).toBeNull()
+			view.unmount()
+		}
+		renderWith(<SiteApp />, { path: '/account/events/new', session: signedIn([]) })
+		await fillCreate(user)
+		await user.click(screen.getByRole('button', { name: 'Create event' }))
+		await waitFor(() => expect(writes(calls)).toHaveLength(1))
+		expect(writes(calls)[0]!.body).toMatchObject({ IsMultiInstance: false })
 		expect(writes(calls)[0]!.body).not.toHaveProperty('DefaultBroadcastPermissions')
 	})
 
-	it('offers shared room chat to everyone once overflow is allowed', async () => {
+	it('offers shared room chat once overflow is allowed', async () => {
 		const user = userEvent.setup()
 		const calls = server()
-		renderWith(<SiteApp />, { path: '/account/events/new', session: signedIn([]) })
+		renderWith(<SiteApp />, {
+			path: '/account/events/new',
+			session: signedIn(['multiinstanceevent']),
+		})
 		await fillCreate(user)
 		await pickOption(user, await screen.findByLabelText('Instances'), 'Overflow Instances Allowed')
 		expect(screen.getByText(/communicate with each other across instances/)).toBeInTheDocument()
@@ -381,24 +410,22 @@ describe('Create an event', () => {
 		expect(await screen.findByLabelText('Subroom')).toHaveTextContent('Main')
 	})
 
-	it('hides the broadcast fields from everyone but developers', async () => {
+	it('shows the broadcast fields to the event broadcasting role and to developers', async () => {
 		const user = userEvent.setup()
 		server()
-		const view = renderWith(<SiteApp />, {
-			path: '/account/events/new',
-			session: signedIn([]),
-		})
-		await pickOption(user, await screen.findByLabelText('Instances'), 'Overflow Instances Allowed')
-		expect(screen.getByRole('switch', { name: 'Shared Room Chat' })).toBeInTheDocument()
-		expect(screen.queryByLabelText('Who can Broadcast')).toBeNull()
-		expect(screen.queryByLabelText('Who can Request to Broadcast')).toBeNull()
-		view.unmount()
-		renderWith(<SiteApp />, { path: '/account/events/new', session: signedIn(['developer']) })
-		await screen.findByLabelText('Name')
-		expect(screen.queryByLabelText('Who can Broadcast')).toBeNull()
-		await pickOption(user, screen.getByLabelText('Instances'), 'Overflow Instances Allowed')
-		expect(screen.getByLabelText('Who can Broadcast')).toHaveTextContent('Event Owner Only')
-		expect(screen.getByLabelText('Who can Request to Broadcast')).toHaveTextContent('Nobody')
+		for (const roles of [['multiinstanceevent'], ['developer']]) {
+			const view = renderWith(<SiteApp />, {
+				path: '/account/events/new',
+				session: signedIn(roles),
+			})
+			await screen.findByLabelText('Name')
+			expect(screen.queryByLabelText('Who can Broadcast')).toBeNull()
+			await pickOption(user, screen.getByLabelText('Instances'), 'Overflow Instances Allowed')
+			expect(screen.getByRole('switch', { name: 'Shared Room Chat' })).toBeInTheDocument()
+			expect(screen.getByLabelText('Who can Broadcast')).toHaveTextContent('Event Owner Only')
+			expect(screen.getByLabelText('Who can Request to Broadcast')).toHaveTextContent('Nobody')
+			view.unmount()
+		}
 	})
 
 	it('lists the broadcast options as the game words them', async () => {
@@ -538,6 +565,25 @@ describe('Edit an event', () => {
 			url: `${API}/api/playerevents/v2/12/multiinstance`,
 			method: 'PUT',
 			body: { isMultiInstance: 'True', canRequestBroadcastPermissions: 'RoomOwners' },
+		})
+	})
+
+	it('lets an account without the role turn overflow off on its own event, and nothing more', async () => {
+		const user = userEvent.setup()
+		const calls = server(undefined, { IsMultiInstance: true, SupportMultiInstanceRoomChat: true })
+		renderWith(<SiteApp />, { path: '/account/events/12', session: signedIn([]) })
+		const select = await screen.findByLabelText('Instances')
+		await waitFor(() => expect(select).toHaveTextContent('Overflow Instances Allowed'))
+		expect(screen.getByText(/You can turn overflow off/)).toBeInTheDocument()
+		expect(screen.queryByRole('switch', { name: 'Shared Room Chat' })).toBeNull()
+		expect(screen.queryByLabelText('Who can Broadcast')).toBeNull()
+		await pickOption(user, select, 'Single Instance Only')
+		await user.click(screen.getByRole('button', { name: 'Save changes' }))
+		await waitFor(() => expect(writes(calls)).toHaveLength(1))
+		expect(writes(calls)[0]).toMatchObject({
+			url: `${API}/api/playerevents/v2/12/multiinstance`,
+			method: 'PUT',
+			body: { isMultiInstance: 'False' },
 		})
 	})
 

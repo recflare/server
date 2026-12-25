@@ -19,6 +19,9 @@ export type StaffRoute =
 	| { page: 'staffRoles' }
 	| { page: 'programs' }
 	| { page: 'studioAccess' }
+	| { page: 'broadcastAccess' }
+	| { page: 'sandbox' }
+	| { page: 'miscAccess' }
 	| { page: 'notFound' }
 
 /* ---------- the map of the site ---------- */
@@ -72,7 +75,10 @@ export const PLACES = {
 		'Access',
 		['/access', 'Staff', { page: 'staffRoles' }],
 		['/access/programs', 'Programs', { page: 'programs' }],
-		['/access/studio', 'Studio', { page: 'studioAccess' }]
+		['/access/studio', 'Studio', { page: 'studioAccess' }],
+		['/access/broadcasting', 'Event broadcasting', { page: 'broadcastAccess' }],
+		['/access/sandbox', 'Sandbox', { page: 'sandbox' }],
+		['/access/misc', 'Misc staff perms', { page: 'miscAccess' }]
 	),
 } satisfies Record<string, Place>
 
@@ -115,8 +121,16 @@ export const SECTION_NEEDS: Record<string, PageNeeds> = {
 		'POST /discord-roles/sync',
 	]),
 	'/access': needs(['GET /staff-roles', 'PUT /players/1/staff-role']),
-	'/access/programs': needs(['GET /account-flags', 'PUT /account-flags', 'GET /sandbox']),
+	'/access/programs': needs(['GET /account-flags', 'PUT /account-flags']),
 	'/access/studio': needs(['GET /studio-access', 'POST /studio-access', 'DELETE /studio-access/1']),
+	'/access/broadcasting': needs(['GET /account-flags', 'PUT /account-flags']),
+	'/access/sandbox': needs([
+		'GET /account-flags',
+		'PUT /account-flags',
+		'GET /sandbox',
+		'PUT /sandbox',
+	]),
+	'/access/misc': needs(['GET /account-flags', 'PUT /account-flags']),
 }
 
 /** Per record page (pages below a place that are not one of its sections). */

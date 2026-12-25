@@ -4214,6 +4214,8 @@ it('lets a developer list and set moderators, influencers and sandbox players, a
 		isInfluencer: false,
 		isSandbox: true,
 		isArtTeam: false,
+		isEventBroadcaster: false,
+		isGuestBroadcaster: false,
 		changed: ['isModerator', 'isSandbox'],
 	})
 	expect(await listedIn()).toEqual(['isModerator', 'isSandbox'])
@@ -4755,4 +4757,68 @@ it('lets developers grant, list and revoke Art Team access with an audit trail',
 		"SELECT player_id,data FROM audit_log WHERE action='set_account_flags' AND player_id=8196 ORDER BY audit_log_id"
 	).all<{ player_id: number; data: string }>()
 	expect(audit.results.map((r) => JSON.parse(r.data).isArtTeam)).toEqual([true, true, false])
+})
+
+it('lets developers grant, list and revoke the two event-broadcasting roles', async () => {
+	await updateAccount(env.DB, 8197, { username: 'BroadcastTarget' })
+	const url = 'https://example.com/api/staff/account-flags'
+	const put = async (body: unknown, roles = ['developer']) =>
+		SELF.fetch(url, {
+			method: 'PUT',
+			headers: {
+				authorization: 'Bearer ' + (await tokenFor(8198, roles)),
+				'content-type': 'application/json',
+			},
+			body: JSON.stringify(body),
+		})
+	const list = async (flag: string) =>
+		(await (
+			await staffGet(`/api/staff/account-flags?flag=${flag}`, 8198, ['developer'])
+		).json()) as {
+			accounts: Array<{ accountId: number }>
+		}
+
+	// Neither role lets its holder hand it out, and a moderator can't either.
+	for (const roles of [[], ['moderator'], ['multiinstanceevent'], ['guestbroadcaster']]) {
+		expect((await put({ accountId: 8197, isEventBroadcaster: true }, roles)).status).toBe(403)
+		expect((await put({ accountId: 8197, isGuestBroadcaster: true }, roles)).status).toBe(403)
+	}
+	expect((await put({ accountId: 8197, isGuestBroadcaster: 1 })).status).toBe(400)
+
+	// The two are separate grants: the role the 2026 client reads, and this server's own.
+	const host = await put({ username: '@BroadcastTarget', isEventBroadcaster: true })
+	expect(host.status).toBe(200)
+	expect(await host.json()).toMatchObject({
+		isEventBroadcaster: true,
+		isGuestBroadcaster: false,
+		changed: ['isEventBroadcaster'],
+	})
+	expect(await getAccountRoles(env.DB, 8197)).toEqual(['multiinstanceevent'])
+	expect((await list('isEventBroadcaster')).accounts).toMatchObject([{ accountId: 8197 }])
+	expect((await list('isGuestBroadcaster')).accounts).toEqual([])
+
+	const guest = await put({ accountId: 8197, isGuestBroadcaster: true })
+	expect(await guest.json()).toMatchObject({ changed: ['isGuestBroadcaster'] })
+	expect((await getAccountRoles(env.DB, 8197)).sort()).toEqual([
+		'guestbroadcaster',
+		'multiinstanceevent',
+	])
+	expect((await list('isGuestBroadcaster')).accounts).toMatchObject([{ accountId: 8197 }])
+
+	// Revoking one leaves the other.
+	const revoked = await put({ accountId: 8197, isEventBroadcaster: false }, ['admin'])
+	expect(await revoked.json()).toMatchObject({
+		isEventBroadcaster: false,
+		isGuestBroadcaster: true,
+		changed: ['isEventBroadcaster'],
+	})
+	expect(await getAccountRoles(env.DB, 8197)).toEqual(['guestbroadcaster'])
+	const audit = await env.DB.prepare(
+		"SELECT data FROM audit_log WHERE action='set_account_flags' AND player_id=8198 ORDER BY audit_log_id"
+	).all<{ data: string }>()
+	expect(audit.results.map((r) => JSON.parse(r.data).changed)).toEqual([
+		['isEventBroadcaster'],
+		['isGuestBroadcaster'],
+		['isEventBroadcaster'],
+	])
 })

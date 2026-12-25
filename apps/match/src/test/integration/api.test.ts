@@ -17,10 +17,13 @@ import {
 	GAME_VERSION,
 	getRoomInstance,
 	getStoredRoomInstance,
+	grantRole,
 	modifySubRoom,
 	PRESENCE_SCHEMA_DDL,
 	RATE_LIMIT_SCHEMA_DDL,
 	recordRoomVisit,
+	revokeRole,
+	ROLE_SCHEMA_DDL,
 	ROOM_INSTANCE_SCHEMA_DDL,
 	ROOM_INVITE_SCHEMA_DDL,
 	ROOM_SCHEMA_DDL,
@@ -194,6 +197,8 @@ beforeAll(async () => {
 	// The rooms worker's schema (room + interaction) — reading a room aggregates its
 	// cheer/favorite Stats from `interaction`, so both tables have to be here.
 	for (const stmt of ROOM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// Who may broadcast an event is a role read (`role` / `account_role`).
+	for (const stmt of ROLE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Subrooms live in their own table now; seed each room and split its subrooms into it.
 	for (const stmt of SUBROOM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const r of TEST_ROOMS) await seedRoomWithSubRooms(env.DB, r as Record<string, unknown>)
@@ -1477,16 +1482,40 @@ describe('public endpoints', () => {
 		const ended = await matchmake(9, '301')
 		expect(ended.roomInstance.roomInstanceType).toBe(6)
 
-		// The instance's event, and whether an account may broadcast it: the creator of a
-		// multi-instance event that has not ended, nobody else, and no other permission.
+		// The instance's event, and whether an account may broadcast it. Making the event is
+		// not enough: its creator needs the `multiinstanceevent` role (or to be a developer),
+		// read from the table so a grant or a revoke counts at once.
+		const mayBroadcast = async (account: number) =>
+			(await tachyonEvent(`instance=${instance}&account=${account}`)).canBroadcast
 		expect(await tachyonEvent(`instance=${instance}&account=300`)).toEqual({
 			eventId: 12,
-			canBroadcast: true,
+			canBroadcast: false,
 		})
+		await grantRole(env.DB, 300, 'developer')
+		expect(await mayBroadcast(300)).toBe(true)
+		await revokeRole(env.DB, 300, 'developer')
+		expect(await mayBroadcast(300)).toBe(false)
+		await grantRole(env.DB, 300, 'multiinstanceevent')
+		expect(await mayBroadcast(300)).toBe(true)
+
+		// Anyone else needs `guestbroadcaster`, and nothing else stands in for it: not the
+		// role that makes events, and not staff.
 		expect(await tachyonEvent(`instance=${instance}&account=301`)).toEqual({
 			eventId: 12,
 			canBroadcast: false,
 		})
+		await grantRole(env.DB, 302, 'multiinstanceevent')
+		await grantRole(env.DB, 303, 'developer')
+		expect(await mayBroadcast(302)).toBe(false)
+		expect(await mayBroadcast(303)).toBe(false)
+		await grantRole(env.DB, 302, 'guestbroadcaster')
+		expect(await mayBroadcast(302)).toBe(true)
+		// The guest role does not let the creator broadcast their own event.
+		await revokeRole(env.DB, 300, 'multiinstanceevent')
+		await grantRole(env.DB, 300, 'guestbroadcaster')
+		expect(await mayBroadcast(300)).toBe(false)
+		await revokeRole(env.DB, 300, 'guestbroadcaster')
+		await grantRole(env.DB, 300, 'multiinstanceevent')
 		expect(await tachyonEvent(`instance=${instance}`)).toEqual({ eventId: 12, canBroadcast: false })
 		// Event 9 is single-instance and long over: its instance still names it.
 		expect(await tachyonEvent(`instance=${ended.roomInstance.roomInstanceId}&account=300`)).toEqual(
@@ -1498,8 +1527,14 @@ describe('public endpoints', () => {
 		})
 		expect(await tachyonEvent('instance=abc')).toEqual({ eventId: 0, canBroadcast: false })
 
-		// A start from anyone but the creator is refused and records nothing.
+		// A start from someone who may not broadcast is refused and records nothing.
 		let res = await report('301', { instance, active: true })
+		expect(await res.json()).toEqual({ eventId: 12, broadcasting: false })
+		expect(await broadcastRow()).toBeNull()
+
+		// A guest's start records nothing either, though they may broadcast: the record is
+		// the creator's broadcast, so a guest can't leave an event marked as broadcasting.
+		res = await report('302', { instance, active: true })
 		expect(await res.json()).toEqual({ eventId: 12, broadcasting: false })
 		expect(await broadcastRow()).toBeNull()
 
@@ -1507,6 +1542,17 @@ describe('public endpoints', () => {
 		res = await report('300', { instance, active: true })
 		expect(await res.json()).toEqual({ eventId: 12, broadcasting: true })
 		expect(await broadcastRow()).toEqual({ room_instance_id: instance, broadcaster_id: 300 })
+
+		// A guest joining it, from this instance or another, leaves the record the creator's,
+		// so the guest stopping ends nothing.
+		for (const from of [instance, instance + 1]) {
+			res = await report('302', { instance: from, active: true })
+			expect(await broadcastRow()).toEqual({ room_instance_id: instance, broadcaster_id: 300 })
+			await report('302', { instance: from, active: false })
+			expect(await broadcastRow()).toEqual({ room_instance_id: instance, broadcaster_id: 300 })
+		}
+		res = await report('302', { instance, active: true })
+		expect(await res.json()).toEqual({ eventId: 12, broadcasting: true })
 
 		// A stop names the broadcaster AND the instance: a stale connection's stop from
 		// another instance, or someone else's, leaves it running.

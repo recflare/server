@@ -9,6 +9,7 @@ import { validateAndGetBuild } from '@repo/jwt'
 // as a value — the enum has no runtime dependencies.
 import { NotificationType } from '../../../notify/src/notification-types'
 import {
+	changesMultiInstance,
 	createEvent,
 	deleteEvent,
 	EVENT_DELETED_RESULT,
@@ -30,6 +31,7 @@ import {
 	isEventResponseType,
 	latestEvents,
 	MAX_EVENTS_SERVED,
+	mayHostBroadcasts,
 	parseEventBody,
 	parseEventSort,
 	parseEventTags,
@@ -327,6 +329,28 @@ async function eventResult(c: Context<App>, event: PlayerEvent, tags: EventTag[]
 }
 
 /**
+ * Whether a create or edit must be refused because it makes an event multi-instance, or
+ * changes a multi-instance event's settings, and the caller is not allowed to run those
+ * (`changesMultiInstance`, `mayHostBroadcasts`). The 2026 client hides these settings from an
+ * account without the `multiinstanceevent` role, so this only ever answers a request the
+ * client's own screens would not have sent. The role is read only when the write needs it.
+ */
+async function multiInstanceRefused(
+	c: Context<App>,
+	accountId: number,
+	input: EventInput,
+	existing?: PlayerEvent
+): Promise<boolean> {
+	if (!changesMultiInstance(input, existing)) return false
+	if (await mayHostBroadcasts(c.env.DB, accountId)) return false
+	logger.info('multi-instance event write refused', {
+		accountId,
+		eventId: existing?.PlayerEventId ?? null,
+	})
+	return true
+}
+
+/**
  * The shared front half of the single-field event edits (`PUT …/v2/{id}/{field}`):
  * authenticate, load the event, check the caller created it, then apply whatever patch
  * `parse` reads out of the body and answer the same `{ Result, TagModifyResult,
@@ -357,6 +381,7 @@ function editEventField(
 
 		const input = await parse(c, existing)
 		if (input === null) return c.body(null, 400)
+		if (await multiInstanceRefused(c, id, input, existing)) return c.body(null, 403)
 		const updated = await updateEvent(c.env.DB, eventId, input)
 		// updateEvent only returns null when the row vanished, which the read above rules out.
 		const tags = await getEventTags(c.env.DB, eventId)
@@ -1087,6 +1112,11 @@ export const eventRoutes = new Hono<App>({ strict: false })
 						'backwards or longer than 24 hours (empty body)',
 				},
 				401: UNAUTHORIZED_RESPONSE,
+				403: {
+					description:
+						'A multi-instance event from an account without the `multiinstanceevent` role ' +
+						'that is not a developer (empty body)',
+				},
 			},
 		}),
 		async (c) => {
@@ -1099,6 +1129,7 @@ export const eventRoutes = new Hono<App>({ strict: false })
 			// can't be defaulted into something sensible — and truncating a player's event
 			// description silently is worse than refusing it.
 			if (eventInputRejection(input) !== null) return c.body(null, 400)
+			if (await multiInstanceRefused(c, id, input)) return c.body(null, 403)
 			const event = await createEvent(c.env.DB, id, input)
 			await notifyEventCreated(c, event, input.tags ?? [])
 			// Read the tags back rather than echoing what was posted: the envelope reports what
@@ -1227,7 +1258,11 @@ export const eventRoutes = new Hono<App>({ strict: false })
 						'is backwards or longer than 24 hours (empty body)',
 				},
 				401: UNAUTHORIZED_RESPONSE,
-				403: { description: 'Not the event’s creator (empty body)' },
+				403: {
+					description:
+						'Not the event’s creator, or a multi-instance change by an account without the ' +
+						'`multiinstanceevent` role that is not a developer (empty body)',
+				},
 				404: { description: 'No such event (empty body)' },
 			},
 		}),
@@ -1245,6 +1280,7 @@ export const eventRoutes = new Hono<App>({ strict: false })
 			// post isn't moving: an edit that only shifts the start still has to land inside
 			// a day of the end already stored.
 			if (eventInputRejection(input, existing) !== null) return c.body(null, 400)
+			if (await multiInstanceRefused(c, id, input, existing)) return c.body(null, 403)
 			const updated = await updateEvent(c.env.DB, eventId, input)
 			// updateEvent only returns null when the row vanished, which the read above rules out.
 			const tags = await getEventTags(c.env.DB, eventId)
@@ -1469,7 +1505,11 @@ export const eventRoutes = new Hono<App>({ strict: false })
 				200: json(PlayerEventResultDto, 'The updated event'),
 				400: { description: 'An unreadable boolean or permission name (empty body)' },
 				401: UNAUTHORIZED_RESPONSE,
-				403: { description: 'Not the event’s creator (empty body)' },
+				403: {
+					description:
+						'Not the event’s creator, or a multi-instance change by an account without the ' +
+						'`multiinstanceevent` role that is not a developer (empty body)',
+				},
 				404: { description: 'No such event (empty body)' },
 			},
 		}),

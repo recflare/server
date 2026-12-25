@@ -389,8 +389,11 @@ describe('developer pages', () => {
 			return undefined
 		})
 		const user = userEvent.setup()
-		renderWith(<StaffApp />, { path: '/access/programs', session: dev() })
-		expect(await screen.findByText('Sandbox')).toBeInTheDocument()
+		renderWith(<StaffApp />, { path: '/access/sandbox', session: dev() })
+		expect(await screen.findByRole('tab', { name: 'Sandbox' })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		)
 		await waitFor(() =>
 			expect(sent(calls, 'GET', '/api/staff/account-flags?flag=isSandbox')).toHaveLength(1)
 		)
@@ -398,6 +401,82 @@ describe('developer pages', () => {
 		await waitFor(() =>
 			expect(sent(calls, 'PUT', '/api/staff/sandbox')[0]?.body).toEqual({ sandbox: true })
 		)
+	})
+
+	/** The titled card a list sits in. */
+	const panel = (title: string) =>
+		screen
+			.getByText(title, { selector: '[data-slot="card-title"]' })
+			.closest<HTMLElement>('[data-slot="card"]')!
+
+	it('keeps each access list on its own tab', async () => {
+		const flagsAsked = (calls: Recorded[]) =>
+			calls
+				.filter((c) => c.url.startsWith('/api/staff/account-flags?flag='))
+				.map((c) => c.url.split('=')[1])
+		const lists = () =>
+			api((r) => (r.url.startsWith('/api/staff/') ? { json: { accounts: [] } } : undefined))
+
+		// Programs is the partner list alone now.
+		let calls = lists()
+		let view = renderWith(<StaffApp />, { path: '/access/programs', session: dev() })
+		await waitFor(() => expect(flagsAsked(calls)).toEqual(['isInfluencer']))
+		expect(panel('Influencers')).toBeInTheDocument()
+		expect(screen.queryByText('Art Team')).toBeNull()
+		expect(screen.queryByRole('switch', { name: 'Use the sandbox servers' })).toBeNull()
+		view.unmount()
+
+		calls = lists()
+		view = renderWith(<StaffApp />, { path: '/access/misc', session: dev() })
+		expect(await screen.findByRole('tab', { name: 'Misc staff perms' })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		)
+		await waitFor(() => expect(flagsAsked(calls)).toEqual(['isArtTeam']))
+		expect(panel('Art Team')).toBeInTheDocument()
+		view.unmount()
+
+		// A moderator gets none of them.
+		for (const path of ['/access/broadcasting', '/access/sandbox', '/access/misc'])
+			expect(pageAvailable(path, MOD)).toBe(false)
+	})
+
+	it('grants the two event-broadcasting roles from their own tab', async () => {
+		const calls = api((r) => {
+			if (r.url.startsWith('/api/staff/account-flags?flag=')) return { json: { accounts: [] } }
+			if (r.url === `${HOSTS.accounts}/account/username/caster`) return { json: { accountId: 31 } }
+			if (r.url === '/api/staff/account-flags' && r.method === 'PUT') return { json: {} }
+			return undefined
+		})
+		const user = userEvent.setup()
+		renderWith(<StaffApp />, { path: '/access/broadcasting', session: dev() })
+		expect(await screen.findByRole('tab', { name: 'Event broadcasting' })).toHaveAttribute(
+			'aria-selected',
+			'true'
+		)
+		await waitFor(() =>
+			expect(sent(calls, 'GET', '/api/staff/account-flags?flag=isGuestBroadcaster')).toHaveLength(1)
+		)
+		const host = panel('Broadcast events')
+		const guest = panel('Guest broadcasters')
+
+		await user.type(within(host).getByLabelText('Add a person'), '@caster')
+		await user.click(within(host).getByRole('button', { name: 'Add' }))
+		await waitFor(() =>
+			expect(sent(calls, 'PUT', '/api/staff/account-flags')[0]?.body).toEqual({
+				accountId: 31,
+				isEventBroadcaster: true,
+			})
+		)
+		await user.type(within(guest).getByLabelText('Add a person'), 'caster')
+		await user.click(within(guest).getByRole('button', { name: 'Add' }))
+		await waitFor(() =>
+			expect(sent(calls, 'PUT', '/api/staff/account-flags')[1]?.body).toEqual({
+				accountId: 31,
+				isGuestBroadcaster: true,
+			})
+		)
+		expect(await within(guest).findByText('@caster is now a guest broadcaster.')).toBeVisible()
 	})
 
 	it('runs the supporter bonus after a confirm, and the role sync', async () => {

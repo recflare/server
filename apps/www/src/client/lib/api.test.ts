@@ -113,22 +113,26 @@ describe('role gate', () => {
 			admin: false,
 			staff: true,
 			developer: true,
+			broadcaster: true,
 		})
 		expect(rolesFromToken(tokenWith(['moderator']))).toEqual({
 			admin: false,
 			staff: true,
 			developer: false,
+			broadcaster: false,
 		})
 		expect(rolesFromToken(tokenWith(['betastudio']))).toEqual({
 			admin: false,
 			staff: false,
 			developer: false,
+			broadcaster: false,
 		})
 		// RecFlare's hierarchy is admin ⊃ developer ⊃ moderator: an admin reads as all three
 		expect(rolesFromToken(tokenWith(['admin']))).toEqual({
 			admin: true,
 			staff: true,
 			developer: true,
+			broadcaster: true,
 		})
 	})
 	it('reads a moderator as staff, but only developer and up as developer', () => {
@@ -136,8 +140,18 @@ describe('role gate', () => {
 			admin: false,
 			staff: true,
 			developer: false,
+			broadcaster: false,
 		})
 		expect(rolesFromToken(tokenWith(['artteam', 'screenshare'])).staff).toBe(false)
+	})
+	it("reads who may run multi-instance events: the game's role, or a developer", () => {
+		expect(rolesFromToken(tokenWith(['multiinstanceevent']))).toEqual({
+			admin: false,
+			staff: false,
+			developer: false,
+			broadcaster: true,
+		})
+		expect(rolesFromToken(tokenWith(['guestbroadcaster', 'moderator'])).broadcaster).toBe(false)
 	})
 	it('offers only the roles the viewer may grant, in hierarchy order', () => {
 		expect(grantableStaffRoles(false)).toEqual(['moderator'])

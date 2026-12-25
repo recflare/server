@@ -11,6 +11,7 @@ import {
 	GAME_VERSION,
 	getImageByName,
 	grantInvention,
+	grantRole,
 	isImageNameDeleted,
 	IMAGE_SCHEMA_DDL,
 	INVENTORY_INVENTION_SCHEMA_DDL,
@@ -26,6 +27,8 @@ import {
 	PROGRESSION_SCHEMA_DDL,
 	recordAccountIp,
 	RELATIONSHIP_SCHEMA_DDL,
+	revokeRole,
+	ROLE_SCHEMA_DDL,
 	ROOM_INSTANCE_SCHEMA_DDL,
 	ROOM_SCHEMA_DDL,
 	seedRoomWithSubRooms,
@@ -163,6 +166,8 @@ beforeAll(async () => {
 	// The rooms worker's schema (room + interaction) — reading a room aggregates its
 	// cheer/favorite Stats from `interaction`, so both tables have to be here.
 	for (const stmt of ROOM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// Who may run multi-instance events is a role read (`role` / `account_role`).
+	for (const stmt of ROLE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Subrooms live in their own table now; getRoomById hydrates from it, so create it and
 	// split each seeded room's subrooms into it (mirrors the rooms worker's 0007 migration).
 	for (const stmt of SUBROOM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -12243,6 +12248,25 @@ describe('player events', () => {
 				body: new URLSearchParams(fields),
 			})
 
+		// Making an event multi-instance takes the `multiinstanceevent` role, read from the
+		// table and not the token, so a token that only claims it changes nothing.
+		expect((await put({ isMultiInstance: 'True' })).status).toBe(403)
+		const claimed = await exports.default.fetch(
+			`${ORIGIN}/api/playerevents/v2/${id}/multiinstance`,
+			{
+				method: 'PUT',
+				headers: {
+					...(await bearer('42', ['multiinstanceevent', 'developer'])),
+					'content-type': 'application/x-www-form-urlencoded',
+				},
+				body: new URLSearchParams({ isMultiInstance: 'True' }),
+			}
+		)
+		expect(claimed.status).toBe(403)
+		// The settings mean nothing on a single-instance event, so they are not refused there.
+		expect((await put({ supportsMultiInstanceRoomChat: 'True' })).status).toBe(200)
+		await grantRole(env.DB, 42, 'multiinstanceevent')
+
 		// The client's own body: .NET booleans, enum NAMES for the permissions, and
 		// `supportsMultiInstanceRoomChat` with the `s` the record's key lacks.
 		await hub.fetch('http://do/all', { method: 'DELETE' })
@@ -12291,6 +12315,31 @@ describe('player events', () => {
 		expect((await put({ defaultBroadcastPermissions: 'Everyone' })).status).toBe(400)
 		expect((await put({ isMultiInstance: 'yes' })).status).toBe(400)
 		expect((await put({ isMultiInstance: 'True' }, '2')).status).toBe(403)
+
+		// An event that is multi-instance when its creator loses the role stays theirs to
+		// edit and to make single-instance again, but its multi-instance settings are frozen.
+		expect((await put({ isMultiInstance: 'True' })).status).toBe(200)
+		await revokeRole(env.DB, 42, 'multiinstanceevent')
+		expect((await put({ supportsMultiInstanceRoomChat: 'False' })).status).toBe(403)
+		expect((await put({ canRequestBroadcastPermissions: 'None' })).status).toBe(403)
+		// Sending back what is stored changes nothing, so there is nothing to refuse.
+		expect(
+			(await put({ isMultiInstance: 'True', supportsMultiInstanceRoomChat: 'True' })).status
+		).toBe(200)
+		const whole = (body: unknown) => post(`/api/playerevents/v2/${id}`, body, '42')
+		expect((await whole({ Name: 'Still mine', IsMultiInstance: true })).status).toBe(200)
+		expect((await whole({ DefaultBroadcastPermissions: 256 })).status).toBe(403)
+		expect((await put({ isMultiInstance: 'False' })).status).toBe(200)
+		expect((await put({ isMultiInstance: 'True' })).status).toBe(403)
+		expect((await whole({ IsMultiInstance: true })).status).toBe(403)
+
+		// A new event is held to the same rule, and a developer needs no role for any of it.
+		const fresh = { RoomId: 3, Name: 'Overflow', StartTime: at(HOUR), IsMultiInstance: true }
+		expect((await post('/api/playerevents/v2', fresh, '42')).status).toBe(403)
+		await grantRole(env.DB, 42, 'developer')
+		expect((await post('/api/playerevents/v2', fresh, '42')).status).toBe(200)
+		expect((await put({ isMultiInstance: 'True' })).status).toBe(200)
+		await revokeRole(env.DB, 42, 'developer')
 	})
 
 	test('deleting an event pushes PlayerEventDeleted to everyone who was Going, and only them', async () => {
