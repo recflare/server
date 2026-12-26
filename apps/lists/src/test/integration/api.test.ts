@@ -1390,12 +1390,17 @@ it('keeps one player’s recentlyvisited row out of another’s', async () => {
 	expect(await personalRowIds('recentlyvisited', await bearer('43'))).toEqual(['7'])
 })
 
-it('serves recentlyvisited a room the caller can still get back to, private or stock', async () => {
-	// Room 5 is private and room 2 is the Coach's — both are dropped from the RANKED rows,
+it('serves recentlyvisited every public room, and a private one only to its owner', async () => {
+	// Room 2 is the Coach's and room 9 opted out of lists — both are dropped from RANKED rows,
 	// and both belong here: this is where the caller has actually been, not a recommendation.
-	await recordVisit(44, 5, '2026-07-05T00:00:00Z')
-	await recordVisit(44, 2, '2026-07-06T00:00:00Z')
-	expect(await personalRowIds('recentlyvisited', await bearer('44'))).toEqual(['2', '5'])
+	// Room 5 is private and account 500's, so only 500 keeps it.
+	for (const player of [44, 500]) {
+		await recordVisit(player, 5, '2026-07-05T00:00:00Z')
+		await recordVisit(player, 2, '2026-07-06T00:00:00Z')
+		await recordVisit(player, 9, '2026-07-04T00:00:00Z')
+	}
+	expect(await personalRowIds('recentlyvisited', await bearer('44'))).toEqual(['2', '9'])
+	expect(await personalRowIds('recentlyvisited', await bearer('500'))).toEqual(['2', '5', '9'])
 })
 
 it('answers recentlyvisited empty for a caller with no history and no token', async () => {
