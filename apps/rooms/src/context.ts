@@ -33,6 +33,13 @@ export type Env = SharedHonoEnv & {
 	// The same cap for a Rec Room Plus subscriber (token `rn.plus`). Unset falls back to
 	// DEFAULT_MAX_ROOMS_PER_ACCOUNT_PLUS (100); 0 lifts it for subscribers. Read via `intVar`.
 	MAX_ROOMS_PER_ACCOUNT_PLUS?: string | number
+	// How strictly a room save checks that the caller owns the blobs it references (room
+	// theft defence). `'strict'` rejects any RoomData/SubRoomData key without a valid
+	// OwnershipProof; anything else (default, `'grace'`) only rejects a key whose R2
+	// `ownerId` stamp proves it belongs to ANOTHER account, so legacy keys and older
+	// clients that send no proof keep working. Set in `.env` as
+	// `RECFLARE_ROOM_OWNERSHIP_ENFORCEMENT`; the deploy strips the prefix.
+	ROOM_OWNERSHIP_ENFORCEMENT?: string
 }
 
 /** Variables can be extended */

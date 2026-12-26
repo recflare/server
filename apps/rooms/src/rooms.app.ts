@@ -53,6 +53,7 @@ import {
 	getShowcasedRooms,
 	getSimilarRooms,
 	getStudioUnityAsset,
+	getSubRoom,
 	getSubRoomPermissions,
 	getSubRoomSaveById,
 	getSubRoomSaves,
@@ -103,6 +104,7 @@ import {
 import {
 	intVar,
 	logger,
+	verifyOwnershipProof,
 	withCleanSpec,
 	withDefaultCors,
 	withNotFound,
@@ -577,6 +579,140 @@ async function maxRoomsFor(c: Context<App>): Promise<number> {
 async function isStaff(c: Context<App>): Promise<boolean> {
 	const roles = await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get())
 	return can(roles, PERMISSIONS.ROOMS_MODERATE)
+}
+
+/**
+ * A room-content blob a save points at, by the `<date>/<uuid>.<ext>` filename the client sends.
+ * `r2Key` is the subfoldered key the stamp fallback reads; `proof` is the save's OwnershipProof
+ * for this blob, if the client sent one.
+ */
+interface ReferencedBlob {
+	filename: string
+	r2Key: string
+	proof: string | null | undefined
+}
+
+/**
+ * A blob filename safe to bind to a save: an optional `YYYY-MM-DD/` date folder and then one
+ * path segment of `[A-Za-z0-9._-]`. This underpins the whole theft defence — a name with a
+ * second slash, a `..` segment, or any of `? # % \` or a leading `/` could slip past the R2
+ * `head` lookup (no object found → grace accepts) and yet still resolve to a VICTIM'S blob once
+ * the CDN decodes and normalises the path (`apps/cdn` serves `room/<name>`). Reject such a name
+ * outright, before any ownership check and for every caller, staff included.
+ */
+const SAFE_BLOB_NAME = /^(?:\d{4}-\d{2}-\d{2}\/)?[A-Za-z0-9][A-Za-z0-9._-]*$/
+function isSafeBlobName(name: string): boolean {
+	return SAFE_BLOB_NAME.test(name) && !name.includes('..')
+}
+
+/**
+ * Whether the caller may bind `blob` to their save — the core room-theft defence. A valid
+ * OwnershipProof (issued by `storage` at upload, bound to the file and the uploader) is
+ * definitive. With none, STRICT refuses the key outright; GRACE falls back to the R2 `ownerId`
+ * stamp and refuses ONLY a key the stamp proves another account uploaded, so legacy keys (no
+ * stamp) and older clients (no proof) keep saving their own rooms. True to accept.
+ */
+async function callerOwnsReferencedBlob(
+	env: Env,
+	secret: string,
+	accountId: number,
+	blob: ReferencedBlob,
+	strict: boolean
+): Promise<boolean> {
+	if (await verifyOwnershipProof(secret, blob.proof, blob.filename, accountId)) return true
+	if (strict) return false
+	const head = await env.CDN_ASSETS.head(blob.r2Key)
+	const ownerId = head?.customMetadata?.ownerId
+	return !(typeof ownerId === 'string' && ownerId !== '' && Number(ownerId) !== accountId)
+}
+
+/**
+/** The room id a bundle filename is foldered under (`studio/<id>/…` or `unity/<id>/…`), or null. */
+function bundleRoomId(filename: unknown): number | null {
+	if (typeof filename !== 'string') return null
+	const match = /^(?:studio|unity)\/(\d+)\//.exec(filename.toLowerCase())
+	return match === null ? null : Number(match[1])
+}
+
+/**
+ * Whether the caller may reference Studio unity asset `unityAssetId` in a save against `roomId`.
+ * A bundle the caller built, or one that already belongs to THIS room (`studio|unity/<roomId>/…`,
+ * so a co-owner can save a room whose bundles its creator built), is fine. A bundle built by
+ * ANOTHER known account for another room is theft and refused. `getStudioUnityAsset` matches the
+ * id case-insensitively, so an upper-cased id resolves to its real builder row rather than reading
+ * as builder 0 and slipping through, and a D1 error is NOT swallowed — the check fails closed.
+ *
+ * `isMain` is the one difference between a room's MAIN scene bundle (`UnityAssetId`) and its
+ * dependency ids (`ReferencedUnityAssetIds`). A builder-less bundle (`createdByAccountId` 0 — the
+ * build table not migrated, or a first-party/imported/hand-loaded room, whose bundles carry no
+ * row) is reusable across rooms as a DEPENDENCY (inventions are shared), so referenced ids pass;
+ * but a MAIN bundle foldered under another room is that room's scene, so claiming it is refused.
+ */
+async function callerMayReferenceUnityAsset(
+	db: D1Database,
+	accountId: number,
+	roomId: number,
+	unityAssetId: string,
+	isMain: boolean
+): Promise<boolean> {
+	const asset = await getStudioUnityAsset(db, unityAssetId)
+	// Nothing is stored under this id, so there is nothing to steal; attachStudioUnityAssets
+	// drops an id with no bundle anyway.
+	if (!asset) return true
+	if (asset.createdByAccountId === accountId) return true
+	const rooms = asset.builds.map((b) => bundleRoomId(b.Filename))
+	if (rooms.some((r) => r === roomId)) return true // this room's own bundle
+	// A known foreign builder is always refused; an unknown builder (0) is refused only for a
+	// MAIN bundle that is foldered under some OTHER room (an imported/first-party room's scene).
+	if (asset.createdByAccountId !== 0) return false
+	return isMain ? !rooms.some((r) => r !== null && r !== roomId) : true
+}
+
+/**
+ * The blob keys and Studio asset ids a room + subroom ALREADY legitimately uses: the room
+ * metadata key, and the current and staged saves' scene key and bundle ids. A save that
+ * re-sends one of these is editing content the room already holds — a clone copies the source's
+ * save, so the cloner's first live save re-sends keys and ids another account uploaded — so it
+ * bypasses the ownership check. Ids are lower-cased to match {@link callerMayReferenceUnityAsset}.
+ */
+async function collectExistingRoomRefs(
+	db: D1Database,
+	roomDataBlob: unknown,
+	roomId: number,
+	subRoomId: number
+): Promise<{ keys: Set<string>; assetIds: Set<string> }> {
+	const keys = new Set<string>()
+	const assetIds = new Set<string>()
+	const addKey = (v: unknown): void => {
+		if (typeof v === 'string' && v !== '') keys.add(v)
+	}
+	const addId = (v: unknown): void => {
+		if (typeof v === 'string' && v !== '') assetIds.add(v.toLowerCase())
+	}
+	addKey(roomDataBlob)
+	const sub = await getSubRoom(db, roomId, subRoomId)
+	const saves: Array<Record<string, unknown>> = []
+	if (sub?.CurrentSave && typeof sub.CurrentSave === 'object') {
+		saves.push(sub.CurrentSave as Record<string, unknown>)
+	}
+	if (sub && typeof sub.StagedSubRoomDataSaveId === 'number') {
+		const staged = await getSubRoomSaveById(db, subRoomId, sub.StagedSubRoomDataSaveId)
+		if (staged) saves.push(staged)
+	}
+	for (const save of saves) {
+		addKey(save.DataBlob)
+		addId(save.UnityAssetId)
+		if (Array.isArray(save.ReferencedUnityAssetIds))
+			for (const id of save.ReferencedUnityAssetIds) addId(id)
+		if (Array.isArray(save.UnitySubAssets))
+			for (const b of save.UnitySubAssets) addId((b as { UnityAssetId?: unknown }).UnityAssetId)
+	}
+	return { keys, assetIds }
+}
+
+/** Whether the room-save ownership check is in strict mode (reject unproven keys). */
+function roomOwnershipStrict(env: Env): boolean {
+	return env.ROOM_OWNERSHIP_ENFORCEMENT === 'strict'
 }
 
 /** Whether the caller's token carries the `developer` role — narrower than {@link isStaff}. */
@@ -4867,24 +5003,114 @@ const app = new Hono<App>()
 			// gate above already returned 401 for a missing/invalid token). Staff restore a
 			// room's scene data from the website's edit page; that is audited below.
 			const isManager = canManageRoom(room, accountId)
-			if (!isManager && !(await isStaff(c))) return c.body(null, 403)
+			const staff = isManager ? false : await isStaff(c)
+			if (!isManager && !staff) return c.body(null, 403)
 
 			// The client uploads BOTH blobs to `storage` first and sends their keys here:
 			// `SubRoomData` is the scene blob (what the loader downloads, onto the subroom's
 			// save), `RoomData` the room-level metadata blob (onto the ROOM, as `DataBlob`).
-			// `OwnershipProof` is accepted and ignored.
+			// Each blob carries the `OwnershipProof` the storage upload returned; it is
+			// verified below so a scraped key cannot be claimed under another account.
 			const body = (await c.req.json().catch(() => ({}))) as {
-				RoomData?: { Filename?: string; Hash?: string | null }
-				SubRoomData?: { Filename?: string; Hash?: string | null }
+				RoomData?: { Filename?: string; Hash?: string | null; OwnershipProof?: string | null }
+				SubRoomData?: { Filename?: string; Hash?: string | null; OwnershipProof?: string | null }
 				UnityAssetId?: string | null
 				ReferencedUnityAssetIds?: string[]
-				UnityAsset?: { Filename?: string; Hash?: string | null }
+				UnityAsset?: { Filename?: string; Hash?: string | null; OwnershipProof?: string | null }
 				Description?: string
 				PersistenceVersion?: number
 				OMVersion?: number
 				UgcSubVersion?: number
 				InventionUsage?: string
 				AutoPublish?: boolean
+			}
+
+			// Room-theft defence. A manager saving into their OWN room (a thief's room is their
+			// own) can name any CDN key or bundle id a room read disclosed and re-file a victim's
+			// room under their account. So every blob and bundle a save points at must belong to
+			// the caller. Scene/metadata/source blobs are checked by the signed OwnershipProof the
+			// client round-trips from upload, with a grace fallback to the R2 owner stamp; Studio
+			// bundles by who built them. A malformed name is refused for EVERY caller (staff too):
+			// it could dodge the lookup yet still resolve to a victim's blob at the CDN. Keys the
+			// room already uses (a clone copies the source's save) and, for staff, the ownership
+			// check itself (they restore others' rooms, audited) are exempt. Clone writes saves
+			// server-side and never reaches this route.
+			const referencedBlobs: ReferencedBlob[] = []
+			for (const [part, prefix] of [
+				[body.SubRoomData, 'room/'],
+				[body.RoomData, 'room/'],
+				[body.UnityAsset, 'roomunityasset/'],
+			] as const) {
+				if (part?.Filename == null) continue
+				// A null/undefined Filename means "no blob of this kind" and is skipped above (a client may
+				// send null); only a present, non-string value is a malformed request.
+				if (typeof part.Filename !== 'string') return c.body(null, 403)
+				if (part.Filename === '') continue
+				if (!isSafeBlobName(part.Filename)) {
+					logger.info('room save rejected: unsafe blob filename', { accountId, roomId, subRoomId })
+					return c.body(null, 403)
+				}
+				referencedBlobs.push({
+					filename: part.Filename,
+					r2Key: `${prefix}${part.Filename}`,
+					proof: part.OwnershipProof,
+				})
+			}
+
+			if (!staff) {
+				const secret = await c.env.JWT_SECRET.get()
+				const strict = roomOwnershipStrict(c.env)
+				const existing = await collectExistingRoomRefs(
+					c.env.DB,
+					(room as { DataBlob?: unknown }).DataBlob,
+					roomId,
+					subRoomId
+				)
+				for (const blob of referencedBlobs) {
+					if (existing.keys.has(blob.filename)) continue
+					if (!(await callerOwnsReferencedBlob(c.env, secret, accountId, blob, strict))) {
+						logger.info('room save rejected: referenced blob not owned by caller', {
+							accountId,
+							roomId,
+							subRoomId,
+							key: blob.r2Key,
+						})
+						return c.body(null, 403)
+					}
+				}
+				const referencedAssetIds = new Set(
+					[
+						...(typeof body.UnityAssetId === 'string' ? [body.UnityAssetId] : []),
+						...(Array.isArray(body.ReferencedUnityAssetIds)
+							? body.ReferencedUnityAssetIds.filter((id): id is string => typeof id === 'string')
+							: []),
+					]
+						.filter((id) => id !== '')
+						.map((id) => id.toLowerCase())
+				)
+				for (const unityAssetId of referencedAssetIds) {
+					if (existing.assetIds.has(unityAssetId)) continue
+					const isMainBundle =
+						unityAssetId ===
+						(typeof body.UnityAssetId === 'string' ? body.UnityAssetId.toLowerCase() : '')
+					if (
+						!(await callerMayReferenceUnityAsset(
+							c.env.DB,
+							accountId,
+							roomId,
+							unityAssetId,
+							isMainBundle
+						))
+					) {
+						logger.info('room save rejected: unity asset built for another account/room', {
+							accountId,
+							roomId,
+							subRoomId,
+							unityAssetId,
+						})
+						return c.body(null, 403)
+					}
+				}
 			}
 
 			const result = await saveSubRoomData(c.env.DB, roomId, subRoomId, accountId, {

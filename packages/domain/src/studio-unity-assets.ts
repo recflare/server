@@ -118,8 +118,11 @@ export async function getStudioUnityAsset(
 	try {
 		const row = await db
 			.prepare(
+				// COLLATE NOCASE: the id is matched case-insensitively so an upper-cased variant
+				// resolves to its real builder row (asset ids and bundle filenames are lower-cased
+				// elsewhere) rather than finding nothing and reading as builder 0.
 				`SELECT created_by_account_id FROM studio_cloud_build
-				 WHERE unity_asset_id = ?1 ORDER BY started_at DESC LIMIT 1`
+				 WHERE unity_asset_id = ?1 COLLATE NOCASE ORDER BY started_at DESC LIMIT 1`
 			)
 			.bind(unityAssetId)
 			.first<{ created_by_account_id: number }>()

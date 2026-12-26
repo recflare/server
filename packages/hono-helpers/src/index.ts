@@ -14,3 +14,4 @@ export * from './middleware/withNotFound'
 export * from './middleware/withOnError'
 
 export { presignUrl, type PresignOptions } from './helpers/r2-presign'
+export { signOwnershipProof, verifyOwnershipProof } from './helpers/ownership-proof'

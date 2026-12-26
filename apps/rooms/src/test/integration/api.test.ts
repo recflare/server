@@ -103,6 +103,25 @@ async function bearer(
 	return { Authorization: `Bearer ${signingInput}.${b64url(sig)}` }
 }
 
+// The OwnershipProof the `storage` worker returns for a file and hands the room save. Computed
+// here independently of the implementation (base64 HMAC-SHA256 of `<filename>:<accountId>` under
+// the shared secret) so the test is its own oracle for what the server must accept.
+async function ownershipProof(filename: string, accountId: number): Promise<string> {
+	const key = await crypto.subtle.importKey(
+		'raw',
+		new TextEncoder().encode(TEST_SECRET),
+		{ name: 'HMAC', hash: 'SHA-256' },
+		false,
+		['sign']
+	)
+	const sig = await crypto.subtle.sign(
+		'HMAC',
+		key,
+		new TextEncoder().encode(`${filename}:${accountId}`)
+	)
+	return btoa(String.fromCharCode(...new Uint8Array(sig)))
+}
+
 /**
  * Put a player in a room, the way the `match` heartbeat would — the save routes read this
  * to decide whether a non-creator may see the room's history. `expired` writes a row that
@@ -4739,6 +4758,202 @@ describe('rooms endpoints', () => {
 		// room. Only the POST (the room save) exists on that path, and it is auth-gated.
 		expect((await SELF.fetch(`${ORIGIN}/rooms/2/subrooms/2/data`)).status).toBe(404)
 		expect(await subRoomOf(2, 2)).toMatchObject({ SubRoomId: 2 })
+	})
+
+	describe('room save ownership (theft defence)', () => {
+		// Account 1 owns room 2. A "thief" is just account 1 saving into their own room while
+		// naming a blob key someone else uploaded. `postSave` saves room 2 / subroom 2 as that
+		// account with the given scene key and optional proof.
+		const postSave = async (
+			accountId: string,
+			subRoomData: { Filename: string; OwnershipProof?: string | null },
+			extra: Record<string, unknown> = {}
+		) =>
+			SELF.fetch(`${ORIGIN}/rooms/2/subrooms/2/data`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', ...(await bearer(accountId)) },
+				body: JSON.stringify({
+					SubRoomData: { Hash: null, ...subRoomData },
+					AutoPublish: true,
+					...extra,
+				}),
+			})
+
+		const seedBlob = (filename: string, ownerId: string | null) =>
+			env.CDN_ASSETS.put(`room/${filename}`, new Uint8Array([1, 2, 3]), {
+				customMetadata: ownerId === null ? {} : { ownerId },
+			})
+
+		it('rejects a save naming a scene blob another account uploaded (no proof)', async () => {
+			const key = `2026-07-28/${crypto.randomUUID()}`
+			await seedBlob(key, '2') // uploaded by account 2 (the victim)
+			const res = await postSave('1', { Filename: key }) // account 1 tries to claim it
+			expect(res.status).toBe(403)
+		})
+
+		it('allows a save of a blob the caller uploaded (own owner stamp, no proof)', async () => {
+			const key = `2026-07-28/${crypto.randomUUID()}`
+			await seedBlob(key, '1')
+			const res = await postSave('1', { Filename: key })
+			expect(res.status).toBe(200)
+			expect((await res.json()) as { success: boolean }).toMatchObject({ success: true })
+		})
+
+		it('allows a legacy blob with no owner stamp (grace)', async () => {
+			// No R2 object seeded at all → the stamp fallback finds nothing → accept.
+			const res = await postSave('1', { Filename: `2026-07-28/${crypto.randomUUID()}` })
+			expect(res.status).toBe(200)
+		})
+
+		it('accepts a valid OwnershipProof even when the stamp looks foreign', async () => {
+			const key = `2026-07-28/${crypto.randomUUID()}`
+			await seedBlob(key, '2')
+			const res = await postSave('1', {
+				Filename: key,
+				OwnershipProof: await ownershipProof(key, 1),
+			})
+			expect(res.status).toBe(200)
+		})
+
+		it('rejects a proof minted for a different account', async () => {
+			const key = `2026-07-28/${crypto.randomUUID()}`
+			await seedBlob(key, '2')
+			// A proof bound to account 2 is worthless to account 1.
+			const res = await postSave('1', {
+				Filename: key,
+				OwnershipProof: await ownershipProof(key, 2),
+			})
+			expect(res.status).toBe(403)
+		})
+
+		it('strict mode rejects an unproven key even with no foreign stamp', async () => {
+			const envRef = env as unknown as { ROOM_OWNERSHIP_ENFORCEMENT?: string }
+			envRef.ROOM_OWNERSHIP_ENFORCEMENT = 'strict'
+			try {
+				const key = `2026-07-28/${crypto.randomUUID()}`
+				// No stamp — grace would accept; strict refuses without a proof.
+				expect((await postSave('1', { Filename: key })).status).toBe(403)
+				// A valid proof still passes under strict.
+				expect(
+					(await postSave('1', { Filename: key, OwnershipProof: await ownershipProof(key, 1) }))
+						.status
+				).toBe(200)
+			} finally {
+				envRef.ROOM_OWNERSHIP_ENFORCEMENT = undefined
+			}
+		})
+
+		it('rejects referencing a Studio bundle built for another account and room', async () => {
+			for (const stmt of STUDIO_CLOUD_BUILD_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+			const assetId = crypto.randomUUID()
+			await env.DB.prepare(
+				`INSERT INTO unity_asset (unity_asset_id, target, version, kind, filename, hash)
+				 VALUES (?1, 0, 1, 'main', ?2, 'h')`
+			)
+				.bind(assetId, `studio/777/${assetId.replace(/-/g, '')}.windows.main.assetbundle`)
+				.run()
+			await env.DB.prepare(
+				`INSERT INTO studio_cloud_build
+				 (cloud_build_id, room_id, sub_room_id, sub_room_data_save_id, unity_asset_id,
+				  created_by_account_id, started_at, completed_at)
+				 VALUES (?1, 777, 1, 1, ?2, 2, '2026-01-01', '2026-01-01')`
+			)
+				.bind(crypto.randomUUID(), assetId)
+				.run()
+			const res = await postSave(
+				'1',
+				{ Filename: `2026-07-28/${crypto.randomUUID()}`, OwnershipProof: null },
+				{
+					ReferencedUnityAssetIds: [assetId],
+				}
+			)
+			expect(res.status).toBe(403)
+		})
+
+		it('rejects a malformed/encoded scene filename that could alias a victim key', async () => {
+			const victim = `2026-07-28/${crypto.randomUUID()}`
+			await seedBlob(victim, '2') // the victim's real, stamped key
+			// Each would miss the R2 head lookup (no object) yet resolve to `victim` once the CDN
+			// decodes/normalises the path. The allowlist must refuse them.
+			for (const bad of [
+				`${victim}?x`,
+				`${victim}#x`,
+				`x/../${victim}`,
+				'foo%2Fbar',
+				'a\\b',
+				'/abs',
+			]) {
+				expect((await postSave('1', { Filename: bad })).status).toBe(403)
+			}
+		})
+
+		it('rejects a UnityAsset source blob another account uploaded', async () => {
+			const scene = `2026-07-28/${crypto.randomUUID()}`
+			const source = `2026-07-28/${crypto.randomUUID()}`
+			await env.CDN_ASSETS.put(`roomunityasset/${source}`, new Uint8Array([1]), {
+				customMetadata: { ownerId: '2' }, // uploaded by the victim
+			})
+			const res = await postSave(
+				'1',
+				{ Filename: scene, OwnershipProof: await ownershipProof(scene, 1) },
+				{ UnityAsset: { Filename: source, Hash: null, OwnershipProof: null } }
+			)
+			expect(res.status).toBe(403)
+		})
+
+		it('an uppercased asset id cannot dodge the builder-ownership check', async () => {
+			for (const stmt of STUDIO_CLOUD_BUILD_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+			const assetId = crypto.randomUUID() // lower-case, as stored
+			await env.DB.prepare(
+				`INSERT INTO unity_asset (unity_asset_id, target, version, kind, filename, hash)
+				 VALUES (?1, 0, 1, 'main', ?2, 'h')`
+			)
+				.bind(assetId, `studio/777/${assetId.replace(/-/g, '')}.windows.main.assetbundle`)
+				.run()
+			await env.DB.prepare(
+				`INSERT INTO studio_cloud_build
+				 (cloud_build_id, room_id, sub_room_id, sub_room_data_save_id, unity_asset_id,
+				  created_by_account_id, started_at, completed_at)
+				 VALUES (?1, 777, 1, 1, ?2, 2, '2026-01-01', '2026-01-01')`
+			)
+				.bind(crypto.randomUUID(), assetId)
+				.run()
+			const res = await postSave(
+				'1',
+				{ Filename: `2026-07-28/${crypto.randomUUID()}` },
+				{
+					ReferencedUnityAssetIds: [assetId.toUpperCase()],
+				}
+			)
+			expect(res.status).toBe(403)
+		})
+
+		it('rejects claiming an imported room whose main bundle has no builder row', async () => {
+			// A hand-loaded/first-party room's main bundle sits under `unity/<thatRoom>/` with no
+			// studio_cloud_build row (builder 0). It must not be claimable as another room's MAIN
+			// scene bundle, even though builder-0 bundles are reusable as dependencies.
+			const assetId = crypto.randomUUID()
+			await env.DB.prepare(
+				`INSERT INTO unity_asset (unity_asset_id, target, version, kind, filename, hash)
+				 VALUES (?1, 0, 1, 'main', ?2, 'h')`
+			)
+				.bind(assetId, `unity/777/${assetId.replace(/-/g, '')}.assetbundle`)
+				.run()
+			// As the MAIN bundle → rejected (foreign room folder, builder 0).
+			const mainRes = await postSave(
+				'1',
+				{ Filename: `2026-07-28/${crypto.randomUUID()}` },
+				{ UnityAssetId: assetId }
+			)
+			expect(mainRes.status).toBe(403)
+			// The same builder-0 bundle as a DEPENDENCY stays referenceable (inventions are shared).
+			const depRes = await postSave(
+				'1',
+				{ Filename: `2026-07-28/${crypto.randomUUID()}` },
+				{ ReferencedUnityAssetIds: [assetId] }
+			)
+			expect(depRes.status).toBe(200)
+		})
 	})
 
 	it('POST /rooms/:id/subrooms/:sid/data is auth-gated, owner-only, and saves the blobs', async () => {

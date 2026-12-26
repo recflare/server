@@ -1002,7 +1002,7 @@ function ReplaceSceneForm({
 			fd.append('FileType', '1')
 			fd.append('File', new Blob([bytes as BlobPart]), file.name)
 			const [up, hash] = await Promise.all([
-				call<{ filename?: unknown }>(`${hosts.storage}/upload`, {
+				call<{ filename?: unknown; OwnershipProof?: unknown }>(`${hosts.storage}/upload`, {
 					auth: true,
 					body: { multipart: fd },
 				}),
@@ -1010,13 +1010,16 @@ function ReplaceSceneForm({
 			])
 			if (typeof up.filename !== 'string' || !up.filename)
 				throw new Error("The upload didn't return a file name.")
+			// Forward the upload's ownership proof so the room save accepts the key under strict
+			// enforcement (under grace it is optional, but the R2 owner stamp already matches).
+			const ownershipProof = typeof up.OwnershipProof === 'string' ? up.OwnershipProof : null
 			const res = await call<{ success?: unknown; error?: unknown; value?: { room?: unknown } }>(
 				`${hosts.rooms}/rooms/${room.RoomId}/subrooms/${sub.SubRoomId}/data`,
 				{
 					auth: true,
 					body: {
 						json: {
-							SubRoomData: { Filename: up.filename, Hash: hash },
+							SubRoomData: { Filename: up.filename, Hash: hash, OwnershipProof: ownershipProof },
 							Description: comment.trim(),
 							AutoPublish: publish,
 						},

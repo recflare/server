@@ -15,6 +15,7 @@ import {
 import {
 	intVar,
 	logger,
+	signOwnershipProof,
 	SNIFFED_IMAGE_FORMATS,
 	sniffImage,
 	withCleanSpec,
@@ -857,14 +858,20 @@ const app = new Hono<App>()
 					contentType,
 					size: bytes.byteLength,
 				})
+				// A proof that THIS account uploaded THIS file. The client round-trips it into a
+				// room save, where the `rooms` worker verifies it so a scraped key cannot be
+				// claimed under another account. Bound to `filename` (what the client sends back),
+				// not the subfoldered R2 key.
+				const ownershipProof = await signOwnershipProof(secret, filename, id)
 				if (c.req.header('user-agent')?.startsWith('RRStudio')) {
 					const hash = await crypto.subtle.digest('SHA-256', bytes)
 					return c.json({
 						Filename: filename,
 						Hash: btoa(String.fromCharCode(...new Uint8Array(hash))),
+						OwnershipProof: ownershipProof,
 					})
 				}
-				return c.json({ filename })
+				return c.json({ filename, OwnershipProof: ownershipProof })
 			}
 
 			// No binary — accept an explicit name and echo it straight back.

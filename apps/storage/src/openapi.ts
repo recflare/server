@@ -67,6 +67,12 @@ export const UploadResponse = z.object({
 	filename: z
 		.string()
 		.describe('`<YYYY-MM-DD>/<uuid>[.ext]`, or the posted name on a name-only upload'),
+	OwnershipProof: z
+		.string()
+		.optional()
+		.describe(
+			'Signed proof the caller uploaded this file, round-tripped into a room save so the key cannot be claimed under another account. Absent on a name-only echo.'
+		),
 })
 
 /** `POST /upload/video` success body: where and how to `PUT` the file, and where it will live. */

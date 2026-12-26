@@ -126,6 +126,29 @@ it('POST /upload stores a RoomMetadata (FileType 6) file under room/ and returns
 	expect(new Uint8Array(await stored!.arrayBuffer())).toEqual(bytes)
 })
 
+it('POST /upload returns an OwnershipProof the rooms worker can verify', async () => {
+	const res = await SELF.fetch(`${ORIGIN}/upload`, {
+		method: 'POST',
+		headers: await bearer('42'),
+		body: uploadForm('6', new Uint8Array([0x10, 0x02, 0x1a, 0x00])),
+	})
+	expect(res.status).toBe(200)
+	const { filename, OwnershipProof } = (await res.json()) as {
+		filename: string
+		OwnershipProof: string
+	}
+	// The proof the `rooms` save recomputes: base64 HMAC-SHA256 of `<filename>:<accountId>`.
+	const key = await crypto.subtle.importKey(
+		'raw',
+		new TextEncoder().encode(TEST_SECRET),
+		{ name: 'HMAC', hash: 'SHA-256' },
+		false,
+		['sign']
+	)
+	const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${filename}:42`))
+	expect(OwnershipProof).toBe(btoa(String.fromCharCode(...new Uint8Array(sig))))
+})
+
 it('POST /upload folders each FileType under its own subfolder', async () => {
 	const headers = await bearer()
 	const cases: Array<[string, string]> = [
