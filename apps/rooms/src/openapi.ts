@@ -1028,15 +1028,31 @@ export const ModifySubRoomRequest = z.object({
  */
 export const SaveSubRoomDataRequest = z.object({
 	SubRoomData: z
-		.object({ Filename: z.string() })
+		.object({
+			Filename: z.string(),
+			Hash: z.string().nullable().optional(),
+			OwnershipProof: z.string().nullable().optional(),
+		})
 		.optional()
 		.describe('The uploaded scene-data blob — becomes the subroom’s `CurrentSave.DataBlob`'),
 	RoomData: z
-		.object({ Filename: z.string(), Hash: z.string().nullable().optional() })
+		.object({
+			Filename: z.string(),
+			Hash: z.string().nullable().optional(),
+			OwnershipProof: z.string().nullable().optional(),
+		})
 		.optional()
 		.describe(
 			'The uploaded room-level metadata blob — becomes the ROOM’s `DataBlob`/`DataBlobHash`'
 		),
+	UnityAsset: z
+		.object({
+			Filename: z.string(),
+			Hash: z.string().nullable().optional(),
+			OwnershipProof: z.string().nullable().optional(),
+		})
+		.optional()
+		.describe('The uploaded Studio source manifest for this save, if any'),
 	Description: z
 		.string()
 		.optional()

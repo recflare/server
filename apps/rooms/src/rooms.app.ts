@@ -635,25 +635,24 @@ function bundleRoomId(filename: unknown): number | null {
 }
 
 /**
- * Whether the caller may reference Studio unity asset `unityAssetId` in a save against `roomId`.
- * A bundle the caller built, or one that already belongs to THIS room (`studio|unity/<roomId>/…`,
- * so a co-owner can save a room whose bundles its creator built), is fine. A bundle built by
- * ANOTHER known account for another room is theft and refused. `getStudioUnityAsset` matches the
- * id case-insensitively, so an upper-cased id resolves to its real builder row rather than reading
- * as builder 0 and slipping through, and a D1 error is NOT swallowed — the check fails closed.
+ * Whether the caller may bind Studio unity asset `unityAssetId` as their room's MAIN scene
+ * bundle (`UnityAssetId`) in a save against `roomId`. The caller's own build, or one already
+ * foldered under THIS room (studio|unity/<roomId>/, so a co-owner can save a room whose main
+ * bundle its creator built), passes. A build by ANOTHER account, or a builder-less one
+ * (`createdByAccountId` 0) foldered under ANOTHER room (an imported/first-party room's scene),
+ * is that room's, so claiming it as this room's scene is refused. `getStudioUnityAsset` matches
+ * the id case-insensitively, so an upper-cased id resolves to its real builder row rather than
+ * reading as builder 0. A D1 error is NOT swallowed - the check fails closed.
  *
- * `isMain` is the one difference between a room's MAIN scene bundle (`UnityAssetId`) and its
- * dependency ids (`ReferencedUnityAssetIds`). A builder-less bundle (`createdByAccountId` 0 — the
- * build table not migrated, or a first-party/imported/hand-loaded room, whose bundles carry no
- * row) is reusable across rooms as a DEPENDENCY (inventions are shared), so referenced ids pass;
- * but a MAIN bundle foldered under another room is that room's scene, so claiming it is refused.
+ * Dependency ids (`ReferencedUnityAssetIds`) are deliberately NOT checked: inventions and
+ * shared assets are referenced across accounts and rooms by design, and the room's identity
+ * (its scene blob and this main bundle) is already protected.
  */
-async function callerMayReferenceUnityAsset(
+async function callerMayReferenceMainBundle(
 	db: D1Database,
 	accountId: number,
 	roomId: number,
-	unityAssetId: string,
-	isMain: boolean
+	unityAssetId: string
 ): Promise<boolean> {
 	const asset = await getStudioUnityAsset(db, unityAssetId)
 	// Nothing is stored under this id, so there is nothing to steal; attachStudioUnityAssets
@@ -662,34 +661,32 @@ async function callerMayReferenceUnityAsset(
 	if (asset.createdByAccountId === accountId) return true
 	const rooms = asset.builds.map((b) => bundleRoomId(b.Filename))
 	if (rooms.some((r) => r === roomId)) return true // this room's own bundle
-	// A known foreign builder is always refused; an unknown builder (0) is refused only for a
-	// MAIN bundle that is foldered under some OTHER room (an imported/first-party room's scene).
+	// A known foreign builder is always refused; a builder-less one (0) is refused only when it
+	// is foldered under some OTHER room (an imported/first-party room's scene bundle).
 	if (asset.createdByAccountId !== 0) return false
-	return isMain ? !rooms.some((r) => r !== null && r !== roomId) : true
+	return !rooms.some((r) => r !== null && r !== roomId)
 }
 
 /**
- * The blob keys and Studio asset ids a room + subroom ALREADY legitimately uses: the room
- * metadata key, and the current and staged saves' scene key and bundle ids. A save that
- * re-sends one of these is editing content the room already holds — a clone copies the source's
- * save, so the cloner's first live save re-sends keys and ids another account uploaded — so it
- * bypasses the ownership check. Ids are lower-cased to match {@link callerMayReferenceUnityAsset}.
+ * The blob keys and MAIN Studio asset ids a room + subroom ALREADY legitimately uses: the room
+ * metadata key, and the current and staged saves' scene key, source manifest key and main
+ * bundle id. A save that re-sends one of these is editing content the room already holds (a
+ * clone copies the source's save, so the cloner's first live save re-sends keys and the main id
+ * another account uploaded), so it bypasses the ownership check. Keys are stored with their CDN
+ * prefix, ids lower-cased, to match the handler's checks.
  */
 async function collectExistingRoomRefs(
 	db: D1Database,
 	roomDataBlob: unknown,
 	roomId: number,
 	subRoomId: number
-): Promise<{ keys: Set<string>; assetIds: Set<string> }> {
+): Promise<{ keys: Set<string>; mainAssetIds: Set<string> }> {
 	const keys = new Set<string>()
-	const assetIds = new Set<string>()
-	const addKey = (v: unknown): void => {
-		if (typeof v === 'string' && v !== '') keys.add(v)
+	const mainAssetIds = new Set<string>()
+	const addKey = (prefix: string, v: unknown): void => {
+		if (typeof v === 'string' && v !== '') keys.add(`${prefix}${v}`)
 	}
-	const addId = (v: unknown): void => {
-		if (typeof v === 'string' && v !== '') assetIds.add(v.toLowerCase())
-	}
-	addKey(roomDataBlob)
+	addKey('room/', roomDataBlob)
 	const sub = await getSubRoom(db, roomId, subRoomId)
 	const saves: Array<Record<string, unknown>> = []
 	if (sub?.CurrentSave && typeof sub.CurrentSave === 'object') {
@@ -700,14 +697,15 @@ async function collectExistingRoomRefs(
 		if (staged) saves.push(staged)
 	}
 	for (const save of saves) {
-		addKey(save.DataBlob)
-		addId(save.UnityAssetId)
-		if (Array.isArray(save.ReferencedUnityAssetIds))
-			for (const id of save.ReferencedUnityAssetIds) addId(id)
-		if (Array.isArray(save.UnitySubAssets))
-			for (const b of save.UnitySubAssets) addId((b as { UnityAssetId?: unknown }).UnityAssetId)
+		addKey('room/', save.DataBlob)
+		addKey(
+			'roomunityasset/',
+			(save.StudioSourceAsset as { Filename?: unknown } | undefined)?.Filename
+		)
+		if (typeof save.UnityAssetId === 'string' && save.UnityAssetId !== '')
+			mainAssetIds.add(save.UnityAssetId.toLowerCase())
 	}
-	return { keys, assetIds }
+	return { keys, mainAssetIds }
 }
 
 /** Whether the room-save ownership check is in strict mode (reject unproven keys). */
@@ -5067,7 +5065,7 @@ const app = new Hono<App>()
 					subRoomId
 				)
 				for (const blob of referencedBlobs) {
-					if (existing.keys.has(blob.filename)) continue
+					if (existing.keys.has(blob.r2Key)) continue
 					if (!(await callerOwnsReferencedBlob(c.env, secret, accountId, blob, strict))) {
 						logger.info('room save rejected: referenced blob not owned by caller', {
 							accountId,
@@ -5078,38 +5076,24 @@ const app = new Hono<App>()
 						return c.body(null, 403)
 					}
 				}
-				const referencedAssetIds = new Set(
-					[
-						...(typeof body.UnityAssetId === 'string' ? [body.UnityAssetId] : []),
-						...(Array.isArray(body.ReferencedUnityAssetIds)
-							? body.ReferencedUnityAssetIds.filter((id): id is string => typeof id === 'string')
-							: []),
-					]
-						.filter((id) => id !== '')
-						.map((id) => id.toLowerCase())
-				)
-				for (const unityAssetId of referencedAssetIds) {
-					if (existing.assetIds.has(unityAssetId)) continue
-					const isMainBundle =
-						unityAssetId ===
-						(typeof body.UnityAssetId === 'string' ? body.UnityAssetId.toLowerCase() : '')
-					if (
-						!(await callerMayReferenceUnityAsset(
-							c.env.DB,
-							accountId,
-							roomId,
-							unityAssetId,
-							isMainBundle
-						))
-					) {
-						logger.info('room save rejected: unity asset built for another account/room', {
-							accountId,
-							roomId,
-							subRoomId,
-							unityAssetId,
-						})
-						return c.body(null, 403)
-					}
+				// Only the MAIN scene bundle (UnityAssetId) is ownership-checked. Dependency ids
+				// (ReferencedUnityAssetIds) are shared across accounts and rooms by design
+				// (inventions), and the room's identity (its scene blob and this main bundle) is
+				// already protected above.
+				const mainAssetId =
+					typeof body.UnityAssetId === 'string' ? body.UnityAssetId.toLowerCase() : ''
+				if (
+					mainAssetId !== '' &&
+					!existing.mainAssetIds.has(mainAssetId) &&
+					!(await callerMayReferenceMainBundle(c.env.DB, accountId, roomId, mainAssetId))
+				) {
+					logger.info('room save rejected: main scene bundle built for another room', {
+						accountId,
+						roomId,
+						subRoomId,
+						unityAssetId: mainAssetId,
+					})
+					return c.body(null, 403)
 				}
 			}
 

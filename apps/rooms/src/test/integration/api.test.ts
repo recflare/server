@@ -4863,9 +4863,7 @@ describe('rooms endpoints', () => {
 			const res = await postSave(
 				'1',
 				{ Filename: `2026-07-28/${crypto.randomUUID()}`, OwnershipProof: null },
-				{
-					ReferencedUnityAssetIds: [assetId],
-				}
+				{ UnityAssetId: assetId }
 			)
 			expect(res.status).toBe(403)
 		})
@@ -4921,9 +4919,7 @@ describe('rooms endpoints', () => {
 			const res = await postSave(
 				'1',
 				{ Filename: `2026-07-28/${crypto.randomUUID()}` },
-				{
-					ReferencedUnityAssetIds: [assetId.toUpperCase()],
-				}
+				{ UnityAssetId: assetId.toUpperCase() }
 			)
 			expect(res.status).toBe(403)
 		})
@@ -4953,6 +4949,38 @@ describe('rooms endpoints', () => {
 				{ ReferencedUnityAssetIds: [assetId] }
 			)
 			expect(depRes.status).toBe(200)
+		})
+
+		it('allows referencing a shared invention dependency built by another account', async () => {
+			for (const stmt of STUDIO_CLOUD_BUILD_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+			const assetId = crypto.randomUUID()
+			await env.DB.prepare(
+				`INSERT INTO unity_asset (unity_asset_id, target, version, kind, filename, hash)
+				 VALUES (?1, 0, 1, 'main', ?2, 'h')`
+			)
+				.bind(assetId, `studio/555/${assetId.replace(/-/g, '')}.windows.main.assetbundle`)
+				.run()
+			await env.DB.prepare(
+				`INSERT INTO studio_cloud_build
+				 (cloud_build_id, room_id, sub_room_id, sub_room_data_save_id, unity_asset_id,
+				  created_by_account_id, started_at, completed_at)
+				 VALUES (?1, 555, 1, 1, ?2, 2, '2026-01-01', '2026-01-01')`
+			)
+				.bind(crypto.randomUUID(), assetId)
+				.run()
+			// Built by account 2 for room 555; account 1's room 2 references it as a DEPENDENCY.
+			const res = await postSave(
+				'1',
+				{ Filename: `2026-07-28/${crypto.randomUUID()}` },
+				{ ReferencedUnityAssetIds: [assetId] }
+			)
+			expect(res.status).toBe(200)
+		})
+
+		it('grace accepts an existing blob that carries no owner stamp', async () => {
+			const key = `2026-07-28/${crypto.randomUUID()}`
+			await env.CDN_ASSETS.put(`room/${key}`, new Uint8Array([1, 2, 3])) // no customMetadata
+			expect((await postSave('1', { Filename: key })).status).toBe(200)
 		})
 	})
 
