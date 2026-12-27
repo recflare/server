@@ -146,6 +146,19 @@ export interface Account {
 	/** Remaining username changes; decremented by PUT /account/me/username. */
 	availableUsernameChanges?: number
 	/**
+	 * The birthday the player entered in the game's account-creation flow
+	 * (`accounts` `PUT /account/me/birthday`), ISO-8601. Absent until then.
+	 */
+	birthday?: string
+	/**
+	 * True while the account still has the placeholder ("fake junior") birthday a fresh
+	 * account starts with. `auth`'s `create_account` sets it; entering a real birthday
+	 * clears it. The self DTO reports it as `isFakeJuniorBirthday`, which is what makes the
+	 * game run its "Welcome to Rec Room" account-creation flow (EULA, birthday, username,
+	 * password, …) instead of skipping straight in. Absent on older accounts, which skip it.
+	 */
+	fakeJuniorBirthday?: boolean
+	/**
 	 * PBKDF2 `salt:hash` for credential login; set via /account/me/changepassword
 	 * or create_account. Kept in the JSON blob but never projected into a public
 	 * DTO (the DTO builders pick only known fields), so it doesn't leak.
@@ -266,6 +279,15 @@ const NOUNS = [
 	'Heron',
 	'Lynx',
 ]
+
+/**
+ * The word lists the game's username screen builds suggestions from
+ * (`accounts` `GET /namegen/options`, the client's NameGenDTO). The same lists
+ * {@link randomUsername} draws from, so a suggestion reads like an assigned name.
+ */
+export function nameGenOptions(): { adjectives: string[]; nouns: string[] } {
+	return { adjectives: [...ADJECTIVES], nouns: [...NOUNS] }
+}
 
 /**
  * A random, readable username (e.g. "SwiftFox482193"). 16 × 16 × 1,000,000 ≈ 256M names; the

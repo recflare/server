@@ -154,6 +154,28 @@ async function serveConfig(c: Context<App>, name: string): Promise<Response | nu
 	return null
 }
 
+/** A bundled room-template save name: one segment ending `.room`, nothing that can climb. */
+const ROOM_TEMPLATE_NAME = /^[A-Za-z0-9._-]+\.room$/
+
+/**
+ * The saved scene of a built-in template room (the custom dorm templates), shipped in
+ * `static/room-templates/` so a fresh deployment has it without uploading anything to R2.
+ * Asked for as `room/templates/<name>` — the `DataBlob` the rooms migration gives the
+ * template's save — and served only when R2 has no object under that key, so an operator
+ * can still replace a template by uploading their own. `null` when nothing is bundled.
+ */
+async function serveRoomTemplate(c: Context<App>, name: string): Promise<Response | null> {
+	if (!ROOM_TEMPLATE_NAME.test(name) || name.includes('..')) return null
+	const res = await c.env.ASSETS.fetch(
+		new Request(new URL(`/room-templates/${name}`, c.req.url), c.req.raw)
+	)
+	if (!res.ok && res.status !== 304) return null
+	const headers = new Headers(res.headers)
+	headers.set('content-type', 'application/octet-stream')
+	headers.set('cache-control', CACHE_CONTROL)
+	return new Response(res.status === 304 ? null : res.body, { status: res.status, headers })
+}
+
 const app = new Hono<App>()
 	.use(
 		'*',
@@ -290,11 +312,20 @@ const app = new Hono<App>()
 				'',
 				'A room’s IMAGE also lives under this prefix, stored by its bare `ImageName` — the',
 				'same route serves both.',
+				'',
+				'`templates/<name>.room` falls back to the copy bundled in `static/room-templates/`',
+				'when R2 has none: the saved scenes of the built-in template rooms (the custom dorm',
+				'templates), so a fresh deployment serves them without an upload.',
 			].join('\n'),
 			parameters: [keyParam('dataBlob', 'The blob name.', true), ...CONDITIONAL_HEADERS],
 			responses: assetResponses('The room data'),
 		}),
-		(c) => serveAsset(c, `room/${c.req.param('dataBlob')}`)
+		async (c) => {
+			const dataBlob = c.req.param('dataBlob')
+			const res = await serveAsset(c, `room/${dataBlob}`)
+			if (res.status !== 404 || !dataBlob.startsWith('templates/')) return res
+			return (await serveRoomTemplate(c, dataBlob.slice('templates/'.length))) ?? res
+		}
 	)
 
 	// Invention data by name. The client fetches this for an invention's

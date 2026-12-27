@@ -96,7 +96,15 @@ export const SelfAccountDto = AccountDto.extend({
 			'"" when unset — never null: the client reads it as a string, and the hub frame this ' +
 				'DTO also rides drops null values outright'
 		),
-	birthday: z.iso.datetime().describe('A fixed placeholder — birthdays are not stored'),
+	birthday: z.iso
+		.datetime()
+		.describe('The birthday set in game account creation, else a fixed adult placeholder'),
+	isFakeJuniorBirthday: z
+		.boolean()
+		.describe(
+			'True on a fresh game account until a birthday is set; makes the client run its ' +
+				'account-creation flow'
+		),
 	availableUsernameChanges: z.int().describe('Remaining username changes'),
 	isDeleted: z
 		.boolean()

@@ -16,6 +16,7 @@ import {
 	getAccountByUsername,
 	getAccountsByIds,
 	isUniqueViolation,
+	nameGenOptions,
 	pendingEmailCode,
 	renameAutoNamedDorms,
 	SEARCH_LIMIT,
@@ -222,6 +223,9 @@ function toAccountDto(account: Account) {
 	}
 }
 
+/** An ISO 8601 date, with or without a time; a time must say its offset. */
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/
+
 /**
  * Project a stored account into the private self DTO (the /account/me shape) —
  * the public DTO plus owner-only fields. `juniorState`/`parentAccountId` are
@@ -236,9 +240,13 @@ function toSelfAccountDto(account: Account) {
 	return {
 		...toAccountDto(account),
 		email: account.email ?? '',
-		// @todo he game client needs this to be set. I forget how birthdays were set, so for now
-		// everyone can be old.
-		birthday: '1904-01-01T00:00:00.000Z',
+		// The birthday entered in the game's account-creation flow, else a placeholder that
+		// reads as an adult (the client needs a value here).
+		birthday: account.birthday ?? '1904-01-01T00:00:00.000Z',
+		// True on a fresh game account until its birthday is entered. The client runs its
+		// "Welcome to Rec Room" account-creation flow only when this is true; false (or
+		// absent) makes it mark every step done and skip straight in.
+		isFakeJuniorBirthday: account.fakeJuniorBirthday === true,
 		availableUsernameChanges: account.availableUsernameChanges ?? DEFAULT_USERNAME_CHANGES,
 		// The website's "delete account" mark, so its account page can show it. Always a
 		// boolean (the game client drops unknown members and reads nothing here).
@@ -1231,6 +1239,82 @@ const app = new Hono<App>()
 			const personalPronouns = Number.parseInt((await formField(c, 'pronounFlags')).trim(), 10)
 			if (Number.isNaN(personalPronouns)) return c.body(null, 400)
 			const account = await updateAccount(c.env.DB, id, { personalPronouns })
+			await pushAccountUpdate(c, account)
+			return c.json({ success: true })
+		}
+	)
+
+	// ---- Game account creation ("Welcome to Rec Room") ---------------------------
+	// A fresh game account reports `isFakeJuniorBirthday: true` on /account/me, which runs
+	// the client's account-creation flow. These are the calls that flow makes here.
+
+	// The word lists the username screen builds suggestions from (the client's NameGenDTO).
+	.get(
+		'/namegen/options',
+		describeRoute({
+			tags: ['Self'],
+			summary: 'Username suggestion words',
+			description:
+				'Adjectives and nouns the game combines into username suggestions on its account-creation username screen.',
+			responses: { 200: { description: '`{ adjectives: string[], nouns: string[] }`' } },
+		}),
+		(c) => c.json(nameGenOptions())
+	)
+
+	// The client posts `ToUniversalTime().ToString("o", InvariantCulture)` whatever its locale
+	// (`2000-12-17T05:00:00.0000000Z`), so only ISO 8601 is read. `Date.parse` alone would also
+	// take `05/04/2001` and guess which half is the month.
+	//
+	// The birthday entered in account creation. Ends the placeholder ("fake junior")
+	// birthday, so the account stops reporting `isFakeJuniorBirthday`.
+	.put(
+		'/account/me/birthday',
+		describeRoute({
+			tags: ['Self'],
+			summary: 'Set birthday',
+			description: [
+				'Form field `birthday`, ISO 8601 (the client posts UTC, `2000-12-17T05:00:00.0000000Z`).',
+				'Stored, and the account stops reporting `isFakeJuniorBirthday`. Anything else is 400.',
+			].join(' '),
+			security: AUTHED,
+			responses: {
+				200: json(SuccessResponse, 'Stored'),
+				400: { description: 'Missing or unparseable birthday (empty body)' },
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			const raw = typeof body.birthday === 'string' ? body.birthday.trim() : ''
+			const parsed = ISO_DATE.test(raw) ? Date.parse(raw) : Number.NaN
+			if (Number.isNaN(parsed)) return c.body(null, 400)
+			const account = await updateAccount(c.env.DB, id, {
+				birthday: new Date(parsed).toISOString(),
+				fakeJuniorBirthday: false,
+			})
+			await pushAccountUpdate(c, account)
+			return c.json({ success: true })
+		}
+	)
+
+	// Marks the account as being on a placeholder birthday (no body). The client sends it
+	// when the player has not given a real one.
+	.put(
+		'/account/me/fakejuniorbirthday',
+		describeRoute({
+			tags: ['Self'],
+			summary: 'Mark the birthday as a placeholder',
+			description:
+				'No body. The account reports `isFakeJuniorBirthday: true` until a birthday is set.',
+			security: AUTHED,
+			responses: { 200: json(SuccessResponse, 'Marked'), 401: UNAUTHORIZED_RESPONSE },
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const account = await updateAccount(c.env.DB, id, { fakeJuniorBirthday: true })
 			await pushAccountUpdate(c, account)
 			return c.json({ success: true })
 		}
