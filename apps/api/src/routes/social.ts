@@ -12,12 +12,14 @@ import {
 	getMutualFriendIds,
 	getNotificationsForPlayer,
 	getRelationshipsForPlayer,
+	MAX_VOICE_VOLUME,
 	MessageType,
 	MUTUAL_FRIENDS_LIMIT,
 	RelationshipType,
 	removeFriend,
 	sendFriendRequest,
 	setRelationshipFlag,
+	setRelationshipVoiceVolume,
 } from '@repo/domain'
 import { logger } from '@repo/hono-helpers'
 
@@ -43,6 +45,7 @@ import {
 	SendMultipleMessagesRequest,
 	SuccessErrorEnvelope,
 	UNAUTHORIZED_RESPONSE,
+	UpdateVoiceVolumeRequest,
 } from '../openapi'
 import { removeUnrenderableText } from '../sanitize'
 
@@ -302,7 +305,7 @@ export const socialRoutes = new Hono<App>({ strict: false })
 				'Every relationship the signed-in player has, projected from their point of view — ' +
 				'a bare array. `None` rows are included: that is how an unfriending, or an ' +
 				'ignore/mute of someone you were never friends with, is recorded, and they still ' +
-				'carry the caller’s favorited/ignored/muted flags.',
+				'carry the caller’s favorited/ignored/muted flags and voice volume.',
 			security: AUTHED,
 			responses: {
 				200: json(RelationshipDto.array(), 'The caller’s relationships'),
@@ -735,6 +738,41 @@ export const socialRoutes = new Hono<App>({ strict: false })
 			const target = await targetPlayerId(c)
 			if (target === null || target === id) return c.json({ error: 'invalid player id' }, 400)
 			return applyFlag(c, id, target, 'favorited', false)
+		}
+	)
+
+	// How loud the caller hears another player. Per-side like the flags above, but the
+	// client reads the updated relationship from the response, so nothing is pushed.
+	.post(
+		'/api/relationships/v2/updateVoiceVolume',
+		describeRoute({
+			tags: ['Social'],
+			summary: 'Set another player’s voice volume',
+			description:
+				'Sets how loud the caller hears `PlayerId`, as a percentage. Private to the ' +
+				'caller, and works on a player they have no relationship with.',
+			security: AUTHED,
+			requestBody: jsonBody(UpdateVoiceVolumeRequest, 'The player and their new volume'),
+			responses: {
+				200: json(RelationshipDto, 'The relationship, from the caller’s point of view'),
+				400: json(ErrorResponse, 'An invalid player id or volume, or the caller themselves'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const body = await c.req.json<Record<string, unknown> | null>().catch(() => null)
+			const target = body?.PlayerId
+			if (typeof target !== 'number' || !Number.isInteger(target) || target <= 0 || target === id) {
+				return c.json({ error: 'invalid player id' }, 400)
+			}
+			const volume = body?.VoiceVolume
+			if (typeof volume !== 'number' || !Number.isInteger(volume)) {
+				return c.json({ error: 'invalid voice volume' }, 400)
+			}
+			const clamped = Math.min(MAX_VOICE_VOLUME, Math.max(0, volume))
+			return c.json(await setRelationshipVoiceVolume(c.env.DB, id, target, clamped))
 		}
 	)
 

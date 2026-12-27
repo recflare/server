@@ -202,6 +202,15 @@ export const RelationshipDto = z.object({
 	Favorited: z.int().describe('0/1 — the caller‘s own flag'),
 	Ignored: z.int().describe('0/1 — the caller‘s own flag'),
 	Muted: z.int().describe('0/1 — the caller‘s own flag'),
+	VoiceVolume: z
+		.int()
+		.describe('How loud the caller hears the other player: a percentage, 0–200, 100 is normal'),
+})
+
+/** `POST /api/relationships/v2/updateVoiceVolume` JSON body (`PlayerVoiceVolumeDTO`). */
+export const UpdateVoiceVolumeRequest = z.object({
+	PlayerId: z.int().describe('The player whose volume is being changed, not the sender'),
+	VoiceVolume: z.int().describe('A percentage; clamped to 0–200, 100 is normal'),
 })
 
 /**
@@ -549,7 +558,10 @@ export const InventionVersionList = z.array(InventionVersionDto)
 /** `POST /api/inventions/v2/accessibility` JSON body. */
 export const SetAccessibilityRequest = z.object({
 	InventionId: z.int(),
-	VersionNumber: z.int().optional().describe('Accepted and unused — accessibility is per invention'),
+	VersionNumber: z
+		.int()
+		.optional()
+		.describe('Accepted and unused — accessibility is per invention'),
 	NewAccessibility: z
 		.union([z.int(), z.string()])
 		.describe('UgcAccessibility: 0/`Private`, 1/`Public`, 2/`Unlisted`'),
@@ -1282,9 +1294,7 @@ export const PlayerEventBaseDto = PlayerEventDto.omit({ State: true, ImageName: 
 	BroadcastingRoomInstanceId: z
 		.int()
 		.nullable()
-		.describe(
-			'The room instance a broadcast runs from (as the room server reports it), else null'
-		),
+		.describe('The room instance a broadcast runs from (as the room server reports it), else null'),
 })
 
 /**

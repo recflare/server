@@ -11,9 +11,9 @@ import {
 	GAME_VERSION,
 	getImageByName,
 	grantInvention,
-	isImageNameDeleted,
 	IMAGE_SCHEMA_DDL,
 	INVENTORY_INVENTION_SCHEMA_DDL,
+	isImageNameDeleted,
 	LEVEL_REQUIRED_XP,
 	LEVEL_REWARDS,
 	markPlayerImagesDeleted,
@@ -36,7 +36,6 @@ import {
 import '../../api.app'
 
 import { PLATFORM_SCHEMA_DDL } from '../../../../auth/src/platform-db'
-import { INVENTORY_CUSTOM_SCHEMA_DDL } from '../../../../econ/src/inventory-custom-db'
 import { SCHEMA_DDL as MESSAGE_SCHEMA_DDL } from '../../../../chat/src/message-db'
 import {
 	createThread,
@@ -44,6 +43,7 @@ import {
 	SYSTEM_SENDER_ID,
 	THREAD_SCHEMA_DDL,
 } from '../../../../chat/src/thread-db'
+import { INVENTORY_CUSTOM_SCHEMA_DDL } from '../../../../econ/src/inventory-custom-db'
 import priceCapSql from '../../../migrations/0032_custom_avatar_item_price_cap.sql?raw'
 import inventionPriceCapSql from '../../../migrations/0033_invention_price_cap.sql?raw'
 import { banEvasionMatch, linkedAccounts, resolveBan } from '../../bans-db'
@@ -1930,7 +1930,10 @@ describe('public endpoints', () => {
 		// No token is nobody's shelf — empty, not a 401 and not the whole catalog.
 		expect(await owned(null)).toEqual([])
 		// Anything but true is no filter.
-		expect((await owned('301', '?isOwned=False')).sort()).toEqual(['Skeletal Wings', 'Skeleton Tee'])
+		expect((await owned('301', '?isOwned=False')).sort()).toEqual([
+			'Skeletal Wings',
+			'Skeleton Tee',
+		])
 		await env.DB.prepare('DELETE FROM inventory_custom').run()
 
 		// A player-made shirt still carries the full shape — empty saves, empty tags — so the
@@ -3218,13 +3221,15 @@ describe('public endpoints', () => {
 	test('a deleted invention’s id is never reused', async () => {
 		const headers = { ...(await bearer('5164')), 'Content-Type': 'application/json' }
 		const save = async (file: string) =>
-			((await (
-				await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
-					method: 'POST',
-					headers,
-					body: JSON.stringify({ inventionDataFilename: file }),
-				})
-			).json()) as InventionSaveV9Result).Value!.Invention.InventionId
+			(
+				(await (
+					await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+						method: 'POST',
+						headers,
+						body: JSON.stringify({ inventionDataFilename: file }),
+					})
+				).json()) as InventionSaveV9Result
+			).Value!.Invention.InventionId
 
 		const id = await save('2026-12-20/old-1.inv')
 		await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
@@ -3496,16 +3501,18 @@ describe('public endpoints', () => {
 
 	test('/api/inventions/v1/dormskinsfromids keeps only the ids tagged dormskin', async () => {
 		const save = async (tags: string[]) =>
-			((await (
-				await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
-					method: 'POST',
-					headers: { ...(await bearer('5171')), 'Content-Type': 'application/json' },
-					body: JSON.stringify({
-						inventionDataFilename: '2026-12-20/dorm.inv',
-						tagsRequest: { AutoTags: tags, CustomTags: null },
-					}),
-				})
-			).json()) as InventionSaveV9Result).Value!.Invention.InventionId
+			(
+				(await (
+					await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+						method: 'POST',
+						headers: { ...(await bearer('5171')), 'Content-Type': 'application/json' },
+						body: JSON.stringify({
+							inventionDataFilename: '2026-12-20/dorm.inv',
+							tagsRequest: { AutoTags: tags, CustomTags: null },
+						}),
+					})
+				).json()) as InventionSaveV9Result
+			).Value!.Invention.InventionId
 		const skin = await save(['dormskin'])
 		const plain = await save(['small'])
 
@@ -8653,9 +8660,7 @@ describe('images', () => {
 			// Never refused: the photo is stored either way, with or without the room.
 			expect(res.status).toBe(200)
 			const { ImageName } = (await res.json()) as { ImageName: string }
-			const row = await env.DB.prepare(
-				'SELECT room_id, player_id FROM image WHERE image_name = ?1'
-			)
+			const row = await env.DB.prepare('SELECT room_id, player_id FROM image WHERE image_name = ?1')
 				.bind(ImageName)
 				.first<{ room_id: number | null; player_id: number }>()
 			expect(row?.player_id).toBe(7750)
@@ -9639,7 +9644,8 @@ describe('images', () => {
 
 		// It can still be deleted for real.
 		expect(
-			(await postImageJson('/api/images/v1/deletesaved', owner, { ImageName: 'grief/a.jpg' })).status
+			(await postImageJson('/api/images/v1/deletesaved', owner, { ImageName: 'grief/a.jpg' }))
+				.status
 		).toBe(200)
 		expect(await getImageByName(env.DB, 'grief/a.jpg', { includeDeleted: true })).toBeNull()
 		expect(await env.IMAGES.get('grief/a.jpg')).toBeNull()
@@ -10018,10 +10024,10 @@ describe('relationships', () => {
 
 		// 500 sees it as Sent (1); 501 sees the mirror as Received (2).
 		expect(await relationships('500')).toEqual([
-			{ PlayerID: 501, RelationshipType: 1, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 501, RelationshipType: 1, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 		expect(await relationships('501')).toEqual([
-			{ PlayerID: 500, RelationshipType: 2, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 500, RelationshipType: 2, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 
 		// 501 accepts → both are Friends (3).
@@ -10030,20 +10036,20 @@ describe('relationships', () => {
 		).json()) as Rel
 		expect(accepted).toMatchObject({ PlayerID: 500, RelationshipType: 3 })
 		expect(await relationships('500')).toEqual([
-			{ PlayerID: 501, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 501, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 		expect(await relationships('501')).toEqual([
-			{ PlayerID: 500, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 500, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 
 		// 500 removes → both sides drop to None. The row is kept (that's where the
 		// per-side flags live), so v2/get still reports the pair, now as None (0).
 		expect((await mutate('/api/relationships/v2/removefriend', '500', 501)).status).toBe(200)
 		expect(await relationships('500')).toEqual([
-			{ PlayerID: 501, RelationshipType: 0, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 501, RelationshipType: 0, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 		expect(await relationships('501')).toEqual([
-			{ PlayerID: 500, RelationshipType: 0, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 500, RelationshipType: 0, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 	})
 
@@ -10055,7 +10061,7 @@ describe('relationships', () => {
 		await mutate('/api/relationships/v2/removefriend', '760', 761)
 		expect(await ownFlags(760, 761)).toMatchObject({ Ignored: 1 })
 		expect(await relationships('760')).toEqual([
-			{ PlayerID: 761, RelationshipType: 0, Favorited: 0, Ignored: 1, Muted: 0 },
+			{ PlayerID: 761, RelationshipType: 0, Favorited: 0, Ignored: 1, Muted: 0, VoiceVolume: 100 },
 		])
 	})
 
@@ -10063,7 +10069,7 @@ describe('relationships', () => {
 		const res = (await (await mutate('/api/relationships/v2/addfriend', '510', 511)).json()) as Rel
 		expect(res).toMatchObject({ PlayerID: 511, RelationshipType: 3 })
 		expect(await relationships('511')).toEqual([
-			{ PlayerID: 510, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 510, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 	})
 
@@ -10075,7 +10081,7 @@ describe('relationships', () => {
 		).json()) as Rel
 		expect(crossed).toMatchObject({ PlayerID: 520, RelationshipType: 3 })
 		expect(await relationships('520')).toEqual([
-			{ PlayerID: 521, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 521, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 	})
 
@@ -10127,17 +10133,17 @@ describe('relationships', () => {
 		expect(await (await mutate('/api/relationships/v1/favorite', '720', 721)).json()).toEqual(ACK)
 		// 720's own side is favorited; the friendship is intact.
 		expect(await relationships('720')).toEqual([
-			{ PlayerID: 721, RelationshipType: 3, Favorited: 1, Ignored: 0, Muted: 0 },
+			{ PlayerID: 721, RelationshipType: 3, Favorited: 1, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 		// Favoriting is one-sided: 721 does not see themselves as having favorited 720.
 		expect(await relationships('721')).toEqual([
-			{ PlayerID: 720, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 720, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 
 		// Unfavorite clears the flag but keeps the friendship.
 		expect(await (await mutate('/api/relationships/v1/unfavorite', '720', 721)).json()).toEqual(ACK)
 		expect(await relationships('720')).toEqual([
-			{ PlayerID: 721, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 721, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 	})
 
@@ -10147,8 +10153,62 @@ describe('relationships', () => {
 		expect(await ownFlags(730, 731)).toMatchObject({ Favorited: 1 })
 		// The bare None row is reported by v2/get — it carries the flag.
 		expect(await relationships('730')).toEqual([
-			{ PlayerID: 731, RelationshipType: 0, Favorited: 1, Ignored: 0, Muted: 0 },
+			{ PlayerID: 731, RelationshipType: 0, Favorited: 1, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
+	})
+
+	test('updateVoiceVolume sets the caller’s own side and survives friend-graph changes', async () => {
+		const setVolume = async (sub: string, body: unknown) =>
+			exports.default.fetch(`${ORIGIN}/api/relationships/v2/updateVoiceVolume`, {
+				method: 'POST',
+				headers: { ...(await bearer(sub)), 'Content-Type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+		const flags = { Favorited: 0, Ignored: 0, Muted: 0 }
+
+		// No prior relationship → a bare None row; only the caller's side changes.
+		const res = await setVolume('830', { PlayerId: 831, VoiceVolume: 150 })
+		expect(res.status).toBe(200)
+		const expected = { PlayerID: 831, RelationshipType: 0, ...flags, VoiceVolume: 150 }
+		expect(await res.json()).toEqual(expected)
+		expect(await relationships('830')).toEqual([expected])
+		expect(await relationships('831')).toEqual([
+			{ PlayerID: 830, RelationshipType: 0, ...flags, VoiceVolume: 100 },
+		])
+
+		// The other side sets its own, clamped; a request from 831 swaps the row's
+		// requester, and each volume stays with its player.
+		expect(await (await setVolume('831', { PlayerId: 830, VoiceVolume: 255 })).json()).toEqual({
+			PlayerID: 830,
+			RelationshipType: 0,
+			...flags,
+			VoiceVolume: 200,
+		})
+		await mutate('/api/relationships/v2/sendfriendrequest', '831', 830)
+		expect(await relationships('830')).toEqual([{ ...expected, RelationshipType: 2 }])
+		expect(await relationships('831')).toEqual([
+			{ PlayerID: 830, RelationshipType: 1, ...flags, VoiceVolume: 200 },
+		])
+
+		// 0 is a real volume, not a missing one.
+		expect(await (await setVolume('830', { PlayerId: 831, VoiceVolume: 0 })).json()).toMatchObject({
+			VoiceVolume: 0,
+		})
+
+		for (const bad of [
+			{ PlayerId: 830, VoiceVolume: 50 },
+			{ VoiceVolume: 50 },
+			{ PlayerId: 831 },
+			{ PlayerId: 831, VoiceVolume: 'loud' },
+			null,
+		]) {
+			expect((await setVolume('830', bad)).status).toBe(400)
+		}
+		const anon = await exports.default.fetch(`${ORIGIN}/api/relationships/v2/updateVoiceVolume`, {
+			method: 'POST',
+			body: '{}',
+		})
+		expect(anon.status).toBe(401)
 	})
 
 	test('a self-targeted favorite is rejected', async () => {
@@ -10183,12 +10243,26 @@ describe('relationships', () => {
 			{
 				playerId: 770,
 				notificationType: 1,
-				data: { PlayerID: 771, RelationshipType: 1, Favorited: 0, Ignored: 0, Muted: 0 },
+				data: {
+					PlayerID: 771,
+					RelationshipType: 1,
+					Favorited: 0,
+					Ignored: 0,
+					Muted: 0,
+					VoiceVolume: 100,
+				},
 			},
 			{
 				playerId: 771,
 				notificationType: 1,
-				data: { PlayerID: 770, RelationshipType: 2, Favorited: 0, Ignored: 0, Muted: 0 },
+				data: {
+					PlayerID: 770,
+					RelationshipType: 2,
+					Favorited: 0,
+					Ignored: 0,
+					Muted: 0,
+					VoiceVolume: 100,
+				},
 			},
 		])
 		expect(sent[2]?.playerId).toBe(771)
@@ -12392,7 +12466,9 @@ describe('player events', () => {
 				.ImageName
 		).toBe(FALLBACK_EVENT_IMAGE)
 		// The fallback is served, never stored: the record itself still holds null.
-		const raw = await env.DB.prepare("SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1")
+		const raw = await env.DB.prepare(
+			"SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1"
+		)
 			.bind(event.PlayerEventId)
 			.first<{ img: string | null }>()
 		expect(raw!.img).toBeNull()
@@ -12410,19 +12486,25 @@ describe('player events', () => {
 				.ImageName
 		expect(await read()).toBe('room-pic.png')
 		const stored = async () =>
-			(
-				await env.DB.prepare("SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1")
-					.bind(event.PlayerEventId)
-					.first<{ img: string | null }>()
-			)!.img
+			(await env.DB.prepare(
+				"SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1"
+			)
+				.bind(event.PlayerEventId)
+				.first<{ img: string | null }>())!.img
 		expect(await stored()).toBeNull()
 
 		// An RSVP rewrites the event (its attendee count) and must not save the fallback.
-		await post('/api/playerevents/v1/respond', { PlayerEventId: event.PlayerEventId, Type: 0 }, '43')
+		await post(
+			'/api/playerevents/v1/respond',
+			{ PlayerEventId: event.PlayerEventId, Type: 0 },
+			'43'
+		)
 		expect(await stored()).toBeNull()
 
 		// A picture of its own wins.
-		await env.DB.prepare("UPDATE event SET data = json_set(data, '$.ImageName', 'own.png') WHERE id = ?1")
+		await env.DB.prepare(
+			"UPDATE event SET data = json_set(data, '$.ImageName', 'own.png') WHERE id = ?1"
+		)
 			.bind(event.PlayerEventId)
 			.run()
 		expect(await read()).toBe('own.png')
@@ -12894,6 +12976,7 @@ describe('openapi', () => {
 			'POST /api/relationships/v2/addfriend',
 			'POST /api/relationships/v2/removefriend',
 			'POST /api/relationships/v2/sendfriendrequest',
+			'POST /api/relationships/v2/updateVoiceVolume',
 			'POST /api/rooms/v1/verifyRole',
 			'POST /api/rooms/v3/report',
 			'POST /api/sanitize/v1',
