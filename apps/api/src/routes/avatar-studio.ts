@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 
 import {
+	AVATAR_STUDIO_ACCESS,
 	AVATAR_STUDIO_SLOTS,
 	avatarItemAccessBit,
 	avatarSaveDto,
@@ -14,7 +15,22 @@ import {
 import { can, PERMISSIONS } from '@repo/jwt'
 
 import { parseMultipart } from '../../../studio/src/multipart'
-import { getCustomAvatarItem, toQuestCustomAvatarItem } from '../custom-avatar-items-db'
+import {
+	createItemSet,
+	deleteItemSet,
+	getItemSetContaining,
+	listItemSets,
+	MAX_ITEM_SET_ITEMS,
+	MAX_ITEM_SET_NAME,
+	MAX_ITEM_SETS,
+	ownsAllItems,
+	updateItemSet,
+} from '../custom-avatar-item-sets-db'
+import {
+	getCustomAvatarItem,
+	isQuestAssetTarget,
+	toQuestCustomAvatarItem,
+} from '../custom-avatar-items-db'
 import { TOKENS_CURRENCY_TYPE } from '../custom-avatar-items-load'
 import { authedId, authedRoles } from '../http'
 
@@ -60,6 +76,39 @@ async function manages(c: Context<App>, actor: number, owner: number) {
 		(await can(roles, PERMISSIONS.AVATAR_ITEMS_MANAGE))
 	)
 }
+/** The three avatar bits of `avatar_studio_access.flags`: items, costumes and badges. */
+const AVATAR_FLAGS =
+	AVATAR_STUDIO_ACCESS['avatar-items'] |
+	AVATAR_STUDIO_ACCESS['avatar-costumes'] |
+	AVATAR_STUDIO_ACCESS['avatar-badges']
+/** The caller's id when they may author any kind of avatar item, else the refusal to send. */
+async function studioCreator(c: Context<App>): Promise<number | Response> {
+	const id = await authedId(c)
+	if (id === null) return c.body(null, 401)
+	const roles = await authedRoles(c)
+	const granted =
+		roles?.includes('artteam') ||
+		(roles?.includes('betastudio') &&
+			((await avatarStudioFlags(c.env.DB, id)) & AVATAR_FLAGS) !== 0)
+	return granted ? id : c.json(fail('Avatar Studio authorization is required.'), 403)
+}
+/** A set as the website posts it, or the sentence saying what is wrong with it. */
+function parseItemSet(body: unknown): { name: string; itemIds: string[] } | string {
+	const { Name, ItemIds } = (body ?? {}) as Record<string, unknown>
+	const name = typeof Name === 'string' ? Name.trim() : ''
+	if (!name || name.length > MAX_ITEM_SET_NAME)
+		return `Give the item set a name of up to ${MAX_ITEM_SET_NAME} characters.`
+	if (
+		!Array.isArray(ItemIds) ||
+		ItemIds.length > MAX_ITEM_SET_ITEMS ||
+		!ItemIds.every((i) => typeof i === 'string' && i.length === 36)
+	)
+		return 'Pick the items for the set.'
+	const itemIds = [...new Set(ItemIds.map((i: string) => i.toLowerCase()))]
+	if (itemIds.length < 2) return `An item set holds 2 to ${MAX_ITEM_SET_ITEMS} items.`
+	return { name, itemIds }
+}
+const NOT_YOUR_ITEMS = 'You can only put items you made in a set.'
 const safeName = (value: unknown): value is string =>
 	typeof value === 'string' &&
 	/^[a-zA-Z0-9_./-]+$/.test(value) &&
@@ -106,6 +155,45 @@ export const avatarStudioRoutes = new Hono<App>()
 		const skip = Math.max(0, Number(c.req.query('skip')) || 0),
 			take = Math.min(10000, Math.max(1, Number(c.req.query('take')) || 100))
 		return c.json({ Results: all.slice(skip, skip + take), TotalResults: all.length })
+	})
+	// The store item page's cards. Bare record, no envelope: the client decodes it directly.
+	.get(`/api/customAvatarItems/v1/:id{${uuid}}/itemset`, async (c) => {
+		const set = await getItemSetContaining(c.env.DB, c.req.param('id'))
+		if (isQuestAssetTarget(c.req.query('unityAssetTarget')))
+			set.CustomAvatarItems = set.CustomAvatarItems.map(toQuestCustomAvatarItem)
+		return c.json(set)
+	})
+	// A creator's own sets, for the website's My Items page. The game has no way to edit one.
+	.get('/api/customAvatarItems/v1/itemsets', async (c) => {
+		const id = await studioCreator(c)
+		return typeof id === 'number' ? c.json(ok(await listItemSets(c.env.DB, id))) : id
+	})
+	.post('/api/customAvatarItems/v1/itemsets', async (c) => {
+		const id = await studioCreator(c)
+		if (typeof id !== 'number') return id
+		const input = parseItemSet(await c.req.json().catch(() => null))
+		if (typeof input === 'string') return c.json(fail(input), 400)
+		if (!(await ownsAllItems(c.env.DB, id, input.itemIds))) return c.json(fail(NOT_YOUR_ITEMS), 403)
+		const set = await createItemSet(c.env.DB, id, input.name, input.itemIds)
+		return set
+			? c.json(ok(set))
+			: c.json(fail(`You can have at most ${MAX_ITEM_SETS} item sets.`), 400)
+	})
+	.put('/api/customAvatarItems/v1/itemsets/:setId{[1-9][0-9]*}', async (c) => {
+		const id = await studioCreator(c)
+		if (typeof id !== 'number') return id
+		const input = parseItemSet(await c.req.json().catch(() => null))
+		if (typeof input === 'string') return c.json(fail(input), 400)
+		if (!(await ownsAllItems(c.env.DB, id, input.itemIds))) return c.json(fail(NOT_YOUR_ITEMS), 403)
+		const setId = Number(c.req.param('setId'))
+		const set = await updateItemSet(c.env.DB, id, setId, input.name, input.itemIds)
+		return set ? c.json(ok(set)) : c.json(fail('No such item set.'), 404)
+	})
+	.delete('/api/customAvatarItems/v1/itemsets/:setId{[1-9][0-9]*}', async (c) => {
+		const id = await studioCreator(c)
+		if (typeof id !== 'number') return id
+		const deleted = await deleteItemSet(c.env.DB, id, Number(c.req.param('setId')))
+		return deleted ? c.json(ok(null)) : c.json(fail('No such item set.'), 404)
 	})
 	.get(`/api/customAvatarItems/v1/:id{${uuid}}`, async (c) => {
 		const item = await getCustomAvatarItem(c.env.DB, c.req.param('id'))

@@ -10,6 +10,7 @@ import {
 	Image as ImageIcon,
 	Images,
 	KeyRound,
+	Layers,
 	Mail,
 	MessageCircle,
 	NotebookPen,
@@ -73,6 +74,7 @@ import { EditEvent, MyEvents, NewEvent } from './event-edit'
 import { InventionEdit } from './invention-edit'
 import { MyInventions } from './inventions'
 import { MessagesSection } from './messages'
+import { MyItems, useItemSets } from './my-items'
 import { toGridPhotos } from './profile'
 import { ProfileSection } from './profile-banner'
 import { cleanCode, CodeField, readPendingEmail } from './recover'
@@ -114,6 +116,7 @@ type Section =
 	| 'rooms'
 	| 'events'
 	| 'items'
+	| 'my-items'
 	| 'shirt'
 	| 'inventions'
 	| 'studio'
@@ -286,6 +289,14 @@ const SECTIONS: SectionSpec[] = [
 		description: 'Put a picture on a shirt and wear it right away.',
 	},
 	{
+		key: 'my-items',
+		space: 'account',
+		href: '/account/my-items',
+		label: 'My items',
+		icon: Layers,
+		description: 'View your avatar items and link recolors and matching pieces in the store.',
+	},
+	{
 		key: 'inventions',
 		space: 'account',
 		href: '/account/inventions',
@@ -304,7 +315,7 @@ const SECTIONS: SectionSpec[] = [
 ]
 
 /** The sections of what you make: the menu lists them under a divider, after the account's own. */
-const CREATOR: Section[] = ['rooms', 'events', 'items', 'inventions', 'studio']
+const CREATOR: Section[] = ['rooms', 'events', 'items', 'my-items', 'inventions', 'studio']
 
 const HOME: Record<Space, Section> = { account: 'profile' }
 
@@ -361,6 +372,7 @@ export function AccountPage({
 	}, [session.status, space])
 	useDocumentTitle('RecFlare, Account dashboard')
 	const { section, open } = resolveSection(space, raw, config.benefitsEnabled)
+	const itemSets = useItemSets(session.status === 'signedIn' ? session.account.accountId : null)
 	const menuRow = useActiveInView<HTMLElement>(`${session.status} ${section}`)
 	if (session.status !== 'signedIn') return <Loading />
 
@@ -370,7 +382,11 @@ export function AccountPage({
 	const parent = SECTIONS.find((s) => s.key === meta.parent)
 	const entries = SECTIONS.filter(
 		(s) =>
-			s.space === space && !s.parent && !s.row && !(s.key === 'benefits' && !config.benefitsEnabled)
+			s.space === space &&
+			!s.parent &&
+			!s.row &&
+			!(s.key === 'benefits' && !config.benefitsEnabled) &&
+			!(s.key === 'my-items' && !itemSets.data)
 	)
 	const accountEntries = entries.filter((s) => !CREATOR.includes(s.key))
 	const creatorEntries = entries.filter((s) => CREATOR.includes(s.key))
@@ -480,6 +496,7 @@ export function AccountPage({
 					) : null}
 					{section === 'security' ? <SecurityRows key={raw} initial={open} /> : null}
 					{section === 'items' ? <ItemMakers /> : null}
+					{section === 'my-items' ? <MyItems sets={itemSets} /> : null}
 					{section === 'rooms' ? <MyRooms /> : null}
 					{section === 'messages' ? <MessagesSection threadId={threadId} /> : null}
 					{section === 'inventions' && inventionId === null ? <MyInventions /> : null}
