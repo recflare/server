@@ -1367,11 +1367,13 @@ describe('rooms endpoints', () => {
 			expect(sorted(await ids(viewer))).toEqual([2, 12])
 			expect(sorted(await ids(viewer, '?skip=0&take=2'))).toEqual([2, 12])
 
-			// The player's own history, by id or as `me`, is the whole of it, newest first.
+			// The player's own history, by id or as `me`, keeps their own unpublished room and
+			// the public one that opted out of lists, newest first — but not the unlisted room,
+			// which is somebody else's.
 			const subject = await bearer('790')
 			const own = await ids(subject)
-			expect(own.slice(0, 3)).toEqual([30501, 30502, 30503])
-			expect(sorted(own)).toEqual([2, 12, 30501, 30502, 30503])
+			expect(own.slice(0, 2)).toEqual([30501, 30503])
+			expect(sorted(own)).toEqual([2, 12, 30501, 30503])
 			expect(
 				(
 					(await (
@@ -1382,6 +1384,81 @@ describe('rooms endpoints', () => {
 		} finally {
 			await env.DB.prepare('DELETE FROM room WHERE room_id BETWEEN 30501 AND 30503').run()
 			await env.DB.prepare('DELETE FROM interaction WHERE room_id BETWEEN 30501 AND 30503').run()
+		}
+	})
+
+	it('GET /rooms/visitedby/me drops an unpublished room for all but its owner and co-owners', async () => {
+		// 795 owns the room, 796 co-owns it, 797 is a moderator, 798 has only been invited to
+		// co-own it, and 799 is a plain visitor.
+		const roles = [
+			{ AccountId: 796, Role: 30, InvitedRole: 0 },
+			{ AccountId: 797, Role: 20, InvitedRole: 0 },
+			{ AccountId: 798, Role: 0, InvitedRole: 30 },
+		]
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: 30510,
+					Name: 'VisitedThenUnpublished',
+					CreatorAccountId: 795,
+					Accessibility: 1,
+					Roles: roles,
+					SubRooms: [],
+				})
+			)
+			.run()
+		for (const r of roles) {
+			await env.DB.prepare(
+				'INSERT INTO room_role (account_id, room_id, role, invited_role) VALUES (?1, 30510, ?2, ?3)'
+			)
+				.bind(r.AccountId, r.Role, r.InvitedRole)
+				.run()
+		}
+		const players = [795, 796, 797, 798, 799]
+		// Room 2 is the older visit, so a hidden room must not leave a hole in a page of one.
+		for (const id of players) {
+			await env.DB.prepare(
+				`INSERT INTO interaction (player_id, room_id, last_visited_at)
+				 VALUES (?1, 2, '2030-01-01T00:00:00.000Z'), (?1, 30510, '2030-01-02T00:00:00.000Z')`
+			)
+				.bind(id)
+				.run()
+		}
+		const setAccessibility = (value: number) =>
+			env.DB.prepare(
+				"UPDATE room SET data = json_set(data, '$.Accessibility', ?1) WHERE room_id = 30510"
+			)
+				.bind(value)
+				.run()
+		const history = async (id: number) => {
+			const headers = await bearer(String(id))
+			const get = async (path: string) =>
+				(await SELF.fetch(`${ORIGIN}/rooms/visitedby/me${path}`, { headers })).json()
+			const list = async (query: string) =>
+				((await get(query)) as Array<{ RoomId: number }>).map((r) => r.RoomId)
+			return { all: await list(''), first: await list('?take=1'), count: await get('/count') }
+		}
+		const shown = { all: [30510, 2], first: [30510], count: 2 }
+		const hidden = { all: [2], first: [2], count: 1 }
+		try {
+			for (const id of players) expect(await history(id), `public, ${id}`).toEqual(shown)
+
+			// Private, then unlisted: neither is public, so only those who run it keep it.
+			for (const accessibility of [0, 2]) {
+				await setAccessibility(accessibility)
+				for (const id of [795, 796]) expect(await history(id), `manager ${id}`).toEqual(shown)
+				for (const id of [797, 798, 799]) {
+					expect(await history(id), `visitor ${id}`).toEqual(hidden)
+				}
+			}
+
+			// The visit was only hidden: publishing the room again brings it back.
+			await setAccessibility(1)
+			expect(await history(799)).toEqual(shown)
+		} finally {
+			await env.DB.prepare('DELETE FROM room WHERE room_id = 30510').run()
+			await env.DB.prepare('DELETE FROM room_role WHERE room_id = 30510').run()
+			await env.DB.prepare('DELETE FROM interaction WHERE player_id BETWEEN 795 AND 799').run()
 		}
 	})
 

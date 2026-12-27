@@ -244,10 +244,10 @@ const ROW_FEEDS: Record<string, RowFeed> = {
  * these ever read the token. A row here is answered from the caller's own account id; there
  * is nothing sensible to serve a caller who has no token (see the handler).
  *
- * Deliberately NOT filtered to public/listable/player-made the way the `ROW_FEEDS` rankings
- * are. This is the player's own history: a room they visited that has since gone private is
- * still a room they can get back to, and hiding it here while
- * `rooms` `GET /rooms/visitedby/me` still lists it would have the same history read two ways.
+ * Deliberately NOT filtered to listable/player-made the way the `ROW_FEEDS` rankings are.
+ * This is the player's own history: every public room they visited, plus the non-public ones
+ * they own or co-own. The filter lives in `getVisitedRooms`, so `rooms`
+ * `GET /rooms/visitedby/me` hides the same rooms.
  */
 const PERSONAL_ROW_FEEDS: Record<string, (db: D1Database, accountId: number) => Promise<Room[]>> = {
 	// Rooms the caller has been in, most recently visited first — the "Continue Playing"

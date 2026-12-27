@@ -3754,8 +3754,11 @@ export async function getFavoritedRooms(
  * visited room no longer in D1 is simply absent. Paginated via skip/take; returns
  * a bare array of rooms (the client's room-source loaders expect a plain list).
  *
- * This is the player's OWN history, so nothing is filtered on accessibility: their
- * unpublished builds and the private rooms they were invited into are theirs to see.
+ * This is the player's OWN history, the "Continue Playing" row: every PUBLIC room they
+ * have been in, plus the non-public ones they own or co-own ({@link canManageRoom}). A room
+ * that is unpublished drops off for everyone else, and comes back if it is published again —
+ * the visit is kept, only the read is filtered. A public room that opted out of lists stays:
+ * this is where the player has been, not a recommendation.
  * Anyone else reading it goes through {@link getPublicVisitedRooms}.
  */
 export async function getVisitedRooms(
@@ -3766,6 +3769,21 @@ export async function getVisitedRooms(
 ): Promise<Room[]> {
 	return visitedRooms(db, playerId, skip, take, false)
 }
+
+/**
+ * Which of a player's visited rooms (`i`, their `interaction` rows; the player is `?1`)
+ * their own history shows: public, or theirs to manage. {@link canManageRoom} pushed down
+ * to SQL, so the page and the count agree. Each arm is an index lookup: the partial
+ * `idx_room_public` (hinted, or the planner opens the blob to test the flags),
+ * `idx_rooms_creator` and `room_role`'s primary key.
+ */
+const OWN_HISTORY_WHERE = `(
+	EXISTS (SELECT 1 FROM room p INDEXED BY idx_room_public
+	        WHERE p.room_id = i.room_id AND p.${PUBLIC_WHERE.replaceAll(' AND ', ' AND p.')})
+	OR i.room_id IN (SELECT room_id FROM room WHERE creator_account_id = ?1)
+	OR i.room_id IN (SELECT room_id FROM room_role
+	                 WHERE account_id = ?1 AND role IN (${[...MANAGE_ROLES].join(', ')}))
+)`
 
 /**
  * {@link getVisitedRooms} as SOMEONE ELSE sees it — a profile, which anyone can look at —
@@ -3813,7 +3831,7 @@ async function visitedRooms(
 			   FROM interaction i
 			   JOIN room v ${listableOnly ? 'INDEXED BY idx_room_rank ' : ''}ON v.room_id = i.room_id
 			   WHERE i.player_id = ?1 AND i.last_visited_at IS NOT NULL
-			   ${listableOnly ? `AND v.${LISTABLE_WHERE.replaceAll(' AND ', ' AND v.')}` : ''}
+			   AND ${listableOnly ? `v.${LISTABLE_WHERE.replaceAll(' AND ', ' AND v.')}` : OWN_HISTORY_WHERE}
 			   ORDER BY i.last_visited_at DESC
 			   LIMIT ?2 OFFSET ?3
 			 ) p
@@ -3828,8 +3846,8 @@ async function visitedRooms(
 
 /**
  * How many distinct rooms the player has visited — the length of the full
- * {@link getVisitedRooms} list, counted in D1. Joined to `room` like the list, so a
- * visited room that no longer exists is not counted.
+ * {@link getVisitedRooms} list, counted in D1. Joined to `room` and filtered like the
+ * list, so a room that no longer exists, or that the list hides, is not counted.
  */
 export async function countVisitedRooms(db: D1Database, playerId: number): Promise<number> {
 	const row = await db
@@ -3837,7 +3855,8 @@ export async function countVisitedRooms(db: D1Database, playerId: number): Promi
 			`SELECT COUNT(DISTINCT i.room_id) AS n
 			 FROM interaction i
 			 JOIN room r ON r.room_id = i.room_id
-			 WHERE i.player_id = ?1 AND i.last_visited_at IS NOT NULL`
+			 WHERE i.player_id = ?1 AND i.last_visited_at IS NOT NULL
+			   AND ${OWN_HISTORY_WHERE}`
 		)
 		.bind(playerId)
 		.first<{ n: number }>()

@@ -2280,7 +2280,8 @@ const app = new Hono<App>()
 			summary: 'Rooms the caller visited',
 			description: [
 				'The rooms the caller has visited — interaction rows carrying a last-visited time —',
-				'as a bare array.',
+				'as a bare array. A room that is not public is listed only while the caller owns or',
+				'co-owns it.',
 			].join(' '),
 			security: AUTHED,
 			parameters: pageParams(100),
@@ -2304,7 +2305,7 @@ const app = new Hono<App>()
 			tags: ['My rooms'],
 			summary: 'How many rooms the caller visited',
 			description:
-				'The number of distinct rooms the caller has visited (interaction rows with a last-visited time), as a bare integer.',
+				'The number of rooms `visitedby/me` lists for the caller, unpaginated, as a bare integer.',
 			security: AUTHED,
 			responses: {
 				200: json(VisitedRoomCount, 'The visited-room count'),
@@ -2330,7 +2331,8 @@ const app = new Hono<App>()
 	// `ownedby/{accountId}`). A visit is stamped wherever the player goes, so the raw
 	// history names their unpublished builds and the private rooms they were invited
 	// into, and served whole it leaked rooms nobody has released. Reading your OWN
-	// history by id is the full list, exactly as `visitedby/me` serves it.
+	// history by id also keeps the non-public rooms you own or co-own, exactly as
+	// `visitedby/me` serves it.
 	.get(
 		'/rooms/visitedby/:playerId{[0-9]+}',
 		describeRoute({
@@ -2340,7 +2342,7 @@ const app = new Hono<App>()
 				'The rooms another player has visited, as a bare array. Any authed caller may read',
 				'anyone’s history, but only its listable rooms (public, not a dorm, not opted out of',
 				'lists): the player’s unpublished builds and the private rooms they were invited',
-				'into stay off the list. Asking for your own id serves the full history, as',
+				'into stay off the list. Asking for your own id serves your own history, as',
 				'`visitedby/me` does.',
 			].join(' '),
 			security: AUTHED,
@@ -2354,8 +2356,8 @@ const app = new Hono<App>()
 			const accountId = await authedAccountId(c)
 			if (accountId === null) return unauthorized(c)
 			const playerId = Number.parseInt(c.req.param('playerId'), 10)
-			// Your own history is the full one (the client sometimes sends the id rather
-			// than `me`); anyone else's is cut to its listable rooms.
+			// Your own history keeps the rooms you manage (the client sometimes sends the id
+			// rather than `me`); anyone else's is cut to its listable rooms.
 			const own = playerId === accountId
 			const skip = Number.parseInt(c.req.query('skip') ?? '0', 10) || 0
 			const take = Number.parseInt(c.req.query('take') ?? '100', 10) || 100
