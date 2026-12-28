@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       # Names both the GitHub environment (credentials) and the <environment>.env file in
-      # recflare/dotenv.
+      # the dotenv repo.
       environment:
         description: Environment to deploy to
         required: true
@@ -73,12 +73,14 @@ jobs:
         with:
           persist-credentials: false
 
-      # The private repo holding the operator's .env (see .env.example).
+      # The private repo holding the operator's <environment>.env files (see .env.example).
+      # Defaults to a repo named `dotenv` under the same owner, so a fork looks for its own;
+      # set the DOTENV_REPOSITORY variable (owner/name) to use another. DOTENV_DEPLOY_KEY is a
+      # read-only deploy key on that repo.
       - name: Checkout environment configuration
         uses: actions/checkout@v5
         with:
-          repository: recflare/dotenv
-          ref: main
+          repository: ${{ vars.DOTENV_REPOSITORY || format('{0}/dotenv', github.repository_owner) }}
           ssh-key: ${{ secrets.DOTENV_DEPLOY_KEY }}
           persist-credentials: false
           path: .dotenv
