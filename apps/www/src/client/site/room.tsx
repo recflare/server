@@ -116,33 +116,41 @@ export function RoomPage({ id, name }: { id: number; name?: string }) {
 		return <ErrorState title="Couldn't load this room" error={room.error} onRetry={room.reload} />
 	const r = room.data ?? mine ?? null
 	const isOwner = !!r && signedIn && (owned.data ?? []).some((x) => x.RoomId === r.RoomId)
+	const isStaff = session.status === 'signedIn' && session.roles.staff
+	// Staff get the link on every version of the page, including on rooms they own.
+	const staffNotice =
+		r && isStaff ? (
+			<StaffNotice href={`${hosts.admin}/rooms/${r.RoomId}`}>
+				Token and consumable gifts, featuring and deletion are on the staff site.
+			</StaffNotice>
+		) : null
 	// An owner sees the editor; `?view=public` shows them the page everyone else gets.
-	if (r && isOwner && !asPublic) return <OwnerView initial={r} />
+	if (r && isOwner && !asPublic) return <OwnerView initial={r} staff={staffNotice} />
 	if (r && (isOwner || r.Accessibility === 1 || r.Accessibility === 2)) {
-		const isStaff = session.status === 'signedIn' && session.roles.staff
 		return (
 			<PublicView
 				room={r}
 				staff={
 					isOwner ? (
-						<Card className="border-dashed">
-							<CardHeader>
-								<CardTitle className="text-sm">Your room</CardTitle>
-								<CardDescription>This is the page everyone else sees.</CardDescription>
-							</CardHeader>
-							<CardContent>
-								<Button asChild size="sm" variant="outline">
-									<Link href={roomHref(r.RoomId, r.Name)}>
-										<Pencil aria-hidden /> Edit room
-									</Link>
-								</Button>
-							</CardContent>
-						</Card>
+						<div className="grid gap-6">
+							<Card className="border-dashed">
+								<CardHeader>
+									<CardTitle className="text-sm">Your room</CardTitle>
+									<CardDescription>This is the page everyone else sees.</CardDescription>
+								</CardHeader>
+								<CardContent>
+									<Button asChild size="sm" variant="outline">
+										<Link href={roomHref(r.RoomId, r.Name)}>
+											<Pencil aria-hidden /> Edit room
+										</Link>
+									</Button>
+								</CardContent>
+							</Card>
+							{staffNotice}
+						</div>
 					) : isStaff ? (
 						<div className="grid gap-6">
-							<StaffNotice href={`${hosts.admin}/rooms/${r.RoomId}`}>
-								Token gifts, featuring and deletion are on the staff site.
-							</StaffNotice>
+							{staffNotice}
 							{/* A moderation rename: the rooms worker allows staff on any room. */}
 							<StaffRoomRename room={r} />
 						</div>
@@ -387,7 +395,7 @@ const PLATFORMS: Array<[keyof Room, string]> = [
 	['SupportsJuniors', 'Juniors'],
 ]
 
-function OwnerView({ initial }: { initial: Room }) {
+function OwnerView({ initial, staff }: { initial: Room; staff: ReactNode }) {
 	const { hosts } = useConfig()
 	const [room, setRoom] = useState(initial)
 	const [imageName, setImageName] = useState(initial.ImageName || null)
@@ -508,6 +516,7 @@ function OwnerView({ initial }: { initial: Room }) {
 						<ErrorText>{imgError}</ErrorText>
 						<SuccessText>{imgOk}</SuccessText>
 					</div>
+					{staff}
 					<RoomNameForm key={room.RoomId} room={room} onRoom={setRoom} />
 					<Card>
 						<CardHeader>
