@@ -699,11 +699,16 @@ function AnticheatCard({ room, onRoom }: { room: Room; onRoom: (r: Room) => void
 					</label>
 					<Switch
 						id={`anticheat-${room.RoomId}`}
+						aria-describedby={`anticheat-${room.RoomId}-note`}
 						checked={on}
 						disabled={pending}
 						onCheckedChange={(v) => void change(v)}
 					/>
 				</div>
+				<p id={`anticheat-${room.RoomId}-note`} className="text-sm text-muted-foreground">
+					Anticheat is experimental. Players without makerpen permissions will be prevented from
+					using makerpen. This could result in adverse behavior depending on the room.
+				</p>
 				<ErrorText>{error}</ErrorText>
 				<SuccessText>{done}</SuccessText>
 			</CardContent>
