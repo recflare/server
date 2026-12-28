@@ -14,7 +14,7 @@
  *     `banned` + `ban_expires`, both sent.
  *   - player history (`/players/:id` → {playerId, reports, warnings, activeBan, blockedBy}):
  *     `getActiveBan` returns `ReportRow | null`; `warning` columns match our `Warning`. `blockedBy`
- *     is extra and ignored.
+ *     is `resolveBan`'s match: the ban enforced on them, their own or a linked account's.
  *   - bulk gifts (`/online|/rooms/:id|/discord-roles/:id/gift-tokens`): all return `{..., paid:
  *     number[]}`, which the drop forms read.
  * Everything else goes to the game services directly: filing a report goes to `{api}`

@@ -427,6 +427,37 @@ describe('developer pages', () => {
 	})
 })
 
+describe("a linked account's ban", () => {
+	const blocked = (r: Recorded): Answer =>
+		r.url === '/api/staff/players/3'
+			? {
+					json: {
+						playerId: 3,
+						reports: [],
+						warnings: [],
+						activeBan: null,
+						blockedBy: {
+							via: 'ip',
+							bannedAccountId: 4,
+							ban: { id: 3841, reported_player_id: 4, report_category: 1, ban_expires: null },
+						},
+					},
+				}
+			: undefined
+
+	it.each(['/players/3', '/players/3?tab=moderation'])('is shown on %s', async (path) => {
+		api(blocked)
+		renderWith(<StaffApp />, { path, session: mod() })
+		expect(await screen.findByText("Blocked by a linked account's ban")).toBeInTheDocument()
+		expect(screen.getByRole('link', { name: /3841/ })).toHaveAttribute(
+			'href',
+			expect.stringContaining('/reports/3841')
+		)
+		expect(screen.getByText(/They share an IP address/)).toBeInTheDocument()
+		expect(screen.queryByText('Not banned.')).not.toBeInTheDocument()
+	})
+})
+
 describe('platform logins', () => {
 	const linked = {
 		url: '/api/staff/players/3/linked',

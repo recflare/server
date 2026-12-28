@@ -545,7 +545,37 @@ interface History {
 	playerId: number
 	reports: ReportRow[]
 	warnings: Warning[]
+	/** The ban on this account itself. */
 	activeBan: ReportRow | null
+	/** The ban sign-in and matchmaking enforce, which may be a linked account's. */
+	blockedBy: BanMatch | null
+}
+
+/** A ban that blocks a player, and which arm of `resolveBan` it reached them by. */
+interface BanMatch {
+	ban: ReportRow
+	via: 'account' | 'platform' | 'ip'
+	bannedAccountId: number
+}
+
+/**
+ * The ban blocking a player whose own account has none: whose it is, the report it is on, and what
+ * links the two. Nothing when their own account is banned (that has its own callout) or none is.
+ */
+function LinkedBanCallout({ history }: { history: History }) {
+	const match = history.activeBan ? null : history.blockedBy
+	const names = useStaffNames(match ? [match.bannedAccountId] : [])
+	if (!match) return null
+	return (
+		<Callout variant="destructive" title="Blocked by a linked account's ban">
+			Through the ban on{' '}
+			<PlayerLink id={match.bannedAccountId} person={names(match.bannedAccountId)} /> on report{' '}
+			<ReportNumberLink id={match.ban.id} /> for {categoryLabel(match.ban.report_category)},{' '}
+			<BanEndText expires={match.ban.ban_expires} />. They share{' '}
+			{match.via === 'platform' ? 'a platform login' : 'an IP address'}. This account has no ban of
+			its own.
+		</Callout>
+	)
 }
 
 /**
@@ -576,6 +606,8 @@ export function PlayerStandingCard({ id, onOpen }: { id: number; onOpen: () => v
 							For {categoryLabel(h.activeBan.report_category)},{' '}
 							<BanEndText expires={h.activeBan.ban_expires} />.
 						</Callout>
+					) : h.blockedBy ? (
+						<LinkedBanCallout history={h} />
 					) : (
 						<p className="text-sm">Not banned.</p>
 					)}
@@ -637,6 +669,7 @@ export function PlayerModerationTab({ id }: { id: number }) {
 					<BanEndText expires={h.activeBan.ban_expires} />.
 				</Callout>
 			) : null}
+			<LinkedBanCallout history={h} />
 			{!h.activeBan && lifted ? (
 				<Callout variant="warning" title="A ban was lifted before">
 					{lifted.unbanned_by_player_id === null ? (
