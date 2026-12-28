@@ -426,3 +426,49 @@ describe('developer pages', () => {
 		expect(sent(calls, 'POST', '/api/staff/discord-roles/sync')).toHaveLength(1)
 	})
 })
+
+describe('platform logins', () => {
+	const linked = {
+		url: '/api/staff/players/3/linked',
+		self: {
+			accountId: 3,
+			username: 'bob',
+			via: [],
+			platforms: [
+				{ platform: 0, platformId: '76561190000000003' },
+				{ platform: 101, platformId: '99003' },
+			],
+			ips: [],
+		},
+	}
+
+	it("shows the player's own on the overview, even with ban matching off", async () => {
+		api((r) =>
+			r.url === linked.url
+				? { json: { arms: { ip: false, platform: false }, self: linked.self, linked: [] } }
+				: undefined
+		)
+		renderWith(<StaffApp />, { path: '/players/3', session: mod() })
+		expect(await screen.findByText('76561190000000003')).toBeInTheDocument()
+		expect(screen.getByText('Steam')).toBeInTheDocument()
+		expect(screen.getByText('99003')).toBeInTheDocument()
+	})
+
+	it('shows those of every linked account on the moderation tab', async () => {
+		const alt = {
+			accountId: 4,
+			username: 'alt',
+			via: ['ip'],
+			platforms: [{ platform: 1, platformId: '5550004' }],
+			ips: [],
+		}
+		api((r) =>
+			r.url === linked.url
+				? { json: { arms: { ip: true, platform: true }, self: linked.self, linked: [alt] } }
+				: undefined
+		)
+		renderWith(<StaffApp />, { path: '/players/3?tab=moderation', session: mod() })
+		expect(await screen.findByText('5550004')).toBeInTheDocument()
+		expect(screen.getByText('Oculus')).toBeInTheDocument()
+	})
+})

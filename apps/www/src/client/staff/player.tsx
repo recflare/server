@@ -37,7 +37,7 @@ import {
 	StateBadge,
 	useTabParam,
 } from './kit'
-import { PlayerModerationTab, PlayerStandingCard } from './moderation'
+import { PlayerModerationTab, PlayerPlatformLogins, PlayerStandingCard } from './moderation'
 import { ClearPasswordButton, NamesCard, PlayerGiftsTab } from './player-cards'
 import { STUDIO_ACCESS_KINDS } from './studio-access'
 
@@ -143,6 +143,7 @@ export function PlayerPage({ id }: { id: number }) {
 									</span>,
 								],
 								['Account created', p.createdAt ? localDateTime(p.createdAt, '—') : '—'],
+								['Platform logins', <PlayerPlatformLogins key="logins" playerId={id} />],
 								['Bio', <PlayerBio key="bio" id={id} />],
 							]}
 						/>

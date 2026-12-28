@@ -11,6 +11,8 @@ import {
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 
+import { PlatformType } from '@repo/domain/src/enums'
+
 import { Tip } from '@/components/app/data'
 import { Callout, ErrorState, ListSkeleton, Loading } from '@/components/app/feedback'
 import { LabeledField } from '@/components/app/fields'
@@ -722,7 +724,15 @@ interface LinkedAccount {
 	username: string | null
 	via: Array<'platform' | 'ip'> | 'platform' | 'ip'
 	value?: string
+	/** Every platform identity on the account, not only a shared one. */
+	platforms?: PlatformLogin[]
 	ips?: SeenIp[]
+}
+
+/** One platform identity an account signs in with (or, for Discord, has linked). */
+interface PlatformLogin {
+	platform: number
+	platformId: string
 }
 
 interface Linked {
@@ -730,6 +740,45 @@ interface Linked {
 	/** the open account's own record, whose addresses mark which of the others' are shared */
 	self?: LinkedAccount | null
 	linked: LinkedAccount[]
+}
+
+/** A platform's name, or its bare number when this build doesn't know it. */
+function platformName(platform: number): string {
+	const entry = Object.entries(PlatformType).find(([, value]) => value === platform)
+	return entry ? entry[0] : `Platform ${platform}`
+}
+
+/** An account's platform identities: which platform, and the id on it. */
+function PlatformLogins({ logins }: { logins: PlatformLogin[] }) {
+	return (
+		<ul className="grid w-full gap-1 text-xs text-muted-foreground">
+			{logins.map((l) => (
+				<li key={`${l.platform}-${l.platformId}`} className="flex flex-wrap items-center gap-x-2">
+					<span>{platformName(l.platform)}</span>
+					<code className="font-mono break-all text-foreground">{l.platformId}</code>
+				</li>
+			))}
+		</ul>
+	)
+}
+
+/** The player's own platform logins, which `.../linked` answers whatever the ban matching is set to. */
+export function PlayerPlatformLogins({ playerId }: { playerId: number }) {
+	const res = useResource(
+		(signal) => staffCall<Linked>(`/players/${playerId}/linked`, { signal }),
+		[playerId]
+	)
+	if (res.loading) return <span className="text-muted-foreground">…</span>
+	if (res.error || !res.data)
+		return (
+			<ErrorState
+				title="Couldn't load platform logins"
+				error={res.error ?? undefined}
+				onRetry={res.reload}
+			/>
+		)
+	const logins = res.data.self?.platforms ?? []
+	return logins.length ? <PlatformLogins logins={logins} /> : <>None</>
 }
 
 /** How many of an account's addresses show before the rest fold away. */
@@ -831,6 +880,7 @@ export function LinkedAccounts({ playerId }: { playerId: number }) {
 										) : null}
 										{via.includes('ip') ? <Badge variant="outline">Same IP</Badge> : null}
 									</span>
+									{l.platforms?.length ? <PlatformLogins logins={l.platforms} /> : null}
 									{l.ips?.length ? <SeenIps ips={l.ips} sharedWith={mine} /> : null}
 								</li>
 							)
