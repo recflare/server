@@ -128,6 +128,44 @@ describe('report page', () => {
 		expect(screen.getByText('Event #9')).toBeInTheDocument()
 	})
 
+	it.each(['moderator', 'developer'])('lets a %s view and delete an invention', async (role) => {
+		const user = userEvent.setup()
+		let deleted = false
+		const calls = api((url, method) => {
+			if (url === '/api/staff/reports/5' && method === 'GET')
+				return { json: { ...report, invention_id: 9 } }
+			if (url === `${HOSTS.api}/api/inventions/v2/batch?id=9`)
+				return {
+					json: deleted
+						? []
+						: [{ InventionId: 9, CreatorPlayerId: 3, Name: 'Bad Pad', IsPublished: false }],
+				}
+			if (url === `${HOSTS.api}/api/inventions/v2/delete`) {
+				deleted = true
+				return { json: { Success: true } }
+			}
+			return undefined
+		})
+		renderWith(<StaffApp />, { path: '/reports/5', session: signedIn([role]) })
+		expect(await screen.findByText('Bad Pad')).toBeInTheDocument()
+		expect(screen.getByText('Unpublished')).toBeInTheDocument()
+		expect(screen.getByRole('link', { name: /View invention/ })).toHaveAttribute(
+			'href',
+			`${HOSTS.www}/d/store/invention/9`
+		)
+		expect(
+			calls.find((c) => c.url.includes('/inventions/v2/batch'))!.headers.Authorization
+		).toMatch(/^Bearer /)
+		await user.click(screen.getByRole('button', { name: 'Delete invention' }))
+		const dialog = await screen.findByRole('alertdialog')
+		expect(deleted).toBe(false)
+		await user.click(within(dialog).getByRole('button', { name: 'Delete invention' }))
+		expect(await screen.findByText('Invention #9 no longer exists.')).toBeInTheDocument()
+		expect(calls.find((c) => c.url.endsWith('/inventions/v2/delete'))!.body).toEqual({
+			InventionId: 9,
+		})
+	})
+
 	it('shows the reported message', async () => {
 		await open({
 			...report,

@@ -174,35 +174,47 @@ function Invention({ id, staff }: { id: number; staff: boolean }) {
 						<CardDescription>Staff only.</CardDescription>
 					</CardHeader>
 					<CardContent>
-						<ConfirmButton
-							label={
-								<>
-									<Trash2 /> Delete invention
-								</>
-							}
-							title={`Delete ${name}?`}
-							description="This deletes the invention for everyone, including its creator, and takes it out of the store. Players who bought it lose it from their lists. This can't be undone."
-							confirmLabel="Delete invention"
-							pendingLabel="Deleting…"
-							onConfirm={async () => {
-								const r = await call<{ Success?: unknown; Error?: unknown }>(
-									`${hosts.api}/api/inventions/v2/delete`,
-									{ auth: true, body: { json: { InventionId: inv.InventionId } } }
-								)
-								// the route refuses in-band: `Success: false` with a message
-								if (r.Success !== true)
-									throw new Error(
-										typeof r.Error === 'string' && r.Error
-											? r.Error
-											: "Couldn't delete the invention."
-									)
-								setDeleted(name)
-							}}
-						/>
+						<DeleteInventionButton invention={inv} onDeleted={() => setDeleted(name)} />
 					</CardContent>
 				</Card>
 			) : null}
 		</Page>
+	)
+}
+
+/** Staff takedown of an invention, after a confirm. `api` checks the token's role and audits it. */
+export function DeleteInventionButton({
+	invention,
+	onDeleted,
+}: {
+	invention: StoreInvention
+	onDeleted: () => void
+}) {
+	const { hosts } = useConfig()
+	return (
+		<ConfirmButton
+			label={
+				<>
+					<Trash2 /> Delete invention
+				</>
+			}
+			title={`Delete ${invention.Name || 'Untitled invention'}?`}
+			description="This deletes the invention for everyone, including its creator, and takes it out of the store. Players who bought it lose it from their lists. This can't be undone."
+			confirmLabel="Delete invention"
+			pendingLabel="Deleting…"
+			onConfirm={async () => {
+				const r = await call<{ Success?: unknown; Error?: unknown }>(
+					`${hosts.api}/api/inventions/v2/delete`,
+					{ auth: true, body: { json: { InventionId: invention.InventionId } } }
+				)
+				// the route refuses in-band: `Success: false` with a message
+				if (r.Success !== true)
+					throw new Error(
+						typeof r.Error === 'string' && r.Error ? r.Error : "Couldn't delete the invention."
+					)
+				onDeleted()
+			}}
+		/>
 	)
 }
 

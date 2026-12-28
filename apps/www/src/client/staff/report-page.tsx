@@ -1,16 +1,19 @@
-import { Gavel, History } from 'lucide-react'
+import { ExternalLink, Gavel, History, Puzzle } from 'lucide-react'
+import { toast } from 'sonner'
 
 import { Facts } from '@/components/app/data'
 import { EmptyState, ErrorState, ListSkeleton } from '@/components/app/feedback'
-import { ButtonLink } from '@/components/app/links'
+import { ButtonLink, ExternalButton } from '@/components/app/links'
 import { BanEndText } from '@/components/app/status'
-import { ApiError } from '@/lib/api'
+import { ImageBox } from '@/components/media'
+import { ApiError, call } from '@/lib/api'
 import { useConfig } from '@/lib/config'
 import { banState, imageUrl, reportKind } from '@/lib/domain'
 import { utcMinute } from '@/lib/format'
 import { useResource } from '@/lib/hooks'
 import { categoryLabel } from '@/lib/labels'
 import { Link, navigate } from '@/lib/router'
+import { DeleteInventionButton, pickInvention } from '@/site/invention'
 
 import { PlayerLink, staffCall, useStaffNames } from './common'
 import { BackButton, Page, PageHeader, Panel, StatusChip } from './kit'
@@ -43,6 +46,81 @@ function statusOf(row: ReportRow): { tone: Tone; label: string } {
 
 function RoomLink({ id }: { id: number }) {
 	return <Link href={`/rooms/${id}`}>Room #{id}</Link>
+}
+
+/**
+ * The reported invention, published or not, with its store page and a takedown. `api` serves an
+ * unpublished one to staff tokens (moderators and developers), and leaves out a deleted one.
+ */
+function ReportedInvention({ id }: { id: number }) {
+	const { hosts } = useConfig()
+	const res = useResource(
+		(signal) =>
+			call<unknown>(`${hosts.api}/api/inventions/v2/batch?id=${id}`, { auth: true, signal }).then(
+				(list) => pickInvention(list, id, true)
+			),
+		[id, hosts.api]
+	)
+	const inv = res.data
+	const names = useStaffNames([inv?.CreatorPlayerId])
+	if (!inv) {
+		return (
+			<Panel title="Reported invention">
+				{res.error ? (
+					<ErrorState title="Couldn't load this invention" error={res.error} onRetry={res.reload} />
+				) : res.data === null ? (
+					<p className="text-sm text-muted-foreground">Invention #{id} no longer exists.</p>
+				) : (
+					<ListSkeleton rows={2} />
+				)}
+			</Panel>
+		)
+	}
+	const name = inv.Name || 'Untitled invention'
+	return (
+		<Panel title="Reported invention">
+			<div className="grid gap-4">
+				<ImageBox
+					src={imageUrl(hosts.img, inv.ImageName || null, 512)}
+					placeholder={Puzzle}
+					className="max-w-md rounded-lg border"
+				/>
+				<Facts
+					items={[
+						['Name', name],
+						['Description', inv.Description || 'No description.'],
+						[
+							'Creator',
+							<PlayerLink
+								key="creator"
+								id={inv.CreatorPlayerId}
+								person={names(inv.CreatorPlayerId)}
+							/>,
+						],
+						['State', inv.IsPublished ? 'Published' : 'Unpublished'],
+					]}
+				/>
+				<div className="flex flex-wrap gap-2">
+					{hosts.www ? (
+						<ExternalButton
+							href={`${hosts.www}/d/store/invention/${id}`}
+							variant="outline"
+							size="sm"
+						>
+							<ExternalLink /> View invention
+						</ExternalButton>
+					) : null}
+					<DeleteInventionButton
+						invention={inv}
+						onDeleted={() => {
+							toast.success(`Deleted ${name}.`)
+							res.set(null)
+						}}
+					/>
+				</div>
+			</div>
+		</Panel>
+	)
 }
 
 /** `/reports/<id>`: one report in full, with what staff can do about it. */
@@ -194,6 +272,7 @@ export function ReportPage({ reportId }: { reportId: number }) {
 					</Panel>
 				) : null}
 				<ReportedContent row={row} />
+				{row.invention_id ? <ReportedInvention id={row.invention_id} /> : null}
 				{hasBanRecord(row) ? (
 					<Panel title="Ban">
 						<Facts items={banFacts} />
