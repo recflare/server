@@ -1,0 +1,141 @@
+name: Deploy service
+
+run-name: Deploy ${{ inputs.service }} to ${{ inputs.environment }} (${{ github.ref_name }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      # Names both the GitHub environment (credentials) and the <environment>.env file in
+      # recflare/dotenv.
+      environment:
+        description: Environment to deploy to
+        required: true
+        type: choice
+        default: dev
+        options:
+          - dev
+          - prod
+      service:
+        description: Service to deploy
+        required: true
+        type: choice
+        # Every directory in apps/ with a `deploy` script.
+        options:
+          - accounts
+          - ai
+          - api
+          - auth
+          - cards
+          - cdn
+          - chat
+          - clubs
+          - commerce
+          - datacollection
+          - discovery
+          - econ
+          - img
+          - leaderboard
+          - link
+          - lists
+          - match
+          - moderation
+          - notify
+          - ns
+          - platformnotifications
+          - playersettings
+          - roomcomments
+          - rooms
+          - storage
+          - studio
+          - www
+      migrate:
+        description: Apply the service's pending database migrations first
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# One deploy of a given service to an environment at a time; never cancel one halfway through.
+concurrency:
+  group: deploy-${{ inputs.environment }}-${{ inputs.service }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.service }} to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # The private repo holding the operator's .env (see .env.example).
+      - name: Checkout environment configuration
+        uses: actions/checkout@v5
+        with:
+          repository: recflare/dotenv
+          ref: main
+          ssh-key: ${{ secrets.DOTENV_DEPLOY_KEY }}
+          persist-credentials: false
+          path: .dotenv
+
+      # Both environments run on Turso. Without the URL the deploy script would quietly bind D1,
+      # leaving this one service on a different database from the rest, so refuse to go on.
+      - name: Load environment configuration
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          RECFLARE_LIBSQL_DB_AUTH_TOKEN: ${{ secrets.RECFLARE_LIBSQL_DB_AUTH_TOKEN }}
+        run: |
+          mv ".dotenv/$ENVIRONMENT.env" .env
+          rm -rf .dotenv
+          . ./.env
+          if [ -z "${RECFLARE_LIBSQL_DB_URL:-}" ]; then
+            echo "::error::RECFLARE_LIBSQL_DB_URL is not set in $ENVIRONMENT.env"
+            exit 1
+          fi
+          echo "::add-mask::$RECFLARE_LIBSQL_DB_URL"
+          if [ -z "$RECFLARE_LIBSQL_DB_AUTH_TOKEN" ]; then
+            echo "::error::The RECFLARE_LIBSQL_DB_AUTH_TOKEN secret is not set in the $ENVIRONMENT environment"
+            exit 1
+          fi
+
+      - name: Install just
+        uses: extractions/setup-just@v3
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install dependencies
+        run: just install
+
+      # --env-mode=loose: turbo otherwise strips the Turso token from the task's environment.
+      # A service with no migrations of its own has no `migrate` script, and this does nothing.
+      - name: Migrate
+        if: inputs.migrate
+        env:
+          SERVICE: ${{ inputs.service }}
+          RECFLARE_LIBSQL_DB_AUTH_TOKEN: ${{ secrets.RECFLARE_LIBSQL_DB_AUTH_TOKEN }}
+        run: just migrate -F "$SERVICE" --env-mode=loose
+
+      - name: Deploy
+        env:
+          SERVICE: ${{ inputs.service }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          RECFLARE_LIBSQL_DB_AUTH_TOKEN: ${{ secrets.RECFLARE_LIBSQL_DB_AUTH_TOKEN }}
+        run: just deploy -F "$SERVICE" --env-mode=loose
