@@ -198,7 +198,7 @@ export function ReportNumberLink({ id }: { id: number }) {
 /* ---------- Report table ---------- */
 
 /**
- * The Details column: the reported photo as a thumbnail (linking to the full image), then the
+ * The Details column: the reported photo as a thumbnail (linking to its page), then the
  * reported chat message and the reporter's note on two lines, whole in the tooltip.
  */
 function ReportDetailsCell({ row }: { row: ReportRow }) {
@@ -209,7 +209,7 @@ function ReportDetailsCell({ row }: { row: ReportRow }) {
 		<div className="flex items-center gap-2">
 			{thumb ? (
 				<a
-					href={imageUrl(hosts.img, row.image_name ?? null) ?? undefined}
+					href={`${hosts.www}/image/${row.image_id}`}
 					target="_blank"
 					rel="noreferrer"
 					className="shrink-0"

@@ -165,7 +165,6 @@ export function ReportPage({ reportId }: { reportId: number }) {
 
 	const s = banState(row)
 	const status = statusOf(row)
-	const photoUrl = imageUrl(hosts.img, row.image_name ?? null)
 
 	const facts: Array<[ReactNode, ReactNode]> = [
 		['Category', categoryLabel(row.report_category)],
@@ -190,8 +189,8 @@ export function ReportPage({ reportId }: { reportId: number }) {
 	if (row.image_id) {
 		facts.push([
 			'Reported photo',
-			photoUrl ? (
-				<a href={photoUrl} target="_blank" rel="noreferrer">
+			row.image_name ? (
+				<a key="photo" href={`${hosts.www}/image/${row.image_id}`} target="_blank" rel="noreferrer">
 					Photo #{row.image_id}
 				</a>
 			) : (
@@ -271,7 +270,13 @@ export function ReportPage({ reportId }: { reportId: number }) {
 						<p className="max-w-prose break-words whitespace-pre-wrap">{row.details}</p>
 					</Panel>
 				) : null}
-				<ReportedContent row={row} />
+				<ReportedContent
+					row={row}
+					onPhotoDeleted={() => {
+						toast.success(`Deleted photo #${row.image_id}.`)
+						res.set({ ...row, image_name: null })
+					}}
+				/>
 				{row.invention_id ? <ReportedInvention id={row.invention_id} /> : null}
 				{hasBanRecord(row) ? (
 					<Panel title="Ban">

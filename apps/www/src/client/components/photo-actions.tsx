@@ -96,3 +96,34 @@ export function PhotoOwnerActions({
 		</div>
 	)
 }
+
+/** Staff takedown of a photo, after a confirm. `api` checks the token's role and audits it. */
+export function StaffDeletePhotoButton({
+	imageName,
+	onDeleted,
+}: {
+	imageName: string
+	onDeleted: () => void
+}) {
+	const { hosts } = useConfig()
+	return (
+		<ConfirmButton
+			label={
+				<>
+					<Trash2 /> Delete photo
+				</>
+			}
+			title="Delete this photo?"
+			description="It's removed from its owner's profile, its room and every feed. This can't be undone."
+			confirmLabel="Delete photo"
+			pendingLabel="Deleting…"
+			onConfirm={async () => {
+				await call(`${hosts.api}/api/images/v1/deletesaved`, {
+					auth: true,
+					body: { json: { ImageName: imageName } },
+				})
+				onDeleted()
+			}}
+		/>
+	)
+}

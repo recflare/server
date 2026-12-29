@@ -16,10 +16,11 @@ import { PlatformType } from '@repo/domain/src/enums'
 import { Tip } from '@/components/app/data'
 import { Callout, ErrorState, ListSkeleton, Loading } from '@/components/app/feedback'
 import { LabeledField } from '@/components/app/fields'
-import { ButtonLink } from '@/components/app/links'
+import { ButtonLink, ExternalButton } from '@/components/app/links'
 import { OptionSelect } from '@/components/app/option-select'
 import { BanEndBadge, BanEndText } from '@/components/app/status'
 import { Markdown } from '@/components/markdown'
+import { StaffDeletePhotoButton } from '@/components/photo-actions'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ButtonGroup } from '@/components/ui/button-group'
@@ -943,13 +944,20 @@ export function LinkedAccounts({ playerId }: { playerId: number }) {
 
 /**
  * What a chat or photo report is against: the reported message (plain text, as stored, after
- * chat's profanity mask) and the reported photo. Nothing for other kinds of report.
+ * chat's profanity mask) and the reported photo, linking to its page. Nothing for other kinds
+ * of report. With `onPhotoDeleted`, staff can delete the photo here.
  */
-export function ReportedContent({ row }: { row: ReportRow }) {
+export function ReportedContent({
+	row,
+	onPhotoDeleted,
+}: {
+	row: ReportRow
+	onPhotoDeleted?: () => void
+}) {
 	const { hosts } = useConfig()
 	const photo = imageUrl(hosts.img, row.image_name ?? null, 512)
 	const hasChat = row.chat_message_id !== null && row.chat_message_id !== undefined
-	if (!hasChat && !photo) return null
+	if (!hasChat && !row.image_id) return null
 	return (
 		<Panel title={hasChat ? 'Reported message' : 'Reported photo'}>
 			<div className="grid gap-3">
@@ -972,17 +980,30 @@ export function ReportedContent({ row }: { row: ReportRow }) {
 					)
 				) : null}
 				{photo ? (
-					<a
-						href={imageUrl(hosts.img, row.image_name ?? null) ?? undefined}
-						target="_blank"
-						rel="noreferrer"
-					>
-						<img
-							src={photo}
-							alt={`Reported photo #${row.image_id}`}
-							className="w-full rounded-lg border object-contain"
-						/>
-					</a>
+					<>
+						<a href={`${hosts.www}/image/${row.image_id}`} target="_blank" rel="noreferrer">
+							<img
+								src={photo}
+								alt={`Reported photo #${row.image_id}`}
+								className="w-full rounded-lg border object-contain"
+							/>
+						</a>
+						<div className="flex flex-wrap items-center gap-2">
+							{/* the photo's page can't show one made invisible, so keep a way to the file */}
+							<ExternalButton
+								href={imageUrl(hosts.img, row.image_name ?? null) ?? undefined}
+								variant="outline"
+								size="sm"
+							>
+								Full-size image
+							</ExternalButton>
+							{onPhotoDeleted && row.image_name ? (
+								<StaffDeletePhotoButton imageName={row.image_name} onDeleted={onPhotoDeleted} />
+							) : null}
+						</div>
+					</>
+				) : row.image_id ? (
+					<p className="text-sm text-muted-foreground">Photo #{row.image_id} no longer exists.</p>
 				) : null}
 			</div>
 		</Panel>

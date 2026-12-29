@@ -1,11 +1,10 @@
-import { ImageIcon, Trash2 } from 'lucide-react'
+import { ImageIcon } from 'lucide-react'
 import { useState } from 'react'
 
-import { ConfirmButton } from '@/components/app/confirm'
 import { EmptyState, ErrorState, SuccessText } from '@/components/app/feedback'
 import { ButtonLink } from '@/components/app/links'
 import { Page } from '@/components/app/page'
-import { PhotoOwnerActions } from '@/components/photo-actions'
+import { PhotoOwnerActions, StaffDeletePhotoButton } from '@/components/photo-actions'
 import { PhotoFeedSkeleton, RecordFeed } from '@/components/photo-feed'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { ApiError, call } from '@/lib/api'
@@ -114,24 +113,7 @@ export function ImagePage({ id }: { id: number }) {
 					</CardHeader>
 					<CardContent>
 						{/* cosmetic: `api` checks the token's role on the delete itself */}
-						<ConfirmButton
-							label={
-								<>
-									<Trash2 /> Delete photo
-								</>
-							}
-							title="Delete this photo?"
-							description="It's removed from its owner's profile, its room and every feed. This can't be undone."
-							confirmLabel="Delete photo"
-							pendingLabel="Deleting…"
-							onConfirm={async () => {
-								await call(`${hosts.api}/api/images/v1/deletesaved`, {
-									auth: true,
-									body: { json: { ImageName: img.ImageName } },
-								})
-								setDeleted(true)
-							}}
-						/>
+						<StaffDeletePhotoButton imageName={img.ImageName} onDeleted={() => setDeleted(true)} />
 					</CardContent>
 				</Card>
 			) : null}

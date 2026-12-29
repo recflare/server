@@ -166,6 +166,28 @@ describe('report page', () => {
 		})
 	})
 
+	it.each(['moderator', 'developer'])('lets a %s open and delete a photo', async (role) => {
+		const user = userEvent.setup()
+		const calls = api((url, method) => {
+			if (url === '/api/staff/reports/5' && method === 'GET')
+				return { json: { ...report, image_id: 12, image_name: 'bad.jpg' } }
+			if (url === `${HOSTS.api}/api/images/v1/deletesaved`) return { json: { success: true } }
+			return undefined
+		})
+		renderWith(<StaffApp />, { path: '/reports/5', session: signedIn([role]) })
+		const page = `${HOSTS.www}/image/12`
+		expect(await screen.findByRole('link', { name: 'Photo #12' })).toHaveAttribute('href', page)
+		expect(screen.getByRole('link', { name: 'Reported photo #12' })).toHaveAttribute('href', page)
+		await user.click(screen.getByRole('button', { name: 'Delete photo' }))
+		const dialog = await screen.findByRole('alertdialog')
+		expect(calls.some((c) => c.url.endsWith('/deletesaved'))).toBe(false)
+		await user.click(within(dialog).getByRole('button', { name: 'Delete photo' }))
+		expect(await screen.findByText('Photo #12 no longer exists.')).toBeInTheDocument()
+		expect(calls.find((c) => c.url.endsWith('/deletesaved'))!.body).toEqual({
+			ImageName: 'bad.jpg',
+		})
+	})
+
 	it('shows the reported message', async () => {
 		await open({
 			...report,
