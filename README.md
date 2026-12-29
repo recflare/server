@@ -1,6 +1,6 @@
 # RecFlare
 
-<img width="1063" height="409" alt="image" src="https://github.com/user-attachments/assets/521d5b11-fb93-4900-9158-71d51d2343ae" />
+<img src="docs/banner.png" alt="RecFlare" width="1063" />
 
 ![badge](https://github.com/djdevin/recflare/actions/workflows/test.yml/badge.svg?branch=main)
 
