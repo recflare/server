@@ -66,11 +66,11 @@ import {
 	ALL_PLATFORMS,
 	creditCurrency,
 	CurrencyType,
+	debitCurrency,
 	DEFAULT_STARTING_TOKENS,
 	ensureStartingBalances,
 	getBalance,
 	payTokenGifts,
-	spendCurrency,
 } from '../../econ/src/balance-db'
 // The item catalog and the two inventories a skin or a consumable gift writes, all `econ`'s.
 import {
@@ -1025,9 +1025,9 @@ async function announceGift(
  * Both frames are best-effort: the tokens are banked by the time they go out, and an offline
  * player meets the box in `GET /api/avatar/v2/gifts` and the balance on their next read.
  *
- * A negative amount debits through the same guarded spend a purchase uses, so it cannot
- * overdraw: a player who can't afford it is refused and keeps what they have. Zero moves
- * nothing at all. Both still mint a box, carrying that `Currency` — nobody has seen what the
+ * A negative amount is taken whether or not the player holds it, so it can leave them with a
+ * negative balance, which they earn back before they can buy anything. Zero moves nothing at
+ * all. Both still mint a box, carrying that `Currency` — nobody has seen what the
  * client makes of an empty or a negative one, and finding out is the point.
  */
 export async function giftTokensHandler(c: Context<App>) {
@@ -1046,10 +1046,6 @@ export async function giftTokensHandler(c: Context<App>) {
 
 	const startingTokens = intVar(c.env.STARTING_TOKENS, DEFAULT_STARTING_TOKENS)
 	const sent = await sendTokens(c, playerId, amount, startingTokens, message)
-	if (sent === null) {
-		const held = await getBalance(c.env.DB, playerId, CurrencyType.RecCenterTokens, startingTokens)
-		return c.json({ error: `They only have ${held.toLocaleString()} tokens to take` }, 400)
-	}
 
 	await recordPlayerAudit(c, 'gift_tokens', { playerId, amount, message, ...sent })
 	logger.info(amount < 0 ? 'staff took tokens back' : 'staff gifted tokens', {
@@ -1103,11 +1099,10 @@ const GIFT_MESSAGE_TOO_LONG = `Keep the message under ${MAX_GIFT_MESSAGE} charac
 
 /**
  * Move one player's token balance by `amount`, box it and tell them — the whole of a token
- * gift, for one player. Returns their resulting balance and the box's id, or null when a
- * negative amount is more than they hold (nothing is changed, and no box is minted).
+ * gift, for one player. Returns their resulting balance and the box's id.
  *
- * A POSITIVE amount credits, as econ's own faucets do. A NEGATIVE one debits through the
- * same guarded spend a purchase uses, so it cannot overdraw. ZERO moves nothing. All three
+ * A POSITIVE amount credits, as econ's own faucets do. A NEGATIVE one debits with no
+ * funds check, so the balance may go below zero. ZERO moves nothing. All three
  * mint a box — an empty or negative one has never been seen in the client, and finding out
  * is the point.
  *
@@ -1123,28 +1118,17 @@ async function sendTokens(
 	amount: number,
 	startingTokens: number,
 	message: string = STAFF_GIFT_MESSAGE
-): Promise<{ balance: number; giftId: number } | null> {
+): Promise<{ balance: number; giftId: number }> {
 	await ensureStartingBalances(c.env.DB, playerId, startingTokens)
-	if (amount < 0) {
-		const spent = await spendCurrency(
-			c.env.DB,
-			playerId,
-			CurrencyType.RecCenterTokens,
-			-amount,
-			startingTokens
-		)
-		if (!spent) return null
+	const tokens = CurrencyType.RecCenterTokens
+	let balance: number
+	if (amount > 0) {
+		balance = await creditCurrency(c.env.DB, playerId, tokens, amount, startingTokens)
+	} else if (amount < 0) {
+		balance = await debitCurrency(c.env.DB, playerId, tokens, -amount, startingTokens)
+	} else {
+		balance = await getBalance(c.env.DB, playerId, tokens, startingTokens)
 	}
-	const balance =
-		amount > 0
-			? await creditCurrency(
-					c.env.DB,
-					playerId,
-					CurrencyType.RecCenterTokens,
-					amount,
-					startingTokens
-				)
-			: await getBalance(c.env.DB, playerId, CurrencyType.RecCenterTokens, startingTokens)
 
 	const content = staffGiftContent({
 		CurrencyType: CurrencyType.RecCenterTokens,
@@ -1183,11 +1167,11 @@ async function sendTokens(
  * and the rest not, and no audit row. This banks the boxes through econ's batched
  * `payTokenGifts` and announces the lot in ONE hub RPC.
  *
- * Per player it is exactly the one-player gift: the signup grant seeded first, the balance
+ * Per player it is the one-player gift, except that a debit can't overdraw: the signup grant seeded first, the balance
  * moved, a box stored, then a balance frame (the RESULTING total, into the -2 bucket) and
  * the box announced. A negative amount is a debit guarded per row — `amount >= ?` in the
  * UPDATE, so nobody is overdrawn — and a player who can't afford it is SKIPPED (no box, no
- * frame) rather than failing the rest, as the one-player gift returns null. `paid` and
+ * frame) rather than failing the rest. `paid` and
  * `skipped` keep the order of `playerIds`.
  *
  * The frames are best-effort, as everywhere: the tokens and boxes are stored before the hub

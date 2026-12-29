@@ -2390,10 +2390,10 @@ it('refuses a token gift that is not a whole number, too large, or to nobody', a
 	expect(await auditRows('gift_tokens', 8301)).toHaveLength(2)
 })
 
-// A negative gift takes tokens back — through the same guarded debit a purchase spends with,
-// so it cannot overdraw. It still mints a box, carrying the negative amount: what the client
+// A negative gift takes tokens back, whether or not the player holds that many: the balance
+// may go below zero. It still mints a box, carrying the negative amount: what the client
 // makes of one is the thing being found out.
-it('takes tokens back on a negative gift, and cannot overdraw', async () => {
+it('takes tokens back on a negative gift, below zero if need be', async () => {
 	const hub = () => env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
 	await hub().fetch('http://do/all', { method: 'DELETE' })
 	await updateAccount(env.DB, 8360, { username: 'Indebted' })
@@ -2430,18 +2430,23 @@ it('takes tokens back on a negative gift, and cannot overdraw', async () => {
 		},
 	])
 
-	// More than they hold changes nothing: no debit, no box, no audit row beyond the first.
-	// Under the cap, so this is the BALANCE refusing it and not the typo guard (they hold
-	// DEFAULT_STARTING_TOKENS - 400 by now).
-	const tooMuch = await devPost('/api/staff/players/8360/gift-tokens', 8110, {
+	// More than they hold is taken anyway, leaving a negative balance (they hold
+	// DEFAULT_STARTING_TOKENS - 400 by now), and the frame carries that negative total.
+	await hub().fetch('http://do/all', { method: 'DELETE' })
+	const overdraw = await devPost('/api/staff/players/8360/gift-tokens', 8110, {
 		amount: -(DEFAULT_STARTING_TOKENS - 100),
 	})
-	expect(tooMuch.status).toBe(400)
+	expect(overdraw.status).toBe(200)
+	expect(await overdraw.json()).toMatchObject({ balance: -300 })
 	await expect(
 		getBalance(env.DB, 8360, CurrencyType.RecCenterTokens, DEFAULT_STARTING_TOKENS)
-	).resolves.toBe(DEFAULT_STARTING_TOKENS - 400)
-	expect(await getPendingGifts(env.DB, 8360)).toHaveLength(1)
-	expect(await auditRows('gift_tokens', 8360)).toHaveLength(1)
+	).resolves.toBe(-300)
+	expect(await getPendingGifts(env.DB, 8360)).toHaveLength(2)
+	expect(await auditRows('gift_tokens', 8360)).toHaveLength(2)
+	const overdrawn = (await (await hub().fetch('http://do/all')).json()) as Array<{
+		data: Record<string, unknown>
+	}>
+	expect(overdrawn[0].data).toMatchObject({ Balance: -300 })
 })
 
 // The room is the audience, not one session: everyone standing in any instance of it, read

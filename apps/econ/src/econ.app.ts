@@ -7921,7 +7921,8 @@ const app = new Hono<App>({ strict: false })
 			let total = 0
 			for (const line of buyable) {
 				const cost = line.price * line.count
-				if (total + cost > balance) continue
+				// A free line always fits, even on a balance staff have taken below zero.
+				if (cost > 0 && total + cost > balance) continue
 				total += cost
 				affordable.push(line)
 			}

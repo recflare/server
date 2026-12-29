@@ -227,7 +227,7 @@ export function PlayerGiftsTab({
 				<GiftRow
 					id="g-tokens"
 					label="Gift tokens"
-					hint="Negative takes tokens back, up to what they hold. It still sends a box."
+					hint="Negative takes tokens back, and can leave them with a negative balance. It still sends a box."
 					value={tokens}
 					onChange={setTokens}
 					type="number"
