@@ -1,6 +1,6 @@
 # RecFlare
 
-<img width="1063" height="409" alt="image" src="https://github.com/user-attachments/assets/521d5b11-fb93-4900-9158-71d51d2343ae" />
+<img src="docs/banner.png" alt="RecFlare" width="1063" />
 
 ![badge](https://github.com/recflare/server/actions/workflows/test.yml/badge.svg?branch=main)
 
@@ -8,6 +8,8 @@ RecFlare is a scalable implementation of RecNet — the Rec Room backend — bui
 Cloudflare Workers. It implements the network services the Rec Room client talks
 to — accounts, auth, rooms, matchmaking, economy, chat, notifications, and more —
 each as an independent Node.js Worker on their own subdomains, just how RecNet was.
+It also runs the website and a staff panel, and supports Rec Room Studio: sign-in
+from the editor, room builds, and Studio rooms served to the game.
 
 > ⚠️ **Disclaimer:** This is an unofficial, fan-made project for preservation and
 > experimentation. It is not affiliated with, endorsed by, or connected to Rec
@@ -43,9 +45,9 @@ These game builds are supported:
 
 | Build      | Client version | Manifest              | Support                                                                                          |
 | ---------- | -------------- | --------------------- | ------------------------------------------------------------------------------------------------ |
-| `20230414` | `20230414`     | `7859140924515540835` | **Default**, official — the 2023 build the rest of the stack targets                             |
+| `20230414` | `20230414`     | `7859140924515540835` | Official — the 2023 build the rest of the stack was built on                                     |
 | `20250718` | `20250718.01`  | `1151455856673601091` | **Beta**, official — use the [patch-2025](https://github.com/recflare/patch-2025) patch          |
-| `20260323` | `20260323.14`  | `8867414017562658247` | Official, in staged rollout — use the [patch-2026](https://github.com/recflare/patch-2026) patch |
+| `20260323` | `20260323.14`  | `8867414017562658247` | **Default**, official — use the [patch-2026](https://github.com/recflare/patch-2026) patch       |
 | `20250424` | `20250424.01`  |                       | Alpha                                                                                            |
 | `20231207` | `20231207`     |                       | Alpha                                                                                            |
 | `20230616` | `20230616`     |                       | Alpha                                                                                            |
@@ -101,7 +103,7 @@ Yes, that's the point. See [DEPLOYING.md](DEPLOYING.md)
 
 ### Is there an admin panel?
 
-Yes, the server comes bundled with a simple web panel with more functionality being added.
+Yes, the server comes bundled with a web panel for staff (moderation, bans and more), served by the `www` worker alongside the player website, with more functionality being added.
 
 There are also [CLI tools](CLI.md) you can use for admin tasks like granting roles.
 
