@@ -8,6 +8,8 @@ RecFlare is a scalable implementation of RecNet — the Rec Room backend — bui
 Cloudflare Workers. It implements the network services the Rec Room client talks
 to — accounts, auth, rooms, matchmaking, economy, chat, notifications, and more —
 each as an independent Node.js Worker on their own subdomains, just how RecNet was.
+It also runs the website and a staff panel, and supports Rec Room Studio: sign-in
+from the editor, room builds, and Studio rooms served to the game.
 
 > ⚠️ **Disclaimer:** This is an unofficial, fan-made project for preservation and
 > experimentation. It is not affiliated with, endorsed by, or connected to Rec
@@ -101,7 +103,7 @@ Yes, that's the point. See [DEPLOYING.md](DEPLOYING.md)
 
 ### Is there an admin panel?
 
-Yes, the server comes bundled with a simple web panel with more functionality being added.
+Yes, the server comes bundled with a web panel for staff (moderation, bans and more), served by the `www` worker alongside the player website, with more functionality being added.
 
 There are also [CLI tools](CLI.md) you can use for admin tasks like granting roles.
 
