@@ -47,7 +47,7 @@ import { localDate, localDateTime, utcMinute } from '@/lib/format'
 import { useResource } from '@/lib/hooks'
 import { categoryLabel, REPORT_CATEGORIES } from '@/lib/labels'
 import { resolvePlayerId } from '@/lib/names'
-import { goBack, navigate, qs, useLocation } from '@/lib/router'
+import { goBack, Link, navigate, qs, useLocation } from '@/lib/router'
 import { useSignedIn } from '@/lib/session'
 
 import { bansFiltered, filterBans, NO_BAN_FILTERS } from './bans-filter'
@@ -567,13 +567,24 @@ function LinkedBanCallout({ history }: { history: History }) {
 	const names = useStaffNames(match ? [match.bannedAccountId] : [])
 	if (!match) return null
 	return (
-		<Callout variant="destructive" title="Blocked by a linked account's ban">
-			Through the ban on{' '}
-			<PlayerLink id={match.bannedAccountId} person={names(match.bannedAccountId)} /> on report{' '}
-			<ReportNumberLink id={match.ban.id} /> for {categoryLabel(match.ban.report_category)},{' '}
-			<BanEndText expires={match.ban.ban_expires} />. They share{' '}
-			{match.via === 'platform' ? 'a platform login' : 'an IP address'}. This account has no ban of
-			its own.
+		<Callout
+			variant="destructive"
+			title={
+				<>
+					Banned via <PlayerLink id={match.bannedAccountId} person={names(match.bannedAccountId)} />
+				</>
+			}
+		>
+			<div className="flex flex-wrap items-center gap-1">
+				<Badge variant="outline">
+					<Link href={`/reports/${match.ban.id}`} className="hover:underline">
+						View report
+					</Link>
+				</Badge>
+				<Badge variant="outline">{categoryLabel(match.ban.report_category)}</Badge>
+				<BanEndBadge expires={match.ban.ban_expires} />
+				<Badge variant="secondary">{match.via === 'platform' ? 'Same platform' : 'Same IP'}</Badge>
+			</div>
 		</Callout>
 	)
 }
@@ -909,7 +920,7 @@ export function LinkedAccounts({ playerId }: { playerId: number }) {
 									</span>
 									<span className="ml-auto flex flex-wrap gap-1">
 										{via.includes('platform') ? (
-											<Badge variant="secondary">Same platform login</Badge>
+											<Badge variant="secondary">Same platform</Badge>
 										) : null}
 										{via.includes('ip') ? <Badge variant="outline">Same IP</Badge> : null}
 									</span>

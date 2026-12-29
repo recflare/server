@@ -448,12 +448,12 @@ describe("a linked account's ban", () => {
 	it.each(['/players/3', '/players/3?tab=moderation'])('is shown on %s', async (path) => {
 		api(blocked)
 		renderWith(<StaffApp />, { path, session: mod() })
-		expect(await screen.findByText("Blocked by a linked account's ban")).toBeInTheDocument()
-		expect(screen.getByRole('link', { name: /3841/ })).toHaveAttribute(
+		expect(await screen.findByText(/^Banned via/)).toBeInTheDocument()
+		expect(screen.getByRole('link', { name: 'View report' })).toHaveAttribute(
 			'href',
 			expect.stringContaining('/reports/3841')
 		)
-		expect(screen.getByText(/They share an IP address/)).toBeInTheDocument()
+		expect(screen.getByText('Same IP')).toBeInTheDocument()
 		expect(screen.queryByText('Not banned.')).not.toBeInTheDocument()
 	})
 })
