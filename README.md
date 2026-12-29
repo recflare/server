@@ -45,9 +45,9 @@ These game builds are supported:
 
 | Build      | Client version | Manifest              | Support                                                                                          |
 | ---------- | -------------- | --------------------- | ------------------------------------------------------------------------------------------------ |
-| `20230414` | `20230414`     | `7859140924515540835` | **Default**, official — the 2023 build the rest of the stack targets                             |
+| `20230414` | `20230414`     | `7859140924515540835` | Official — the 2023 build the rest of the stack was built on                                     |
 | `20250718` | `20250718.01`  | `1151455856673601091` | **Beta**, official — use the [patch-2025](https://github.com/recflare/patch-2025) patch          |
-| `20260323` | `20260323.14`  | `8867414017562658247` | Official, in staged rollout — use the [patch-2026](https://github.com/recflare/patch-2026) patch |
+| `20260323` | `20260323.14`  | `8867414017562658247` | **Default**, official — use the [patch-2026](https://github.com/recflare/patch-2026) patch       |
 | `20250424` | `20250424.01`  |                       | Alpha                                                                                            |
 | `20231207` | `20231207`     |                       | Alpha                                                                                            |
 | `20230616` | `20230616`     |                       | Alpha                                                                                            |
