@@ -17,7 +17,9 @@ though, because the features fail at different points:
 
 - `GET /` — service status `{ "service": "ai", "status": "ok" }`. No auth.
 - `GET /gameai/user/access?roomId=<id>` — `[Authorize]`. Whether the caller may use Game AI
-  in a room. Always refused:
+  in a room. The `20260323` build is **granted** (`{ "Success": true, "Error": null,
+"error_id": null }`), to agree with the spend summary below that shows its "use Roomie"
+  button. Every other build is refused:
 
   ```json
   {
@@ -35,8 +37,11 @@ though, because the features fail at different points:
   refusal.
 
 - `GET /gameai/room/<roomId>/spendsummary` — `[Authorize]`. What a room has spent of its
-  Game AI budget. Refused for the same reason, but **the body is not identical** to the
-  access check's:
+  Game AI budget. The `20260323` build is **granted** a fixed summary (nothing spent,
+  `PromoBalanceStatus: 2`, `AvailableBalance: 1000`, PascalCase envelope) because that
+  client shows a room's "use Roomie" button only when this read succeeds. Every other
+  build is refused for the same reason as the access check, but **the body is not
+  identical** to the access check's:
 
   ```json
   {

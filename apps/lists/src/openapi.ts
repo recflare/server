@@ -178,7 +178,8 @@ export const ALGORITHMIC_LIST_PARAM: OpenAPIV3_1.ParameterObject = {
 	required: true,
 	description: [
 		'The row key, matched case-insensitively. `HotList`, `recentlyupdated` and `new` are',
-		'ranked for real; `recentlyvisited` is per-caller; the seven `*_algoendpoint` category',
+		'ranked for real; `activenow` is the public rooms with players in them right now, busiest',
+		'first, and empty when there are none; `recentlyvisited` is per-caller; the seven `*_algoendpoint` category',
 		'rows serve the public rooms carrying one tag; `summerpartycarousel` and `newitems` are',
 		'hand-picked store ids. Every other key — an unknown one included — answers an empty',
 		'row with a 200.',

@@ -1,12 +1,13 @@
 import { Hono } from 'hono'
 import { useWorkersLogger } from 'workers-tagged-logger'
 
+import { withDatabase } from '@repo/domain'
 import { withNotFound, withOnError } from '@repo/hono-helpers'
 import { validateAndGetAccountId } from '@repo/jwt'
 
-import { createLink } from './link-db'
+import { createLink, getLink } from './link-db'
 
-import type { App } from './context'
+import type { App, Env } from './context'
 
 /**
  * The longest a link may live, in hours: ten years. The client asks for at most a year
@@ -45,7 +46,7 @@ const app = new Hono<App>()
 	//   validHours   how long the code lives (8760 room · 2160 club · 8640 event seen)
 	//   codeType     the link's kind (5 room · 3 club · 4 event seen)
 	//   extraDataId  the id of the thing linked to
-	// Answers the code as a bare JSON string (`"ABC123"`), nothing else. Auth-gated: the
+	// Answers the full share URL as a JSON string (`"https://rec.example.com?a=ABC123"`). Auth-gated: the
 	// row records who made it.
 	.post('/actionlink', async (c) => {
 		const accountId = await validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
@@ -66,7 +67,22 @@ const app = new Hono<App>()
 			data: typeof body.data === 'string' ? body.data : null,
 			validHours,
 		})
-		return c.json(code)
+		return c.json(`https://${c.env.DOMAIN}?a=${code}`)
 	})
 
-export default app
+	// Resolve a share code back to what was shared. Answers a bare object, no envelope:
+	//   { CreatorPlayerId, Data, IsValid }
+	// `Data` is the stored `data` field verbatim (the escaped `{ ExtraJson, Platform, Type }`
+	// string the client minted it with); `IsValid` is false once the code has expired, so the
+	// client can say so rather than see it vanish. An unknown code is an empty 404.
+	.get('/actionlink/:code', async (c) => {
+		const link = await getLink(c.env.DB, c.req.param('code').trim().toUpperCase())
+		if (!link) return c.body(null, 404)
+		return c.json({
+			CreatorPlayerId: link.creator_account_id,
+			Data: link.data,
+			IsValid: Date.parse(link.expires_at) > Date.now(),
+		})
+	})
+
+export default withDatabase<Env>(app)

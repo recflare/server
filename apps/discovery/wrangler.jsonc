@@ -24,6 +24,8 @@
 		"directory": "./static",
 		"run_worker_first": true
 	},
+	// Read-only access to curated-row presentation; lists owns its migration.
+	"d1_databases": [{ "binding": "DB", "database_name": "recflare", "database_id": "local" }],
 	"upload_source_maps": true,
 	"observability": {
 		"enabled": false

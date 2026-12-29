@@ -12,26 +12,31 @@
  *    they PROVED to us; see the auth worker's platform-db) with a banned account. Sharp:
  *    linking only ever happens off a verified proof, so this really is the same person,
  *    modulo somebody handing over their Steam account.
- *  - IP — the caller shares a `signupIp`/`lastLoginIp` with a banned account. COARSE,
+ *  - IP — the caller shares an address with a banned account: any address EITHER account
+ *    has ever been seen from (the `account_ip` history `auth` writes on every token grant,
+ *    see @repo/domain's account-ip-db) plus the blob's `signupIp`/`lastLoginIp`. COARSE,
  *    and the one that will produce false positives: households, NAT, campus and mobile
  *    carrier networks put many unrelated players behind one address, so this arm bans a
- *    banned player's whole household along with them. It is the operator's call whether
+ *    banned player's whole household along with them — and, matching on history, a player
+ *    who once signed in from a banned friend's network. It is the operator's call whether
  *    that trade is worth it — hence `BAN_EVASION_MATCH` (see `banEvasionMatch`), which
  *    narrows or disables the linked arms without touching the direct one.
  *
  * The direct arm can never be turned off. That is the point of the split: an operator
  * dialling back evasion matching still enforces every ban they handed down.
  *
- * Reads three tables owned by three workers — `report` (api), `account` (auth, via the
- * blob) and `platform_account` (auth) — which is why this is its own module rather than
- * part of reports-db: it is the POLICY over those tables, not any one table's storage.
- * It only ever reads them.
+ * Reads four tables owned by two workers — `report` (api), and `account` (via the blob),
+ * `account_ip` and `platform_account` (all auth's) — which is why this is its own module
+ * rather than part of reports-db: it is the POLICY over those tables, not any one table's
+ * storage. It only ever reads them.
  *
  * The whole resolution is ONE statement. The alternative — fetch my ips, fetch my links,
  * then query bans — is three round trips on a path that runs on every matchmake and every
- * token grant. Driving from the (few) banned reports and looking each one's account up by
- * its indexed id keeps the work proportional to the number of BANS, not to the number of
- * accounts.
+ * token grant. It drives from the CALLER outward: the accounts that share one of their
+ * addresses or platform links, each found by index, then the bans on those. So the work is
+ * proportional to how many accounts the caller is linked to (a handful), not to the number
+ * of bans — it once drove from every banned report inward, reading each banned account's
+ * blob, and grew with every ban ever handed down.
  */
 
 import type { ReportRow } from './reports-db'
@@ -108,9 +113,25 @@ type BanMatchRow = ReportRow & {
 
 /**
  * Every ban in force, tested against the caller's account and against the identity they
- * present. `ips` and `ids` gather what the caller is known by: the account's stored IPs
- * and platform links (when there is an account) plus the IP/identity this request itself
- * carries (when there isn't one yet, or when it differs from what's stored).
+ * present. `ips` and `ids` gather what the caller is known by: every IP the account has
+ * been seen from (the `account_ip` history, and the blob's two for an account that
+ * predates it) and its platform links (when there is an account) plus the IP/identity
+ * this request itself carries (when there isn't one yet, or when it differs from what's
+ * stored).
+ *
+ * `hit` is then every account one of those reaches, and by which arm: the caller's own, the
+ * accounts seen from one of the addresses — in the `account_ip` history OR in the blob's two
+ * fields (`signup_ip`/`last_login_ip`, indexed generated columns on `account`) — and the
+ * accounts holding one of the platform links. Both sides of the IP arm read both sources:
+ * the blob is still written on every login and is what every account carries from before
+ * the history existed (the 0016 migration backfills it, but the test seeds and any account
+ * written around the migration do not go through that), so dropping it would quietly narrow
+ * the arm. `who` folds an account reached by several arms into one row, and the bans on
+ * those accounts come off `idx_report_banned`.
+ *
+ * The joins are `CROSS JOIN` on purpose: SQLite never reorders one, and D1 holds no table
+ * statistics, so a plain join here is planned as a scan of every `account` probing the
+ * caller's addresses — the reverse of the point.
  *
  * A NULL `?1` means "no account yet" — the `me` CTE is then empty and the account arm
  * cannot match, leaving the two linked arms to answer for a signup.
@@ -125,35 +146,41 @@ WITH me AS (
 ips AS (
 	SELECT signup_ip AS ip FROM me WHERE signup_ip IS NOT NULL
 	UNION SELECT last_login_ip FROM me WHERE last_login_ip IS NOT NULL
+	UNION SELECT ip FROM account_ip WHERE account_id = ?1
 	UNION SELECT ?3 WHERE ?3 IS NOT NULL
 ),
 ids AS (
 	SELECT platform, platform_id FROM platform_account WHERE account_id = ?1
 	UNION SELECT ?4, ?5 WHERE ?5 IS NOT NULL
+),
+hit AS (
+	SELECT ?1 AS account_id, 1 AS via_account, 0 AS via_ip, 0 AS via_platform
+		WHERE ?1 IS NOT NULL
+	UNION ALL
+	SELECT x.account_id, 0, 1, 0 FROM ips CROSS JOIN account_ip x ON x.ip = ips.ip
+		WHERE ?6 = 1 AND x.account_id <> COALESCE(?1, -1)
+	UNION ALL
+	SELECT a.account_id, 0, 1, 0 FROM ips CROSS JOIN account a ON a.signup_ip = ips.ip
+		WHERE ?6 = 1 AND a.account_id <> COALESCE(?1, -1)
+	UNION ALL
+	SELECT a.account_id, 0, 1, 0 FROM ips CROSS JOIN account a ON a.last_login_ip = ips.ip
+		WHERE ?6 = 1 AND a.account_id <> COALESCE(?1, -1)
+	UNION ALL
+	SELECT p.account_id, 0, 0, 1 FROM ids
+		CROSS JOIN platform_account p ON p.platform = ids.platform AND p.platform_id = ids.platform_id
+		WHERE ?7 = 1 AND p.account_id <> COALESCE(?1, -1)
+),
+who AS (
+	SELECT account_id,
+		MAX(via_account) AS via_account,
+		MAX(via_ip) AS via_ip,
+		MAX(via_platform) AS via_platform
+	FROM hit GROUP BY account_id
 )
-SELECT * FROM (
-	SELECT r.*,
-		(r.reported_player_id = ?1) AS via_account,
-		(?6 = 1 AND EXISTS (
-			SELECT 1 FROM account a, ips
-			WHERE a.account_id = r.reported_player_id
-				AND a.account_id <> COALESCE(?1, -1)
-				AND ips.ip IN (
-					json_extract(a.data, '$.signupIp'),
-					json_extract(a.data, '$.lastLoginIp')
-				)
-		)) AS via_ip,
-		(?7 = 1 AND EXISTS (
-			SELECT 1 FROM platform_account p, ids
-			WHERE p.account_id = r.reported_player_id
-				AND p.account_id <> COALESCE(?1, -1)
-				AND p.platform = ids.platform
-				AND p.platform_id = ids.platform_id
-		)) AS via_platform
-	FROM report r
-	WHERE r.banned = 1 AND (r.ban_expires IS NULL OR r.ban_expires > ?2)
-)
-WHERE via_account = 1 OR via_ip = 1 OR via_platform = 1
+SELECT r.*, who.via_account, who.via_ip, who.via_platform
+FROM who
+CROSS JOIN report r ON r.reported_player_id = who.account_id AND r.banned = 1
+WHERE r.ban_expires IS NULL OR r.ban_expires > ?2
 ORDER BY via_account DESC, via_platform DESC, ban_expires IS NOT NULL, ban_expires DESC
 LIMIT 1`
 
@@ -229,12 +256,11 @@ export interface LinkedAccount {
  * Which OTHER accounts a ban on `accountId` would also block — the preview a moderator
  * sees before handing one down (`www`: `GET /api/staff/players/:id/linked`).
  *
- * This is `resolveBan` read backwards. That function asks "does any ban reach this
- * caller", driving from the few banned reports inward, because it runs on every matchmake
- * and every token grant. This one asks "who would this ban reach", driving from one
- * account's identities outward — a question with no hot path, asked once when a moderator
- * is about to act, and the only way to see the IP arm's blast radius BEFORE it lands
- * rather than from a support ticket afterwards.
+ * This is `resolveBan` without the bans. That function asks "does any ban reach this
+ * caller" on every matchmake and every token grant; this one asks "who would a ban on this
+ * account reach", from the same identities outward — a question with no hot path, asked
+ * once when a moderator is about to act, and the only way to see the IP arm's blast radius
+ * BEFORE it lands rather than from a support ticket afterwards.
  *
  * Honours the same `arms`, so a preview on a server running `BAN_EVASION_MATCH=platform`
  * doesn't list households that would not in fact be blocked. A disabled arm contributes
@@ -246,9 +272,18 @@ export interface LinkedAccount {
  * makes the preview unreadable. A missing blob yields null rather than dropping the row;
  * the block would still reach that account.
  *
- * An account matched by BOTH arms appears twice, once per arm. Deliberate: the arms are
- * separate evidence, and "shares a Steam identity AND an address" is worth seeing as two
- * lines. Platform rows sort first, being the arm that proves more.
+ * An account matched by BOTH arms appears twice, once per arm, and one matched on several
+ * addresses once per address. Deliberate: the arms are separate evidence, and "shares a
+ * Steam identity AND an address" is worth seeing as two lines. Platform rows sort first,
+ * being the arm that proves more.
+ *
+ * The IP side reads the same two sources as `resolveBan` — the `account_ip` history and the
+ * blob's two fields — on both ends, so the preview lists exactly what the arm would block.
+ *
+ * The blob's two fields are matched through their indexed generated columns, one `CROSS JOIN`
+ * arm each, as `resolveBan` does. Written as `ips.ip IN (json_extract(…), json_extract(…))`
+ * it read every account's blob — ~200 ms and ~190k rows a call, enough on its own to eat
+ * into D1's per-10-second budget; `IN (signup_ip, last_login_ip)` still scans.
  */
 export async function linkedAccounts(
 	db: D1Database,
@@ -268,6 +303,7 @@ export async function linkedAccounts(
 			ips AS (
 				SELECT signup_ip AS ip FROM me WHERE signup_ip IS NOT NULL
 				UNION SELECT last_login_ip FROM me WHERE last_login_ip IS NOT NULL
+				UNION SELECT ip FROM account_ip WHERE account_id = ?1
 			),
 			ids AS (
 				SELECT platform, platform_id FROM platform_account WHERE account_id = ?1
@@ -285,13 +321,25 @@ export async function linkedAccounts(
 				json_extract(a.data, '$.username') AS username,
 				'ip' AS via,
 				ips.ip AS value
-			FROM account a, ips
+			FROM ips CROSS JOIN account a ON a.signup_ip = ips.ip
 			WHERE ?3 = 1 AND a.account_id <> ?1
-				AND ips.ip IN (
-					json_extract(a.data, '$.signupIp'),
-					json_extract(a.data, '$.lastLoginIp')
-				)
-			ORDER BY via DESC, accountId`
+			UNION
+			SELECT a.account_id AS accountId,
+				json_extract(a.data, '$.username') AS username,
+				'ip' AS via,
+				ips.ip AS value
+			FROM ips CROSS JOIN account a ON a.last_login_ip = ips.ip
+			WHERE ?3 = 1 AND a.account_id <> ?1
+			UNION
+			SELECT x.account_id AS accountId,
+				json_extract(a.data, '$.username') AS username,
+				'ip' AS via,
+				x.ip AS value
+			FROM account_ip x
+			JOIN ips ON ips.ip = x.ip
+			LEFT JOIN account a ON a.account_id = x.account_id
+			WHERE ?3 = 1 AND x.account_id <> ?1
+			ORDER BY via DESC, accountId, value`
 		)
 		.bind(accountId, arms.platform ? 1 : 0, arms.ip ? 1 : 0)
 		.all<LinkedAccount>()

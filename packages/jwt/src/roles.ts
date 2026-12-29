@@ -6,7 +6,7 @@
  * In a file of its own, with nothing imported, so the website's browser bundle can use it
  * (as `@repo/jwt/src/roles`) without pulling in the token signing code.
  */
-export const STAFF_ROLES = ['developer', 'moderator'] as const
+export const STAFF_ROLES = ['admin', 'developer', 'moderator'] as const
 
 export type StaffRole = (typeof STAFF_ROLES)[number]
 

@@ -39,6 +39,14 @@ export const MAX_EVENT_NAME_LENGTH = 64
 export const MAX_EVENT_DESCRIPTION_LENGTH = 512
 
 /**
+ * Room offer limits (`econ`: `POST /econ/roomOffer/room/{roomId}`), counted in characters
+ * (code points), like the club name. An offer's name is a shop-tile title; its description is
+ * the line under it.
+ */
+export const MAX_ROOM_OFFER_NAME_LENGTH = 40
+export const MAX_ROOM_OFFER_DESCRIPTION_LENGTH = 180
+
+/**
  * The longest a player event may run — a day, inclusive, so a full 24-hour event is
  * allowed and anything past it is refused. An event is a scheduled get-together in one
  * room, not a season: a window of weeks would sit in the browse feed's "upcoming" and
@@ -144,13 +152,14 @@ export function displayNameRejection(value: string): string | null {
 }
 
 /**
- * Letters, digits and underscores — `NAME_PATTERN` plus the one separator a room name is
- * allowed. A room name is a label other players read in a browse tile rather than
- * something typed into a sign-in box, and the underscore is how players write the space
- * the rule still refuses (`Laser_Tag`). It carries none of the homoglyph or
- * right-to-left risk that widening to arbitrary Unicode would.
+ * Letters, digits, dashes, underscores and commas — `NAME_PATTERN` plus the separators a
+ * room name is allowed. A room name is a label other players read in a browse tile rather
+ * than something typed into a sign-in box, and the dash and underscore are how players
+ * write the space the rule still refuses (`Laser_Tag`, `Laser-Tag`). It carries none of
+ * the homoglyph or right-to-left risk that widening to arbitrary Unicode would. The dash
+ * stays last in the class so it reads as a literal rather than a range.
  */
-const ROOM_NAME_PATTERN = /^[A-Za-z0-9_]+$/
+const ROOM_NAME_PATTERN = /^[A-Za-z0-9_,-]+$/
 
 /**
  * Why a player-supplied room or subroom name is unacceptable, or `null` when it's fine.
@@ -164,7 +173,7 @@ export function roomNameRejection(value: string, label: string): string | null {
 		return `Your ${label} can be at most ${MAX_ROOM_NAME_LENGTH} characters.`
 	}
 	if (!ROOM_NAME_PATTERN.test(value)) {
-		return `Your ${label} can only contain letters, numbers and underscores.`
+		return `Your ${label} can only contain letters, numbers, dashes, underscores and commas.`
 	}
 	return null
 }

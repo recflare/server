@@ -18,15 +18,45 @@
  */
 
 import { escapeLike, prefixUpperBound } from './accounts-db'
-import { chunkForBinds, MAX_BOUND_PARAMS } from './d1-binds'
+import { chunkForBinds } from './d1-binds'
 import { Accessibility, Role } from './enums'
+import { getShowcasedRoomIds } from './lists-db'
 import { readPlayerSettings } from './player-settings-kv'
 import { countPlayersByRoom } from './presence-db'
+import { activeBoostsSql, ROOM_BOOST_SCHEMA_DDL } from './room-boosts-db'
 import { resyncInstanceCapacity } from './room-instance-db'
 import { isStudioBundleFilename } from './studio-unity-assets'
-import { bakedUnityAssets, listUnityAssetBuilds } from './unity-assets-db'
+import { bakedUnityAssets, listUnityAssetBuildsCached } from './unity-assets-db'
 
 import type { UnityAssetBuild } from './unity-assets-db'
+
+/**
+ * The ranking stub as a SQL expression — see {@link RANK_COLUMNS}. Also the key of
+ * `idx_room_rank`, which is only used if the query's expression matches the index's, so this
+ * is the ONE definition of both; `migrations/0039_room_rank_index.sql` spells it out and
+ * must stay identical.
+ */
+const RANK_STUB = `json_object(${[
+	'RoomId',
+	'IsDorm',
+	'Accessibility',
+	'ExcludeFromLists',
+	'CreatorAccountId',
+	'CreatedAt',
+	'IsRRO',
+	'Stats',
+]
+	.map((key) => `'${key}', data -> '$.${key}'`)
+	.join(', ')})`
+
+/**
+ * A save's `CreatedAt` as a SQL expression. Also the key of `idx_subroom_save_created`, which
+ * is only read in place of the blob if the query's expression matches the index's, so this is
+ * the ONE definition of both; `migrations/0041_published_at_covering_indexes.sql` spells it
+ * out and must stay identical. A query may qualify the column (`sv.data`): SQLite matches
+ * the column, not the spelling.
+ */
+const saveCreatedAt = (data = 'data'): string => `json_extract(${data}, '$.CreatedAt')`
 
 /** Schema DDL (mirror of the head migration schema, sans the seed INSERT). */
 export const ROOM_SCHEMA_DDL: string[] = [
@@ -74,6 +104,13 @@ export const ROOM_SCHEMA_DDL: string[] = [
 	// feeds all order by it eventually; the WHERE clause is the point, not the key.
 	`CREATE INDEX IF NOT EXISTS idx_room_public ON room (room_id)
 	 WHERE is_dorm IS NOT 1 AND accessibility = 1`,
+	// The listable rooms' ranking stubs (migrations/0039_room_rank_index.sql): {@link RANK_STUB}
+	// and the counters, PARTIAL over exactly {@link LISTABLE_WHERE}. An index on the
+	// expression stores its value, so the feeds' scan ({@link LISTABLE_STUB_SCAN}) reads the
+	// stub from here and never opens a blob — 20 ms to 0.65 ms on a 5k-room benchmark. No
+	// trigger or app-side sync: SQLite keeps it current on every write to `data`.
+	`CREATE INDEX IF NOT EXISTS idx_room_rank ON room (room_id, ${RANK_STUB}, visits, cheers, favorites)
+	 WHERE is_dorm IS NOT 1 AND accessibility = 1 AND exclude_from_lists IS NOT 1`,
 	// The searchable rooms by lowercased name (migrations/0032_room_search_name.sql) — what
 	// {@link searchRoomsByName} seeks. PARTIAL over exactly {@link SEARCHABLE_WHERE}, so the
 	// walk never steps over a dorm or a private room: the rows it reads are the rows it
@@ -103,6 +140,9 @@ export const ROOM_SCHEMA_DDL: string[] = [
 		PRIMARY KEY (room_id, tag)
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_room_tag_tag ON room_tag (tag)`,
+	// Covers the per-room tag read behind every hydrated room ({@link tagsByRoom}), so it
+	// never opens a table row (migrations/0040_room_tag_covering_index.sql).
+	`CREATE INDEX IF NOT EXISTS idx_room_tag_room ON room_tag (room_id, tag, type, is_primary_genre)`,
 	// A room's `Roles`, one row per entry (migrations/0029_room_role.sql, rebuilt with the
 	// whole entry by 0030_room_role_entry.sql). Unlike `room_tag` this is a DERIVED copy: the
 	// blob keeps `Roles` and stays authoritative, and every write that changes them batches
@@ -200,6 +240,9 @@ export const ROOM_SCHEMA_DDL: string[] = [
 		data TEXT NOT NULL,
 		PRIMARY KEY (room_id, player_id)
 	)`,
+	// Room boosts (room-boosts-db.ts): every room read joins in the active count, so the table
+	// belongs with the room schema wherever that is built.
+	...ROOM_BOOST_SCHEMA_DDL,
 ]
 
 /**
@@ -220,6 +263,10 @@ export const SUBROOM_SCHEMA_DDL: string[] = [
 		staged_save_id INTEGER
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_subroom_room ON subroom (room_id)`,
+	// A room's subrooms WITH their published-save pointer
+	// (migrations/0041_published_at_covering_indexes.sql), so {@link lastPublishedAtByRoom}
+	// reads `current_save_id` from the index instead of opening every subroom row.
+	`CREATE INDEX IF NOT EXISTS idx_subroom_published ON subroom (room_id, current_save_id)`,
 	// Room saves (migrations/0008_subroom_saves.sql). A save is its own entity with a
 	// globally-unique, autoincrementing `SubRoomDataSaveId` — the same reason subrooms got
 	// their own table in 0007. It HAS to be global because a subroom points at saves by
@@ -240,6 +287,11 @@ export const SUBROOM_SCHEMA_DDL: string[] = [
 		data TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_subroom_save_sub ON subroom_save (sub_room_id)`,
+	// Each save's `CreatedAt` by id (same migration): the other half of that read. An index
+	// on an expression stores its value, so the timestamp comes from here and the save blob
+	// is never opened — the arrangement `idx_room_rank` uses for the ranking stub.
+	`CREATE INDEX IF NOT EXISTS idx_subroom_save_created
+	 ON subroom_save (sub_room_data_save_id, ${saveCreatedAt()})`,
 	// Per-subroom permission overrides (migrations/0009_subroom_permissions.sql). The room
 	// owner's permission table for one subroom, keyed by (permission, role) — that pair is
 	// what the client's PUT addresses, and re-sending it overwrites the stored row rather
@@ -432,6 +484,91 @@ export async function getRoomCoOwnerIds(db: D1Database, roomId: number): Promise
 		if (role.AccountId > 0 && MANAGE_ROLES.has(role.Role)) ids.add(role.AccountId)
 	}
 	return [...ids].sort((a, b) => a - b)
+}
+
+/**
+ * How a room splits what it earns between accounts — the client's
+ * `RoomEarningsDistributionDTO` minus its `RoomId`, which the serving route adds.
+ * `EarningsDistributionMapping` is account id → percentage share.
+ */
+export interface RoomEarningsDistribution {
+	EarningsDistributionMapping: Record<string, number>
+	EarningsDistributionMethod: number
+	ShouldDistributeToRoomBalance: boolean
+	RoomBalanceTokenLimit: number
+}
+
+/**
+ * Read a room's earnings distribution off its blob (`earningsDistribution`). A room that has
+ * never had one set reads as the empty distribution the live server answers for such a room:
+ * no mapping, method 0, nothing routed to the room balance. Every key is always present.
+ */
+export function roomEarningsDistribution(room: Room): RoomEarningsDistribution {
+	const stored =
+		room.earningsDistribution !== null && typeof room.earningsDistribution === 'object'
+			? (room.earningsDistribution as Partial<RoomEarningsDistribution>)
+			: {}
+	const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+	const mapping: Record<string, number> = {}
+	const raw = stored.EarningsDistributionMapping
+	if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+		for (const [accountId, share] of Object.entries(raw)) {
+			if (typeof share === 'number' && Number.isFinite(share)) mapping[accountId] = share
+		}
+	}
+	return {
+		EarningsDistributionMapping: mapping,
+		EarningsDistributionMethod: num(stored.EarningsDistributionMethod),
+		ShouldDistributeToRoomBalance: stored.ShouldDistributeToRoomBalance === true,
+		RoomBalanceTokenLimit: num(stored.RoomBalanceTokenLimit),
+	}
+}
+
+/**
+ * A room's earnings distribution, with this account's standing on the room — one blob read
+ * for both, like {@link canManageRoomById}, for the `econ` routes: a manager (creator or
+ * co-owner) may READ it, only the owner ({@link isRoomOwner}) may SET it. Null when there is
+ * no such room.
+ */
+export async function getRoomEarningsDistribution(
+	db: D1Database,
+	roomId: number,
+	accountId: number
+): Promise<{
+	canManage: boolean
+	isOwner: boolean
+	distribution: RoomEarningsDistribution
+} | null> {
+	const room = parseOne(
+		await db
+			.prepare(`SELECT ${ROOM_COLUMNS} FROM room WHERE room_id = ?1`)
+			.bind(roomId)
+			.first<RoomRow>()
+	)
+	if (!room) return null
+	return {
+		canManage: canManageRoom(room, accountId),
+		isOwner: isRoomOwner(room, accountId),
+		distribution: roomEarningsDistribution(room),
+	}
+}
+
+/**
+ * Set a room's earnings distribution in place, as `earningsDistribution` on the blob (the
+ * caller validates it and checks ownership first). A targeted `json_set`, so it cannot clobber
+ * a concurrent edit to the rest of the room.
+ */
+export async function setRoomEarningsDistribution(
+	db: D1Database,
+	roomId: number,
+	distribution: RoomEarningsDistribution
+): Promise<void> {
+	await db
+		.prepare(
+			"UPDATE room SET data = json_set(data, '$.earningsDistribution', json(?2)) WHERE room_id = ?1"
+		)
+		.bind(roomId, JSON.stringify(distribution))
+		.run()
 }
 
 /**
@@ -1097,6 +1234,29 @@ export async function setRoomName(db: D1Database, roomId: number, name: string):
 		.run()
 }
 
+/**
+ * Follow a username change on the account's dorms: every dorm it created that still carries an
+ * owner-prefixed name (`@<username>'s Dorm`, the name {@link getOrCreateDormRoom} gives it) is
+ * renamed after the new username. A custom dorm the player named stays as named: room names
+ * can't start with `@` (see validation.ts), so only the server's own names match. Without this
+ * the dorm kept the name it was provisioned under forever, sign-up's generated one included.
+ * Answers how many dorms were renamed.
+ */
+export async function renameAutoNamedDorms(
+	db: D1Database,
+	accountId: number,
+	username: string
+): Promise<number> {
+	const { meta } = await db
+		.prepare(
+			`UPDATE room SET data = json_set(data, '$.Name', ?2)
+			 WHERE creator_account_id = ?1 AND is_dorm = 1 AND name_lower LIKE '@%''s dorm'`
+		)
+		.bind(accountId, `@${username}'s Dorm`)
+		.run()
+	return meta.changes
+}
+
 /** Set a room's ImageName in place (the caller is responsible for the owner check). */
 export async function setRoomImage(
 	db: D1Database,
@@ -1250,7 +1410,8 @@ export async function setRoomRole(
  *    {@link transferRoomOwnership} and nowhere else. Without this a co-owner could remove the
  *    creator's entry, and on an older room whose creator has no entry at all they could not —
  *    so the check is on `CreatorAccountId` as well as on the tier.
- *  - A CO-OWNER entry, unless the caller is the room's owner. Co-owners are peers: letting one
+ *  - A CO-OWNER entry, unless the caller is the room's owner or that co-owner themselves,
+ *    stepping down. Co-owners are peers: letting one
  *    remove another means whichever of them asks first wins, and the room's owner is the only
  *    person who is not a peer of theirs. A co-owner may still revoke the helper tiers.
  *
@@ -1282,7 +1443,13 @@ export async function removeRoomRole(
 
 	const entry = roles[index]
 	if (entry.Role === Role.Creator) return null
-	if (entry.Role === Role.CoOwner && !isRoomOwner(room, removedByAccountId)) return null
+	if (
+		entry.Role === Role.CoOwner &&
+		targetAccountId !== removedByAccountId &&
+		!isRoomOwner(room, removedByAccountId)
+	) {
+		return null
+	}
 
 	roles.splice(index, 1)
 	const updated: Room = { ...room, Roles: roles }
@@ -1612,6 +1779,12 @@ export function findSubRoom(room: Room, subRoomId: number): SubRoom | undefined 
 
 /** Fields from the client's room-save POST body. */
 export interface SaveSubRoomDataInput {
+	/**
+	 * Who a subroom that has no creator yet is filed under. Defaults to the saver; staff
+	 * saving into a room they don't manage pass the room's creator, so the save doesn't
+	 * make them the subroom's creator.
+	 */
+	subRoomCreatorId?: number
 	/** Uploaded blob key for this subroom's scene data (becomes `CurrentSave.DataBlob`). */
 	subRoomDataFilename?: string
 	/** `SubRoomData.Hash` — echoed back as the save response's `dataBlobHash`. */
@@ -1637,6 +1810,8 @@ export interface SaveSubRoomDataInput {
 	inventionUsage?: string
 	/** Optional baked-asset id; emitted on the save only when present. */
 	unityAssetId?: string
+	/** Studio assets used by spawned inventions, independent of the room's own build. */
+	referencedUnityAssetIds?: string[]
 	/** Uploaded JSON authoring manifest, distinct from a playable baked bundle. */
 	unitySource?: { Filename: string; Hash: string | null }
 	/**
@@ -1924,8 +2099,8 @@ export async function saveSubRoomData(
 	if (!sub) return null
 
 	// Populate the subroom's creator on first save — it starts null, and the
-	// client NREs on a null CreatorAccountId. Only the owner reaches this path.
-	if (sub.CreatorAccountId == null) sub.CreatorAccountId = accountId
+	// client NREs on a null CreatorAccountId.
+	if (sub.CreatorAccountId == null) sub.CreatorAccountId = input.subRoomCreatorId ?? accountId
 
 	// Append a new save row. The blob the loader downloads lives on the save — a subroom
 	// whose current_save_id resolves to nothing loads nothing — so this never touches the
@@ -1964,8 +2139,11 @@ export async function saveSubRoomData(
 		// reference's `roomDesc ?? ""`).
 		description: input.description ?? '',
 		createdAt: new Date().toISOString(),
-		unityAssetId: input.unityAssetId,
+		unityAssetId: input.unitySource
+			? (input.unityAssetId ?? crypto.randomUUID())
+			: input.unityAssetId,
 	})
+	saveData.ReferencedUnityAssetIds = input.referencedUnityAssetIds ?? []
 	// A live client save changes the scene data while reusing the baked Studio
 	// asset. Its export manifest belongs to that asset and is needed again on the
 	// save's immediate reload (prefabs/materials live in separate bundles).
@@ -1978,6 +2156,16 @@ export async function saveSubRoomData(
 		previous.ServerData != null
 	) {
 		saveData.ServerData = previous.ServerData
+	}
+	if (
+		!input.unitySource &&
+		input.unityAssetId &&
+		typeof previous?.UnityAssetId === 'string' &&
+		input.unityAssetId.toLowerCase() === previous.UnityAssetId.toLowerCase() &&
+		previous.StudioSourceAsset
+	) {
+		// The editable source belongs to the reused asset, just like its baked bundles.
+		saveData.StudioSourceAsset = previous.StudioSourceAsset
 	}
 	if (input.unitySource) {
 		saveData.StudioSourceAsset = input.unitySource
@@ -2084,6 +2272,39 @@ export async function publishSubRoomSave(
 	const room = await getRoomById(db, roomId)
 	if (!room) return { ok: false, reason: 'not_found' }
 	return { ok: true, room }
+}
+
+/**
+ * Complete the self-hosted Studio save review. There is no external automated
+ * moderation service here. Only unreviewed/pending saves are approved; a staff
+ * decision or escalation must survive retries. This never publishes a staged save.
+ */
+export async function requestSubRoomSaveModeration(
+	db: D1Database,
+	roomId: number,
+	subRoomId: number,
+	saveId: number
+): Promise<Room | null> {
+	if (!(await getSubRoom(db, roomId, subRoomId))) return null
+	if (!(await getSubRoomSaveById(db, subRoomId, saveId))) return null
+	await db.batch([
+		db
+			.prepare(
+				`UPDATE subroom_save SET data = json_set(data, '$.ModerationState', 2)
+				 WHERE sub_room_id = ?1 AND sub_room_data_save_id = ?2
+				 AND COALESCE(json_extract(data, '$.ModerationState'), 0) IN (0, 1)`
+			)
+			.bind(subRoomId, saveId),
+		db
+			.prepare(
+				`UPDATE subroom SET data = json_set(data, '$.LastModeratedSaveModerationState',
+				 (SELECT json_extract(data, '$.ModerationState') FROM subroom_save
+				  WHERE sub_room_id = ?1 AND sub_room_data_save_id = ?2))
+				 WHERE room_id = ?3 AND sub_room_id = ?1`
+			)
+			.bind(subRoomId, saveId, roomId),
+	])
+	return getRoomById(db, roomId)
 }
 
 /** Fields from the client's subroom `modify` form (each applied only when supplied). */
@@ -2282,18 +2503,21 @@ interface RoomRow {
 	visits: number
 	cheers: number
 	favorites: number
+	/** Active boost units; absent on the ranking stubs ({@link RANK_COLUMNS}). */
+	boosts?: number
 }
 
 /**
  * The columns every room read selects. `visits`, `cheers` and `favorites` are
  * authoritative for the room's `Stats.VisitCount`/`CheerCount`/`FavoriteCount` (the blob
  * keeps them at 0 — see {@link storedStats}), so they have to come back with the blob on
- * every read; a join aliases them (`r.data AS data`), see {@link COUNTER_COLUMNS}.
+ * every read; a join aliases them (`r.data AS data`), see {@link COUNTER_COLUMNS}. `boosts`
+ * is the room's active boost units (`room_boost`), served as `BoostCount`.
  */
-const ROOM_COLUMNS = 'data, visits, cheers, favorites'
+const ROOM_COLUMNS = `data, visits, cheers, favorites, ${activeBoostsSql('room')} AS boosts`
 
 /** The counter columns of {@link ROOM_COLUMNS} as a join selects them, aliased to the row's names. */
-const COUNTER_COLUMNS = 'r.visits AS visits, r.cheers AS cheers, r.favorites AS favorites'
+const COUNTER_COLUMNS = `r.visits AS visits, r.cheers AS cheers, r.favorites AS favorites, ${activeBoostsSql('r')} AS boosts`
 
 /**
  * The rooms a public feed may consider, as a SQL predicate: public, not a dorm, and not
@@ -2347,18 +2571,16 @@ const SEARCHABLE_WHERE = `${PUBLIC_WHERE} AND exclude_from_search IS NOT 1`
  * the same as absent. A feed that starts reading a new field off the room has to add it
  * here, or it reads null.
  */
-const RANK_COLUMNS = `json_object(${[
-	'RoomId',
-	'IsDorm',
-	'Accessibility',
-	'ExcludeFromLists',
-	'CreatorAccountId',
-	'CreatedAt',
-	'IsRRO',
-	'Stats',
-]
-	.map((key) => `'${key}', data -> '$.${key}'`)
-	.join(', ')}) AS data, visits, cheers, favorites`
+const RANK_COLUMNS = `${RANK_STUB} AS data, visits, cheers, favorites`
+
+/**
+ * The listable-room stub scan every scan-then-rank feed runs. `INDEXED BY idx_room_rank` is
+ * load-bearing: that index stores {@link RANK_STUB} and the counters, and SQLite reads an
+ * indexed expression's value out of the index instead of computing it — so the scan never
+ * touches the blobs (~20 KB each, on overflow pages), which were the whole cost of it. The
+ * planner can't see that saving and picks the narrower `idx_room_public` if left alone.
+ */
+const LISTABLE_STUB_SCAN = `SELECT ${RANK_COLUMNS} FROM room INDEXED BY idx_room_rank WHERE ${LISTABLE_WHERE}`
 
 /**
  * The full rooms behind a page of {@link RANK_COLUMNS} stubs, in the stubs' order, parsed
@@ -2382,8 +2604,8 @@ async function loadRankedPage(db: D1Database, stubs: Room[]): Promise<Room[]> {
  * key is PRESENT rather than absent — the seed blobs and every room written since predate
  * them, so they can't come from the data:
  *
- * - `BoostCount` — how many boosts the room is carrying. No boost feature exists here, so
- *   it is 0 for every room.
+ * - `BoostCount` — the room's active boost units. Every room read selects them
+ *   ({@link ROOM_COLUMNS}); this only covers a room built in code rather than read.
  * - `CurrentSnapshotId` — the room's published snapshot. Nothing takes snapshots, so it is
  *   null, which is also what the reference serves for a room that has none.
  * - `CCU` — concurrent users. No live-population counter exists here, so it is null, which
@@ -2412,6 +2634,7 @@ const parseRow = (row: RoomRow): Room => {
 		CheerCount: row.cheers ?? 0,
 		FavoriteCount: row.favorites ?? 0,
 	}
+	if (row.boosts !== undefined) room.BoostCount = row.boosts
 	attachRoomDtoDefaults(room)
 	return room
 }
@@ -2581,9 +2804,19 @@ export async function attachStudioUnityAssets(
 		}
 		return [...ids]
 	}
-	const ids = [...new Set(saves.flatMap(assetIds))]
+	const referencedIds = (save: SubRoomDataSave): string[] =>
+		Array.isArray(save.ReferencedUnityAssetIds)
+			? [
+					...new Set(
+						save.ReferencedUnityAssetIds.filter((id): id is string => typeof id === 'string').map(
+							(id) => id.toLowerCase()
+						)
+					),
+				]
+			: []
+	const ids = [...new Set(saves.flatMap((save) => [...assetIds(save), ...referencedIds(save)]))]
 	if (ids.length === 0) return
-	const builds = (await listUnityAssetBuilds(db, ids)).filter((build) =>
+	const builds = (await listUnityAssetBuildsCached(db, ids)).filter((build) =>
 		isStudioBundleFilename(build.Filename)
 	)
 	// Rows come back with the id lowercased; a save may spell its GUID either way.
@@ -2594,6 +2827,10 @@ export async function attachStudioUnityAssets(
 		byAsset.set(build.UnityAssetId, list)
 	}
 	for (const save of saves) {
+		if (referencedIds(save).length > 0)
+			save.ReferencedUnityAssets = bakedUnityAssets(
+				referencedIds(save).flatMap((assetId) => byAsset.get(assetId) ?? [])
+			)
 		const id = save.UnityAssetId
 		if (typeof id !== 'string') continue
 		const baked = bakedUnityAssets(assetIds(save).flatMap((assetId) => byAsset.get(assetId) ?? []))
@@ -2635,7 +2872,7 @@ function toRoomTag(row: RoomTagRow): RoomTag {
 	return tag
 }
 
-/** Group tag rows by RoomId, preserving the order they arrived in (alphabetical by tag). */
+/** Group tag rows by RoomId, preserving the order they arrived in (alphabetical by tag within a room). */
 function groupTags(rows: RoomTagRow[]): Map<number, RoomTag[]> {
 	const byRoom = new Map<number, RoomTag[]>()
 	for (const row of rows) {
@@ -2652,37 +2889,26 @@ function groupTags(rows: RoomTagRow[]): Map<number, RoomTag[]> {
  * empty `IN ()` isn't valid SQL, and "no rooms asked about" must not come to mean "all of
  * them".
  *
- * Two shapes, because the callers are two different questions. A page slice fits D1's
- * 100-parameter cap and is fetched by id. Attaching tags to EVERY room does not fit — and
- * chunking it would mean ceil(n/100) round trips to answer what one unfiltered read
- * answers, on a table of three small columns. So past the cap this reads the whole table
- * and narrows in memory.
+ * The ids go in as ONE JSON array (`json_each`), so the list can be any length without
+ * meeting D1's 100-parameter cap, and every lookup is a seek on the `(room_id, tag)` key:
+ * the rows read are the rows returned. Past the cap this used to read the WHOLE table and
+ * narrow in memory, so any caller with more than a hundred rooms pulled every tag on the
+ * server to keep a handful — the query's row count tracked the table, not the request.
  *
- * This is what the D1 error "variable number must be between ?1 and ?100" was: the hot feed
- * attaches tags to every room, so the bound list grew with the database and the query blew
- * up the moment a server had more than a hundred rooms.
- *
- * Tags come back alphabetical, so a room's array is stable between reads.
+ * Tags come back alphabetical WITHIN each room, so a room's array is stable between reads.
+ * The order is `room_id, tag` — the index's own — rather than `tag` alone, which made SQLite
+ * sort every row in a temp b-tree to interleave rooms the grouping then pulls apart again.
  */
 async function tagsByRoom(db: D1Database, roomIds: number[]): Promise<Map<number, RoomTag[]>> {
 	const ids = [...new Set(roomIds)]
 	if (ids.length === 0) return new Map()
 
-	if (ids.length > MAX_BOUND_PARAMS) {
-		const { results } = await db
-			.prepare('SELECT room_id, tag, type, is_primary_genre FROM room_tag ORDER BY tag')
-			.all<RoomTagRow>()
-		const wanted = new Set(ids)
-		return groupTags(results.filter((row) => wanted.has(row.room_id)))
-	}
-
-	const placeholders = ids.map((_, i) => `?${i + 1}`).join(',')
 	const { results } = await db
 		.prepare(
 			`SELECT room_id, tag, type, is_primary_genre FROM room_tag
-			 WHERE room_id IN (${placeholders}) ORDER BY tag`
+			 WHERE room_id IN (SELECT value FROM json_each(?1)) ORDER BY room_id, tag`
 		)
-		.bind(...ids)
+		.bind(JSON.stringify(ids))
 		.all<RoomTagRow>()
 	return groupTags(results)
 }
@@ -2704,19 +2930,6 @@ async function roomIdsWithTag(db: D1Database, tag: string): Promise<Set<number>>
 async function attachTags(db: D1Database, rooms: Room[]): Promise<void> {
 	const byRoom = await tagsByRoom(db, [...new Set(rooms.map(roomIdOf))])
 	for (const room of rooms) room.Tags = byRoom.get(roomIdOf(room)) ?? []
-}
-
-/**
- * Parse room rows AND attach their tags — the read every scan-then-rank feed starts from.
- *
- * Those feeds filter and sort BEFORE they hydrate (ranking a room doesn't need its
- * subrooms), but several of them rank ON tags, so the tags have to be present earlier than
- * {@link hydrateRooms} would put them. One extra query for the whole batch.
- */
-async function parseAllWithTags(db: D1Database, rows: RoomRow[]): Promise<Room[]> {
-	const rooms = parseAll(rows)
-	await attachTags(db, rooms)
-	return rooms
 }
 
 /**
@@ -2763,7 +2976,8 @@ export async function setRoomTags(db: D1Database, roomId: number, tags: RoomTag[
 function roomsByTagsQuery(
 	tagSets: string[][],
 	where = '',
-	columns = ROOM_COLUMNS
+	columns = ROOM_COLUMNS,
+	derivedOnly: ReadonlySet<string> = new Set()
 ): { sql: string; binds: string[] } {
 	// `where` is the caller's row filter ({@link LISTABLE_WHERE} or {@link SEARCHABLE_WHERE}) —
 	// unqualified, which is unambiguous under either shape below. It matters most when
@@ -2773,15 +2987,25 @@ function roomsByTagsQuery(
 
 	const binds: string[] = []
 	const joins = tagSets.map((tags, i) => {
-		const placeholders = tags.map((_, j) => `?${binds.length + j + 1}`).join(', ')
+		// A tag in `derivedOnly` matches only its server-derived row (Type 2), not a user tag
+		// of the same name.
+		const matches = tags
+			.map((tag, j) => {
+				const n = `?${binds.length + j + 1}`
+				return derivedOnly.has(tag)
+					? `(tag = ${n} AND type = ${RoomTagType.derived})`
+					: `tag = ${n}`
+			})
+			.join(' OR ')
 		binds.push(...tags)
-		return `JOIN (SELECT DISTINCT room_id FROM room_tag WHERE tag IN (${placeholders})) f${i}
-		         ON f${i}.room_id = r.room_id`
+		return `JOIN (SELECT DISTINCT room_id FROM room_tag WHERE ${matches}) f${i}
+		         ON f${i}.room_id = room.room_id`
 	})
 	// `data` and the counters — in {@link ROOM_COLUMNS} or the ranking stub
 	// {@link RANK_COLUMNS} — are unqualified but unambiguous: the joined subqueries expose
-	// only `room_id`.
-	return { sql: `SELECT ${columns} FROM room r ${joins.join(' ')}${filter}`, binds }
+	// only `room_id`. The table keeps its own name (no alias): ROOM_COLUMNS' boost count
+	// correlates on `room.room_id`.
+	return { sql: `SELECT ${columns} FROM room ${joins.join(' ')}${filter}`, binds }
 }
 
 /** Parse subroom rows and resolve their `CurrentSave` in one batched query. */
@@ -2886,9 +3110,8 @@ async function hydrateRoom(db: D1Database, room: Room | null): Promise<Room | nu
  * Hydrate many rooms' `SubRooms` and `Tags` (one batched query each). `Stats` needs no
  * hydration: its counters came off the row with the blob ({@link parseRow}).
  *
- * `Tags` is re-attached even for the feeds that already did so before ranking
- * ({@link parseAllWithTags}) — it is one query for the page slice and it guarantees the key
- * is present on every room this module hands out, whichever path produced it.
+ * `Tags` is attached here whichever path produced the rooms — it is one query for the page
+ * slice and it guarantees the key is present on every room this module hands out.
  */
 async function hydrateRooms(db: D1Database, rooms: Room[]): Promise<Room[]> {
 	for (const room of rooms) {
@@ -3041,16 +3264,16 @@ export async function getSubRoomSaveById(
  * STRING, not a boolean — usually `"True"`/`"False"`, but a permission whose UI isn't a
  * True/False picker carries something else, so it is stored and served verbatim. `Role`
  * is the tier the entry applies to (0 = everyone, 30 = co-owner, …). `Permission` + `Role`
- * identify an entry: the client PUTs the pair it wants changed, and the same pair
- * overwrites the matching default in the photon access token's table.
+ * identify an entry: the client PUTs the pair it wants changed. Each pair replaces
+ * only that role's own default; overrides never supply values for other roles.
  *
  * `Override` is the row's own existence, not data: the client's UI is a checkbox ("is
  * this permission overridden in this subroom?") plus a True/False picker for the value.
  * Unchecking it means "fall back to the default", so an entry arriving with
  * `Override: false` DELETES the stored row rather than storing anything. Every stored
  * entry is therefore an override and reads back `Override: true` at its own role; the
- * `false` rows in a manager's token table are defaults the `rooms` worker fills in around
- * them, never stored.
+ * token table resolves role defaults with `Override: true` as well, to stop native
+ * cross-role inheritance. Those resolved defaults are not persisted as overrides.
  */
 export interface RoomPermission {
 	Permission: string
@@ -3095,6 +3318,88 @@ export async function getSubRoomPermissions(
 		.bind(subRoomId)
 		.all<RoomPermissionRow>()
 	return results.map(toRoomPermission)
+}
+
+/**
+ * Account ids granted the maker pen in every room, whatever their role — the reference
+ * server's hardcoded moderator/dev accounts.
+ */
+export const MAKER_PEN_ACCOUNT_IDS: ReadonlySet<number> = new Set([1, 2, 3])
+
+/** Where a player is standing, as their presence row records it. */
+export interface PlayerRoomPosition {
+	accountId: number
+	roomId: number
+	/** Absent for an instance that predates subroom tracking: no override can apply. */
+	subRoomId?: number | null
+}
+
+/** What the room a player is standing in means for them — see {@link getPlayerRoomFlags}. */
+export interface PlayerRoomFlags {
+	/** The room's owner switched anticheat on (`hasAnticheat` on the room blob). */
+	hasAntiCheat: boolean
+	/** The player holds `CAN_USE_MAKER_PEN` in the subroom they are standing in. */
+	hasMakerPen: boolean
+}
+
+/**
+ * The anticheat flag of the room each player is in and whether they hold the maker pen
+ * there, keyed by account id, in ONE query however many players are asked for (`match`'s
+ * batch `/player` lookup). A player whose room no longer exists is left out.
+ *
+ * The maker pen is resolved the way `rooms`' photon access token resolves
+ * `CAN_USE_MAKER_PEN` — keep the two in step: the player's role is Creator for the room's
+ * creator, else the tier `room_role` holds for them, else None; the value is the override
+ * stored on the subroom at exactly that role, and with none stored only a manager (co-owner
+ * and up) has it. {@link MAKER_PEN_ACCOUNT_IDS} always do.
+ */
+export async function getPlayerRoomFlags(
+	db: D1Database,
+	positions: PlayerRoomPosition[]
+): Promise<Map<number, PlayerRoomFlags>> {
+	const flags = new Map<number, PlayerRoomFlags>()
+	if (positions.length === 0) return flags
+	// The positions ride as one JSON array rather than binds per player, so no lookup can
+	// hit D1's bound-parameter cap.
+	const { results } = await db
+		.prepare(
+			`WITH position AS (
+			   SELECT json_extract(value, '$[0]') AS account_id,
+			          json_extract(value, '$[1]') AS room_id,
+			          json_extract(value, '$[2]') AS sub_room_id
+			   FROM json_each(?1)
+			 ), standing AS (
+			   SELECT p.account_id, p.sub_room_id,
+			          json_extract(r.data, '$.hasAnticheat') AS anticheat,
+			          CASE WHEN r.creator_account_id = p.account_id THEN ?2
+			               ELSE COALESCE(rr.role, ?3) END AS role
+			   FROM position p
+			   JOIN room r ON r.room_id = p.room_id
+			   LEFT JOIN room_role rr ON rr.room_id = p.room_id AND rr.account_id = p.account_id
+			 )
+			 SELECT s.account_id, s.anticheat, s.role, sp.value AS maker_pen
+			 FROM standing s
+			 LEFT JOIN subroom_permission sp
+			   ON sp.sub_room_id = s.sub_room_id AND sp.role = s.role
+			  AND sp.permission = 'CAN_USE_MAKER_PEN'`
+		)
+		.bind(
+			JSON.stringify(positions.map((p) => [p.accountId, p.roomId, p.subRoomId ?? null])),
+			Role.Creator,
+			Role.None
+		)
+		.all<{ account_id: number; anticheat: number | null; role: number; maker_pen: string | null }>()
+	for (const row of results) {
+		flags.set(row.account_id, {
+			hasAntiCheat: row.anticheat === 1,
+			hasMakerPen:
+				MAKER_PEN_ACCOUNT_IDS.has(row.account_id) ||
+				(row.maker_pen === null
+					? row.role >= Role.CoOwner
+					: row.maker_pen.toLowerCase() === 'true'),
+		})
+	}
+	return flags
 }
 
 /**
@@ -3402,6 +3707,23 @@ export async function getPublicRoomsByCreator(db: D1Database, accountId: number)
 }
 
 /**
+ * A player's showcased rooms (`GET /showcase/:playerId`), in the order they picked them.
+ * Picked rooms are checked when they're SET (www's account page), but a room can stop being
+ * public afterwards, so the read narrows to {@link isListable} as every public profile list
+ * does — otherwise making a showcased room private would leave it on the profile. Only rooms
+ * the player CREATED are served (the write refuses others too; this keeps the rule in one
+ * read even if a row was written some other way). A room deleted since is simply absent.
+ */
+export async function getShowcasedRooms(db: D1Database, accountId: number): Promise<Room[]> {
+	const ids = await getShowcasedRoomIds(db, accountId)
+	const byId = new Map((await getRoomsByIds(db, ids)).map((r) => [roomIdOf(r), r] as const))
+	return ids.flatMap((id) => {
+		const room = byId.get(id)
+		return room && room.CreatorAccountId === accountId && isListable(room) ? [room] : []
+	})
+}
+
+/**
  * Rooms the player has favorited (interaction.favorited = 1), most recently
  * interacted first. Joins the `interaction` table to `rooms`, so a favorited room
  * no longer in D1 is simply absent. Paginated via skip/take; returns a bare array
@@ -3432,8 +3754,11 @@ export async function getFavoritedRooms(
  * visited room no longer in D1 is simply absent. Paginated via skip/take; returns
  * a bare array of rooms (the client's room-source loaders expect a plain list).
  *
- * This is the player's OWN history, so nothing is filtered on accessibility: their
- * unpublished builds and the private rooms they were invited into are theirs to see.
+ * This is the player's OWN history, the "Continue Playing" row: every PUBLIC room they
+ * have been in, plus the non-public ones they own or co-own ({@link canManageRoom}). A room
+ * that is unpublished drops off for everyone else, and comes back if it is published again —
+ * the visit is kept, only the read is filtered. A public room that opted out of lists stays:
+ * this is where the player has been, not a recommendation.
  * Anyone else reading it goes through {@link getPublicVisitedRooms}.
  */
 export async function getVisitedRooms(
@@ -3444,6 +3769,21 @@ export async function getVisitedRooms(
 ): Promise<Room[]> {
 	return visitedRooms(db, playerId, skip, take, false)
 }
+
+/**
+ * Which of a player's visited rooms (`i`, their `interaction` rows; the player is `?1`)
+ * their own history shows: public, or theirs to manage. {@link canManageRoom} pushed down
+ * to SQL, so the page and the count agree. Each arm is an index lookup: the partial
+ * `idx_room_public` (hinted, or the planner opens the blob to test the flags),
+ * `idx_rooms_creator` and `room_role`'s primary key.
+ */
+const OWN_HISTORY_WHERE = `(
+	EXISTS (SELECT 1 FROM room p INDEXED BY idx_room_public
+	        WHERE p.room_id = i.room_id AND p.${PUBLIC_WHERE.replaceAll(' AND ', ' AND p.')})
+	OR i.room_id IN (SELECT room_id FROM room WHERE creator_account_id = ?1)
+	OR i.room_id IN (SELECT room_id FROM room_role
+	                 WHERE account_id = ?1 AND role IN (${[...MANAGE_ROLES].join(', ')}))
+)`
 
 /**
  * {@link getVisitedRooms} as SOMEONE ELSE sees it — a profile, which anyone can look at —
@@ -3471,23 +3811,56 @@ async function visitedRooms(
 	take: number,
 	listableOnly: boolean
 ): Promise<Room[]> {
-	// The listable predicate is pushed down (see LISTABLE_WHERE) so the blobs of the
-	// rooms a friend may not see never leave D1; the in-memory filter remains the
-	// definition, as everywhere else it is used.
+	// The page is chosen BEFORE a blob is read. The inner select orders the player's visits
+	// and takes the page from `interaction` and a room INDEX alone — existence through
+	// `idx_rooms_room_id`, or listability through the partial `idx_room_rank`, whose
+	// predicate is {@link LISTABLE_WHERE} (hinted: left alone the planner looks the room up
+	// by id and opens its blob to test the flags). Only the page's rooms are then read
+	// whole. This used to select `data` and the boost subquery for EVERY room the player
+	// had ever visited, to serve the first few: a long-time player's history is hundreds
+	// of ~20 KB blobs, and the client asks for it on every profile and "recently visited" row.
+	//
+	// The in-memory filter stays as the definition of listable, as everywhere else — it now
+	// runs after the page is cut, so a blob that satisfies the SQL but not {@link isListable}
+	// (a surprising type in one of the flags) would shorten its page rather than be served.
 	const { results } = await db
 		.prepare(
 			`SELECT r.data AS data, ${COUNTER_COLUMNS}
+			 FROM (
+			   SELECT i.room_id AS room_id, i.last_visited_at AS last_visited_at
+			   FROM interaction i
+			   JOIN room v ${listableOnly ? 'INDEXED BY idx_room_rank ' : ''}ON v.room_id = i.room_id
+			   WHERE i.player_id = ?1 AND i.last_visited_at IS NOT NULL
+			   AND ${listableOnly ? `v.${LISTABLE_WHERE.replaceAll(' AND ', ' AND v.')}` : OWN_HISTORY_WHERE}
+			   ORDER BY i.last_visited_at DESC
+			   LIMIT ?2 OFFSET ?3
+			 ) p
+			 JOIN room r ON r.room_id = p.room_id
+			 ORDER BY p.last_visited_at DESC`
+		)
+		.bind(playerId, Math.max(0, take), Math.max(0, skip))
+		.all<RoomRow>()
+	const rooms = parseAll(results)
+	return hydrateRooms(db, listableOnly ? rooms.filter(isListable) : rooms)
+}
+
+/**
+ * How many distinct rooms the player has visited — the length of the full
+ * {@link getVisitedRooms} list, counted in D1. Joined to `room` and filtered like the
+ * list, so a room that no longer exists, or that the list hides, is not counted.
+ */
+export async function countVisitedRooms(db: D1Database, playerId: number): Promise<number> {
+	const row = await db
+		.prepare(
+			`SELECT COUNT(DISTINCT i.room_id) AS n
 			 FROM interaction i
 			 JOIN room r ON r.room_id = i.room_id
 			 WHERE i.player_id = ?1 AND i.last_visited_at IS NOT NULL
-			 ${listableOnly ? `AND r.${LISTABLE_WHERE.replaceAll(' AND ', ' AND r.')}` : ''}
-			 ORDER BY i.last_visited_at DESC`
+			   AND ${OWN_HISTORY_WHERE}`
 		)
 		.bind(playerId)
-		.all<RoomRow>()
-	const rooms = parseAll(results)
-	const visible = listableOnly ? rooms.filter(isListable) : rooms
-	return hydrateRooms(db, visible.slice(skip, skip + take))
+		.first<{ n: number }>()
+	return row?.n ?? 0
 }
 
 /** A player's interaction state with a room. */
@@ -3645,22 +4018,18 @@ const TAG_ALIASES: Record<string, string[]> = {
 	recroomoriginal: ['rro'],
 }
 
-/** A room's tag names, lowercased (empty when it has no Tags array). */
-function roomTags(room: Room): string[] {
-	const tags = room.Tags
-	if (!Array.isArray(tags)) return []
-	return tags
-		.map((t) => (t as Record<string, unknown> | null)?.Tag)
-		.filter((v): v is string => typeof v === 'string')
-		.map((v) => v.toLowerCase())
-}
+/**
+ * Tags the hot feed honours only in their server-derived form (Type 2). Anyone can add a
+ * user tag named `rro` to their room; that must not put it in the RRO chip's feed.
+ */
+const DERIVED_ONLY_FEED_TAGS: ReadonlySet<string> = new Set(['rro'])
 
 /**
  * Search public, non-dorm rooms not opted out of search. The query is split into terms
  * (space/`+`): `#tag` terms match the room's Tags; plain terms match the room name
  * (substring). All terms must match. Returns a paginated `{ Results, TotalResults }`.
- * The rows narrow in SQL — public, non-dorm, searchable ({@link SEARCHABLE_WHERE}) — and
- * the name terms match in memory over what comes back.
+ * The rows narrow in SQL — public, non-dorm, searchable ({@link SEARCHABLE_WHERE}), and by
+ * name where SQL can — over ids and names alone; only the served page's rooms are read.
  *
  * `#community` is the one tag term that isn't a tag lookup — see {@link COMMUNITY_TAG}.
  */
@@ -3688,28 +4057,95 @@ export async function searchRooms(
 	const tagSets = tagTerms
 		.filter((tag) => tag !== COMMUNITY_TAG)
 		.map((tag) => [tag, ...(TAG_ALIASES[tag] ?? [])])
-	const { sql, binds } = roomsByTagsQuery(tagSets, SEARCHABLE_WHERE)
+	// The scan reads three small values per room, never the blob: it has to consider every
+	// searchable room, but serves one page of them, and selecting `data` (plus the boost
+	// subquery, once per row) shipped ~4.7MB out of D1 on every search to serve a dozen rooms.
+	// The page's full rooms are read by id afterwards ({@link loadRankedPage}).
+	//
+	// The plain terms narrow in SQL where they can. An ASCII term is a substring test on
+	// `name_lower`, which `idx_room_search_name` holds for exactly the searchable rooms, so
+	// the hinted scan walks index entries alone and reads a row only for a name that matched
+	// (~1ms against ~45-90ms on production). The planner won't pick that index by itself —
+	// it prefers `idx_room_public`, which reads every row to test `exclude_from_search` — so
+	// the hint is load-bearing wherever it appears below; it is left off under a tag join,
+	// where the tags drive.
+	// A NON-ASCII term can't narrow there: `name_lower` is SQLite's `lower()`, which folds
+	// ASCII only, so `café` would miss a room named `CAFÉ` that the match below finds.
+	const nameTerms = terms.filter((t) => !t.startsWith('#'))
+	const sqlTerms = nameTerms.filter((t) => /^[\x20-\x7e]+$/.test(t))
+	const tagBindCount = tagSets.flat().length
+	const where = [
+		SEARCHABLE_WHERE,
+		...sqlTerms.map((_, i) => `instr(name_lower, ?${tagBindCount + i + 1}) > 0`),
+	].join(' AND ')
+
+	// The usual search — plain ASCII terms, nothing else — never leaves the index until it
+	// knows its page. Both statements walk `idx_room_search_name` entries alone: one counts
+	// the matches, the other orders them by rowid (which every index entry carries) and
+	// reads a row only for the `take` it serves. A one-letter search matches most of the
+	// catalogue, and used to fetch every one of those rows to serve a hundred.
+	if (tagSets.length === 0 && !communityOnly && sqlTerms.length === nameTerms.length) {
+		const limit = `?${sqlTerms.length + 1} OFFSET ?${sqlTerms.length + 2}`
+		const [count, page] = await db.batch<RoomRow & { total: number }>([
+			db
+				.prepare(
+					`SELECT COUNT(*) AS total FROM room INDEXED BY idx_room_search_name WHERE ${where}`
+				)
+				.bind(...sqlTerms),
+			db
+				.prepare(
+					`SELECT ${ROOM_COLUMNS} FROM room WHERE room.rowid IN (
+					   SELECT s.rowid FROM room s INDEXED BY idx_room_search_name
+					   WHERE ${where} ORDER BY s.rowid LIMIT ${limit})
+					 ORDER BY room.rowid`
+				)
+				.bind(...sqlTerms, Math.max(0, take), Math.max(0, skip)),
+		])
+		return {
+			Results: await hydrateRooms(db, parseAll(page.results).filter(isSearchable)),
+			TotalResults: count.results[0]?.total ?? 0,
+		}
+	}
+
+	// Everything else — a tag term, `#community`, a non-ASCII term — scans ids and names and
+	// pages in memory; the tag joins keep those scans to the rooms carrying the tags.
+	const columns = 'room.rowid AS row_id, room.room_id AS room_id, name, creator_account_id'
+	const { sql, binds } =
+		tagSets.length === 0 && sqlTerms.length > 0
+			? {
+					sql: `SELECT ${columns} FROM room INDEXED BY idx_room_search_name WHERE ${where}`,
+					binds: [] as string[],
+				}
+			: roomsByTagsQuery(tagSets, where, columns)
 	const { results } = await db
 		.prepare(sql)
-		.bind(...binds)
-		.all<RoomRow>()
-	let rooms = parseAll(results).filter(isSearchable)
+		.bind(...binds, ...sqlTerms)
+		.all<{
+			row_id: number
+			room_id: number
+			name: string | null
+			creator_account_id: number | null
+		}>()
+	let rows = results
 
 	// The same test the hot feed's `community` chip applies: every room a player made, which
 	// is every room the Coach account doesn't own. It narrows the other terms rather than
 	// replacing them, so `#community horror` is still a name search within player-made rooms.
-	if (communityOnly) rooms = rooms.filter(isPlayerMade)
+	if (communityOnly) rows = rows.filter((r) => r.creator_account_id !== COACH_ACCOUNT_ID)
 
-	// The plain terms still match in memory: they are substring matches on the name, which
-	// no index helps with.
-	for (const term of terms) {
-		if (term.startsWith('#')) continue
-		rooms = rooms.filter((r) => typeof r.Name === 'string' && r.Name.toLowerCase().includes(term))
+	// Every plain term is matched here, in JS's lowercasing — the definition of a match. For
+	// the ASCII terms the SQL above already agreed; this is what catches the rest.
+	for (const term of nameTerms) {
+		rows = rows.filter((r) => typeof r.name === 'string' && r.name.toLowerCase().includes(term))
 	}
 
+	// By rowid, like the page above: the order rooms were made in, which is room id order
+	// but for rooms inserted with an id of their own choosing.
+	const ids = rows.sort((x, y) => x.row_id - y.row_id).map((r) => r.room_id)
+	const page = ids.slice(skip, skip + take).map((RoomId): Room => ({ RoomId }))
 	return {
-		Results: await hydrateRooms(db, rooms.slice(skip, skip + take)),
-		TotalResults: rooms.length,
+		Results: await hydrateRooms(db, (await loadRankedPage(db, page)).filter(isSearchable)),
+		TotalResults: ids.length,
 	}
 }
 
@@ -3764,8 +4200,20 @@ export async function searchRoomsByName(
  *
  * Matching is case-insensitive and suggestions are de-duplicated case-insensitively, but
  * each is returned in its stored casing — search doesn't care, and the player reads these.
- * Narrowed in SQL to the same rooms {@link searchRooms} considers; the matching itself is
- * in memory, like search's.
+ *
+ * Both halves are answered from INDEXES, capped at `take` in SQL, and no room blob is read
+ * to decide anything. This runs once per keystroke, and used to select every searchable
+ * room whole — `data` plus the per-row boost subquery of {@link ROOM_COLUMNS} — to draw
+ * four strings from the names and tags; that one statement was a quarter of the database's
+ * runtime under load. Now the names walk `idx_room_search_name` entries alone and read a
+ * row only for the `take` they serve (for the name's stored casing), and the tags walk
+ * `idx_room_tag_tag`, opening a room only to confirm a matching tag is on a searchable one.
+ * The SQL orders bytewise where the final sort collates, so which of several equally-ranked
+ * names makes the cut can differ from the full sort at the margin.
+ *
+ * A NON-ASCII name term can't narrow in SQL (`name_lower` folds ASCII only — see
+ * {@link searchRooms}), so it scans the searchable names; still no `data`, no boosts.
+ * Tags are stored lowercased by this module, so a tag term always narrows.
  */
 export async function autocompleteRoomSearch(
 	db: D1Database,
@@ -3775,16 +4223,40 @@ export async function autocompleteRoomSearch(
 	const q = query.trim().toLowerCase()
 	if (q === '' || take <= 0) return []
 
-	const { results } = await db
-		.prepare(`SELECT ${ROOM_COLUMNS} FROM room WHERE ${SEARCHABLE_WHERE}`)
-		.all<RoomRow>()
-	// Tags attached up front: suggestions are drawn from them, and this reads every candidate
-	// room for its NAME regardless, so the tags cost one extra query rather than a second scan.
-	const rooms = (await parseAllWithTags(db, results)).filter(isSearchable)
-
 	const tagQuery = q.startsWith('#')
 	const term = tagQuery ? q.slice(1) : q
 	if (term === '') return []
+
+	// Each ranks as the final sort does — starts-with before contains, then by name — so
+	// the LIMIT keeps the rows that sort would have kept.
+	const tagStatement = db
+		.prepare(
+			`SELECT d.tag AS value
+			   FROM (SELECT DISTINCT tag FROM room_tag WHERE instr(tag, ?1) > 0) d
+			  WHERE EXISTS (
+			        SELECT 1 FROM room_tag t JOIN room ON room.room_id = t.room_id
+			         WHERE t.tag = d.tag AND ${SEARCHABLE_WHERE})
+			  ORDER BY instr(d.tag, ?1) > 1, d.tag LIMIT ?2`
+		)
+		.bind(term, take)
+	// One row per distinct lowercased name (the suggestions de-duplicate that way), picked
+	// inside the index; the outer read fetches just those rows' `name`.
+	const nameStatement = /^[\x20-\x7e]+$/.test(term)
+		? db
+				.prepare(
+					`SELECT name AS value FROM room WHERE room.rowid IN (
+					   SELECT MIN(s.rowid) FROM room s INDEXED BY idx_room_search_name
+					    WHERE ${SEARCHABLE_WHERE} AND instr(name_lower, ?1) > 0
+					    GROUP BY name_lower
+					    ORDER BY instr(name_lower, ?1) > 1, name_lower LIMIT ?2)`
+				)
+				.bind(term, take)
+		: db.prepare(`SELECT name AS value FROM room WHERE ${SEARCHABLE_WHERE}`)
+	const [tagRows, nameRows] = await db.batch<{ value: string | null }>(
+		tagQuery ? [tagStatement] : [tagStatement, nameStatement]
+	)
+	const values = (rows?: { results: Array<{ value: string | null }> }): string[] =>
+		(rows?.results ?? []).map((r) => r.value).filter((v): v is string => typeof v === 'string')
 
 	// Lowercased suggestion → [rank, the casing to serve it in]. Lower rank sorts first.
 	const found = new Map<string, [number, string]>()
@@ -3794,16 +4266,14 @@ export async function autocompleteRoomSearch(
 		if (existing === undefined || existing[0] > rank) found.set(key, [rank, value])
 	}
 
-	for (const room of rooms) {
-		if (!tagQuery && typeof room.Name === 'string') {
-			const name = room.Name.toLowerCase()
-			if (name.startsWith(term)) offer(room.Name, 0)
-			else if (name.includes(term)) offer(room.Name, 1)
-		}
-		for (const tag of roomTags(room)) {
-			if (tag.startsWith(term)) offer(`#${tag}`, tagQuery ? 0 : 2)
-			else if (tag.includes(term)) offer(`#${tag}`, tagQuery ? 1 : 3)
-		}
+	for (const name of values(nameRows)) {
+		const lower = name.toLowerCase()
+		if (lower.startsWith(term)) offer(name, 0)
+		else if (lower.includes(term)) offer(name, 1)
+	}
+	for (const tag of values(tagRows)) {
+		if (tag.startsWith(term)) offer(`#${tag}`, tagQuery ? 0 : 2)
+		else if (tag.includes(term)) offer(`#${tag}`, tagQuery ? 1 : 3)
 	}
 
 	return [...found.entries()]
@@ -3919,11 +4389,14 @@ export async function getHotRooms(
 	// discovery category row runs: only the rooms carrying the tag have their blobs read.
 	// The two pseudo-tags below name no tag at all, so they still scan.
 	const isPseudo = t === '' || t === NEW_TAG || t === COMMUNITY_TAG
-	const { sql, binds } = roomsByTagsQuery(
-		isPseudo ? [] : [[t, ...(TAG_ALIASES[t] ?? [])]],
-		LISTABLE_WHERE,
-		RANK_COLUMNS
-	)
+	const { sql, binds } = isPseudo
+		? { sql: LISTABLE_STUB_SCAN, binds: [] }
+		: roomsByTagsQuery(
+				[[t, ...(TAG_ALIASES[t] ?? [])]],
+				LISTABLE_WHERE,
+				RANK_COLUMNS,
+				DERIVED_ONLY_FEED_TAGS
+			)
 	const { results } = await db
 		.prepare(sql)
 		.bind(...binds)
@@ -3975,14 +4448,38 @@ export async function getHotRooms(
  * A room with no published save is ABSENT from the map rather than mapped to 0, so the
  * caller can tell "never published" from "published at the epoch" and choose its own
  * fallback.
+ *
+ * LISTABLE rooms only — the one caller ranks nothing else. Driven from `room` so the walk
+ * starts on `idx_room_rank` and reaches only those rooms' subrooms (`idx_subroom_published`). That
+ * index's WHERE is exactly {@link LISTABLE_WHERE}, so the filter is answered by the index and
+ * no room blob is read; `idx_room_public` left `exclude_from_lists` to be extracted per row.
+ * Starting from `subroom` instead scans the whole table, and most of it is dorms: one per
+ * account, each costing a read past its subroom blob plus a save lookup and JSON parse,
+ * all for rows the caller then throws away.
+ *
+ * The join order is FORCED (`CROSS JOIN` pins it in SQLite; `INDEXED BY` pins the indexes).
+ * Merely listing `room` first is not enough: the planner reorders a plain JOIN, and it
+ * chose to scan `subroom` anyway and look each room up last — every dorm's subroom, save
+ * and room blob read to keep a tenth of them (132,690 rows and 450-1500ms on production,
+ * against 13,332 rows and ~48ms in this order).
+ *
+ * All three steps are answered from an INDEX. `idx_subroom_published` carries
+ * `current_save_id` and `idx_subroom_save_created` carries the save's `CreatedAt`, so neither
+ * the subroom rows nor the save blobs are opened; before those existed each of the ~4,400
+ * subrooms cost two table-row reads scattered over ~150 MB, which is what made a cold run
+ * take ~740ms. The save expression must stay {@link saveCreatedAt} to match its index.
  */
 async function lastPublishedAtByRoom(db: D1Database): Promise<Map<number, number>> {
-	// `json_extract` rather than parsing the row: a save blob carries the whole scene and
-	// only its timestamp is wanted, so the DataBlob never has to cross the wire.
+	// `json_extract` rather than parsing the row: only the save's timestamp is wanted, so
+	// the rest of the save record never has to cross the wire.
 	const { results } = await db
 		.prepare(
-			`SELECT s.room_id AS room_id, json_extract(sv.data, '$.CreatedAt') AS created_at
-			 FROM subroom s JOIN subroom_save sv ON sv.sub_room_data_save_id = s.current_save_id`
+			`SELECT s.room_id AS room_id, ${saveCreatedAt('sv.data')} AS created_at
+			 FROM room r INDEXED BY idx_room_rank
+			 CROSS JOIN subroom s INDEXED BY idx_subroom_published ON s.room_id = r.room_id
+			 CROSS JOIN subroom_save sv INDEXED BY idx_subroom_save_created
+			   ON sv.sub_room_data_save_id = s.current_save_id
+			 WHERE ${LISTABLE_WHERE}`
 		)
 		.all<{ room_id: number; created_at: string | null }>()
 
@@ -4017,9 +4514,7 @@ export async function getRecentlyUpdatedRooms(
 	skip: number,
 	take: number
 ): Promise<{ Results: Room[]; TotalResults: number }> {
-	const { results } = await db
-		.prepare(`SELECT ${RANK_COLUMNS} FROM room WHERE ${LISTABLE_WHERE}`)
-		.all<RoomRow>()
+	const { results } = await db.prepare(LISTABLE_STUB_SCAN).all<RoomRow>()
 	const rooms = parseAll(results).filter((r) => isListable(r) && isPlayerMade(r))
 
 	const published = await lastPublishedAtByRoom(db)
@@ -4049,9 +4544,7 @@ export async function getNewRooms(
 	skip: number,
 	take: number
 ): Promise<{ Results: Room[]; TotalResults: number }> {
-	const { results } = await db
-		.prepare(`SELECT ${RANK_COLUMNS} FROM room WHERE ${LISTABLE_WHERE}`)
-		.all<RoomRow>()
+	const { results } = await db.prepare(LISTABLE_STUB_SCAN).all<RoomRow>()
 	const rooms = parseAll(results)
 		.filter((r) => isListable(r) && isPlayerMade(r))
 		.sort((a, b) => createdAt(b) - createdAt(a) || roomIdOf(b) - roomIdOf(a))
@@ -4075,9 +4568,7 @@ export async function getRecommendedRooms(
 	skip: number,
 	take: number
 ): Promise<Room[]> {
-	const { results } = await db
-		.prepare(`SELECT ${RANK_COLUMNS} FROM room WHERE ${LISTABLE_WHERE}`)
-		.all<RoomRow>()
+	const { results } = await db.prepare(LISTABLE_STUB_SCAN).all<RoomRow>()
 	const page = parseAll(results)
 		.filter(isListable)
 		.sort((a, b) => hotScore(b) - hotScore(a) || roomIdOf(a) - roomIdOf(b))
@@ -4106,9 +4597,7 @@ export async function getTrendingRooms(
 	// Nobody anywhere: nothing can be trending, and the room table needn't be read at all.
 	if (players.size === 0) return { Results: [], TotalResults: 0 }
 
-	const { results } = await db
-		.prepare(`SELECT ${RANK_COLUMNS} FROM room WHERE ${LISTABLE_WHERE}`)
-		.all<RoomRow>()
+	const { results } = await db.prepare(LISTABLE_STUB_SCAN).all<RoomRow>()
 	const playerCount = (r: Room): number => players.get(roomIdOf(r)) ?? 0
 	const rooms = parseAll(results)
 		.filter((r) => isListable(r) && playerCount(r) > 0)
@@ -4157,9 +4646,7 @@ export const FEATURED_ROOM_LIMIT = 10
  * same handful of rooms forever and make the shuffle cosmetic.
  */
 export async function getFeaturedRooms(db: D1Database): Promise<FeaturedRoomGroup> {
-	const { results } = await db
-		.prepare(`SELECT ${RANK_COLUMNS} FROM room WHERE ${LISTABLE_WHERE}`)
-		.all<RoomRow>()
+	const { results } = await db.prepare(LISTABLE_STUB_SCAN).all<RoomRow>()
 	const candidates = parseAll(results).filter(isListable)
 	// Fisher–Yates shuffle so the feed varies between requests.
 	for (let i = candidates.length - 1; i > 0; i--) {
@@ -4190,10 +4677,10 @@ export async function getFeaturedRooms(db: D1Database): Promise<FeaturedRoomGrou
 
 /**
  * Rooms similar to a target room: public, non-dorm rooms (excluding the target)
- * that share at least one tag with it, ranked by shared-tag count then
+ * that share at least one non-system tag with it, ranked by shared-tag count then
  * engagement. Returns a paginated `{ Results, TotalResults }` (the client's
  * RoomSimilarity source expects an object, not a bare array); empty if the target
- * isn't in D1 or is untagged. Eligibility is filtered in SQL ({@link LISTABLE_WHERE}); the
+ * isn't in D1 or carries no tag but system ones. Eligibility is filtered in SQL ({@link LISTABLE_WHERE}); the
  * tag ranking is in memory.
  */
 export async function getSimilarRooms(
@@ -4205,7 +4692,16 @@ export async function getSimilarRooms(
 	const empty = { Results: [] as Room[], TotalResults: 0 }
 	const target = await getRoomById(db, roomId)
 	if (!target) return empty
-	const targetTags = new Set(roomTags(target))
+	// SYSTEM tags (`Type` 1: `limitsv2`, `beta`) say nothing about what a room is LIKE — the
+	// client stamps them on thousands of rooms to describe the build they were made with —
+	// so they are left out on both sides: off the target's list here, and off the matched
+	// rows in the query (a player can type `beta` as a user tag, and that must not match
+	// every room carrying the system one). A room with only system tags has no similar rooms.
+	const targetTags = new Set(
+		(Array.isArray(target.Tags) ? (target.Tags as RoomTag[]) : [])
+			.filter((t) => typeof t?.Tag === 'string' && t.Type !== RoomTagType.auto)
+			.map((t) => t.Tag.toLowerCase())
+	)
 	if (targetTags.size === 0) return empty
 
 	// Ranking is by SHARED TAG COUNT, which `room_tag` answers on its own: the tag index
@@ -4214,11 +4710,20 @@ export async function getSimilarRooms(
 	// sharing a tag are read at all. This used to read every listable room AND every tag in
 	// the table to work the same thing out in memory. The tags go in as one JSON array, so
 	// a heavily tagged room can't hit D1's bound-parameter cap.
+	//
+	// `INDEXED BY idx_room_rank` is load-bearing. Left to itself the planner joins through
+	// `idx_rooms_room_id`, which fetches the row — and parses the blob — of EVERY room sharing
+	// a tag before the listable filter throws it out. The system tags (`limitsv2`, `beta`) sit
+	// on thousands of private rooms, so that was ~9,300 rows fetched to serve ~1,000. A
+	// partial index rejects the unlisted rooms in the index (`idx_room_public` took this
+	// ~90ms to ~22ms on production), and `idx_room_rank` also holds the stub itself, so the
+	// rooms that pass never have their blobs read either (see {@link LISTABLE_STUB_SCAN}).
 	const { results } = await db
 		.prepare(
-			`SELECT ${RANK_COLUMNS}, s.shared AS shared FROM room r
+			`SELECT ${RANK_COLUMNS}, s.shared AS shared FROM room r INDEXED BY idx_room_rank
 			 JOIN (SELECT room_id, COUNT(*) AS shared FROM room_tag
-			       WHERE tag IN (SELECT value FROM json_each(?1)) GROUP BY room_id) s
+			       WHERE tag IN (SELECT value FROM json_each(?1)) AND type != ${RoomTagType.auto}
+			       GROUP BY room_id) s
 			   ON s.room_id = r.room_id
 			 WHERE ${LISTABLE_WHERE} AND r.room_id != ?2`
 		)
@@ -4390,6 +4895,21 @@ export function isPickableDorm(room: Room | null, accountId: number): room is Ro
 }
 
 /**
+ * Whether this is a PLAYER's dorm — a dorm room some player (not the Coach, who owns the
+ * template and any stock dorm) created. Dorms are stored Unlisted, but a player's dorm is
+ * their own space: `match` `canEnterRoom` admits to it only the people it admits to an
+ * unpublished room (owner, role holders, invitees). It is still SERVED to anyone by `rooms`
+ * `GET /rooms/:id` — the client needs to resolve the room; it is entering it that is gated.
+ */
+export function isPlayerDorm(room: Room): boolean {
+	return (
+		room.IsDorm === true &&
+		typeof room.CreatorAccountId === 'number' &&
+		room.CreatorAccountId !== COACH_ACCOUNT_ID
+	)
+}
+
+/**
  * The dorm the player picked through `rooms` `PUT /dormroom/me`, while it is still a dorm
  * they run. Null when they never picked one, or the pick went stale (the room was deleted,
  * or they lost their role on it), or KV is unreachable — every caller has a fallback.
@@ -4446,6 +4966,8 @@ export async function getOrCreateDormRoom(db: D1Database, accountId: number): Pr
 		Name: `@${username}'s Dorm`,
 		CreatorAccountId: accountId,
 		IsDorm: true,
+		// The template dorm is Coach's and developer-owned; the player's copy is neither.
+		IsDeveloperOwned: false,
 		Roles: [
 			{
 				AccountId: accountId,

@@ -1,8 +1,14 @@
 import { Hono } from 'hono'
 import { describeRoute } from 'hono-openapi'
 
-import { GAME_VERSION, isSupportedGameVersion, supportedGameBuilds } from '@repo/domain'
-import { validateAndGetBuild } from '@repo/jwt'
+import {
+	GAME_VERSION,
+	isSupportedGameVersion,
+	readPlayerSettings,
+	roomieEnabled,
+	supportedGameBuilds,
+} from '@repo/domain'
+import { validateAndGetAccountId, validateAndGetBuild } from '@repo/jwt'
 
 import apiConfigV2 from '../../static/api-config-v2.json'
 import gameConfigsV1All2025 from '../../static/gameconfigs-v1-all-2025.json'
@@ -20,6 +26,54 @@ import {
 } from '../openapi'
 
 import type { App } from '../context'
+
+// The 2025 catalog with the DormRoom exit pointed at the RecCenter: what every 20260323
+// caller gets. The door's sign and its interaction label use separate LiveOps overrides.
+// Keep the archived catalogs unchanged.
+const gameConfigs2026 = gameConfigsV1All2025
+	.map((entry) =>
+		['Door.Dormroom.Query', 'Door.Dormroom.Title'].includes(entry.Key)
+			? { ...entry, Value: '^RecCenter' }
+			: entry
+	)
+	.concat(
+		['LiveOps.DormExit.CustomDisplayName', 'LiveOps.DormExit.CustomInteractionLabel'].map(
+			(Key) => ({
+				Key,
+				Value: '^RecCenter',
+				ActiveExperiments: null,
+				StartTime: null,
+				EndTime: null,
+			})
+		)
+	)
+
+// The 2026 catalog with Roomie's system and both fallback gates on (the 2026 client has
+// local low/no-energy activities; without a key of the player's own the AI Worker supplies
+// it zero energy and refuses realtime credentials).
+//
+// `RoomieAI.System.Enabled` is the player's own switch, OFF by default: this catalog is
+// served only to the 20260323 build (any point release of it) and only when the player
+// turned Roomie on on the website's account page (`roomieEnabled`, a player setting).
+// Everyone else — every other build, whatever its player's setting — gets a catalog where
+// the system is off.
+const roomieCompanionConfigs = gameConfigs2026.map((entry) =>
+	['RoomieAI.System.Enabled', 'RoomieAI.SupportNoAIMode', 'RoomieAI.SupportLowEnergyMode'].includes(
+		entry.Key
+	)
+		? { ...entry, Value: 'true' }
+		: entry
+)
+
+/** The one build the 2026 catalog, and so Roomie, is for. A build, so `20260323.01` and `20260323.14` are both it. */
+const BUILD_2026 = '20260323'
+
+// The door controller can retain values read before login. Supply only its
+// LiveOps settings at bootstrap, without enabling the rest of the newer catalog.
+const bootstrapGameConfigs = [
+	...gameConfigsV1All,
+	...gameConfigs2026.filter((entry) => entry.Key.startsWith('LiveOps.DormExit.')),
+]
 
 // ---- Config / version ------------------------------------------------------
 export const configRoutes = new Hono<App>({ strict: false })
@@ -148,7 +202,8 @@ export const configRoutes = new Hono<App>({ strict: false })
 	// strings, the same comparison `match` makes for cross-build joins — compared as BUILDS,
 	// so a same-day point release of the target (`20230414.01`) stays on the 2023 catalog.
 	//
-	// A request with no readable token version gets the 2023 catalog, the same body this
+	// A request with no readable token version gets the 2023 catalog plus DormExit settings.
+	// The base catalog remains the same body this
 	// route has always served: unauthenticated is not evidence of a newer client, and this
 	// stack targets `GAME_VERSION`. Like the version gate on `featuredrooms`, the claim is
 	// unverified — a client that lies about its build only misconfigures itself.
@@ -158,17 +213,33 @@ export const configRoutes = new Hono<App>({ strict: false })
 			tags: ['Config'],
 			summary: 'Per-game configuration',
 			description:
-				'An opaque static catalog of per-game settings, served verbatim. There are two: a ' +
+				'An opaque catalog of per-game settings. The 20260323 build (any point release) ' +
+				'gets the 2025 catalog with the DormRoom exit pointed at the RecCenter, and, when ' +
+				'its player turned Roomie on on their account page (a player setting, off by ' +
+				'default), `RoomieAI.System.Enabled` and its low/no-energy companion gates on; ' +
+				'Roomie is off on every other build. Otherwise, a ' +
 				'build NEWER than `20230414` gets the 2025 catalog, which carries keys the older one ' +
 				'never had; that build and anything older get the 2023 catalog. Builds are ' +
 				'date-stamped, so they compare as strings. The build is read from the token’s ' +
 				'`rn.ver` claim — the request carries no version of its own — so auth is optional ' +
 				'here and only selects the catalog; a request without a readable token version gets ' +
-				'the 2023 one.',
+				'the 2023 catalog plus the DormExit bootstrap settings.',
 			responses: { 200: json(JsonObject, 'The game config catalog for the caller’s build') },
 		}),
 		async (c) => {
-			const build = await validateAndGetBuild(c.req.raw, await c.env.JWT_SECRET.get())
+			const secret = await c.env.JWT_SECRET.get()
+			const build = await validateAndGetBuild(c.req.raw, secret)
+			if (build === null) return c.json(bootstrapGameConfigs)
+			if (build === BUILD_2026) {
+				// The client reads this once, at sign-in, so the switch takes effect on the
+				// player's next sign-in. A settings read that fails leaves Roomie off, the default.
+				const id = await validateAndGetAccountId(c.req.raw, secret)
+				const settings =
+					id === null
+						? null
+						: await readPlayerSettings(c.env.RECFLARE_PLAYER_SETTINGS, id).catch(() => null)
+				return c.json(roomieEnabled(settings) ? roomieCompanionConfigs : gameConfigs2026)
+			}
 			const newerThanTarget = build !== null && build > GAME_VERSION
 			return c.json(newerThanTarget ? gameConfigsV1All2025 : gameConfigsV1All)
 		}

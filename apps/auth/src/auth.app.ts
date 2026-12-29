@@ -4,17 +4,22 @@ import { useWorkersLogger } from 'workers-tagged-logger'
 import { z } from 'zod'
 
 import {
+	accountHasRole,
 	beginEmailCode,
+	cancelEmailCode,
 	completeEmailCode,
 	countAccountsByDeviceId,
 	countAccountsBySignupIp,
 	createAccount,
 	EMAIL_CODE_TTL_SECONDS,
 	emailSender,
+	expandRoles,
+	filterRoleHolders,
 	GAME_VERSION,
 	getAccount,
 	getAccountByEmail,
 	getAccountByUsername,
+	getAccountRoles,
 	getAccountsByIds,
 	getPasswordHash,
 	getRoomById,
@@ -22,17 +27,21 @@ import {
 	isRolloutGameVersion,
 	isSupportedGameVersion,
 	isValidEmail,
+	recordAccountIp,
+	requestCountry,
 	rolloutGameBuilds,
 	RoomInstanceType,
 	setLastLoginTime,
 	setLoginContext,
 	setPasswordHash,
 	setPresence,
+	sortRoles,
 	subRoomDataBlob,
 	supportedGameBuilds,
 	takeRateLimit,
 	updateAccount,
 	verifyPassword,
+	withDatabase,
 	writeAuditLog,
 } from '@repo/domain'
 import {
@@ -79,19 +88,22 @@ import {
 	roleLookup,
 	TokenRequest,
 	TokenResponse,
+	TotpSetupResponse,
+	TwoFactorChangeRequest,
+	TwoFactorStatus,
 } from './openapi'
+import { checkPlatformAccountAge } from './platform-age'
 import {
 	accountHoldsDiscordRole,
 	countAccountsForPlatformIdentity,
 	getLinksForIdentity,
 	getLinksForPlatformId,
 	getLinksForPlatformIdentity,
-	hasStudioAccess,
 	isPlatformIdentityLinked,
 	linkPlatformIdentity,
 	parseRoleIdList,
 } from './platform-db'
-import { recoveryEmail } from './recovery-email'
+import { loginCodeEmail, recoveryEmail } from './recovery-email'
 import { consumeRefreshToken, issueRefreshToken, revokeRefreshTokens } from './refresh-db'
 import { verifySteamTicket } from './steam-ticket'
 import {
@@ -102,6 +114,22 @@ import {
 	pollDeviceGrant,
 	studioClientMatches,
 } from './studio-device'
+import {
+	beginTotpSetup,
+	closeLoginChallenge,
+	confirmTotp,
+	countLoginChallengeAttempt,
+	disableTwoFactor,
+	enableEmailTwoFactor,
+	getTwoFactor,
+	LOGIN_CHALLENGE_MAX_ATTEMPTS,
+	loginChallengeKey,
+	matchTotp,
+	openLoginChallenge,
+	otpauthUri,
+	spendTotpCode,
+	TWO_FACTOR_ERRORS,
+} from './two-factor'
 
 import type { Context } from 'hono'
 import type { Account } from '@repo/domain'
@@ -179,6 +207,26 @@ const FAKE_OCULUS_CACHED_LOGIN = {
 	lastLoginTime: '2026-07-19T17:13:29.225Z',
 	requirePassword: true,
 } as const
+
+/**
+ * The canned entry served for EVERY Android (Google Play, platform 6) cached-login lookup.
+ * Nothing can prove a Google Play identity here — `verifyPlatformProof` answers
+ * `unsupported` for it, so no such id is ever linked and the picker could only ever be
+ * empty, which strands the client on its platform login screen. Same remedy as the
+ * sideloaded Oculus build, but for the whole platform rather than one placeholder id:
+ * echo the id the client asked about with `requirePassword: true`, and it falls through
+ * to username/password. The entry is not redeemable — a `cached_login` grant for
+ * platform 6 is refused like any other unverifiable platform.
+ */
+function fakeAndroidCachedLogin(platformId: string) {
+	return {
+		platform: PlatformType.GooglePlay,
+		platformId,
+		accountId: 1,
+		lastLoginTime: FAKE_OCULUS_CACHED_LOGIN.lastLoginTime,
+		requirePassword: true,
+	} as const
+}
 
 /**
  * Signup caps, enforced on create_account only (never on login — an existing account
@@ -264,8 +312,8 @@ const UNSUPPORTED_BUILD_DESCRIPTION =
 const rolloutRoleIds = parseRoleIdList
 
 /**
- * Whether an account may sign in on a rollout-gated build. STAFF — a developer or moderator
- * flag on the account, the same two `staff_login` audits — always may, configured roles or
+ * Whether an account may sign in on a rollout-gated build. STAFF — an account holding a staff
+ * role, the same ones `staff_login` audits — always may, configured roles or
  * not: they are who tests a build before it reaches supporters, so a closed gate stays open
  * to them. Anyone else needs a Discord link (platform 101, written by the website's benefits
  * claim and refreshed by `www`'s daily sweep) recording at least one of the configured
@@ -280,8 +328,8 @@ async function accountMayUseRolloutBuild(
 	accountId: number,
 	roleIds: readonly string[]
 ): Promise<boolean> {
-	const account = await getAccount(db, accountId)
-	if (account && (holdsRole(account, 'developer') || holdsRole(account, 'moderator'))) return true
+	// `moderator` is the floor of the staff hierarchy, so this admits developers and admins too.
+	if (await accountHasRole(db, accountId, 'moderator')) return true
 	return accountHoldsDiscordRole(db, accountId, roleIds)
 }
 
@@ -354,13 +402,6 @@ async function authedId(c: Context<App>): Promise<number | null> {
 	return validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
 }
 
-/** Whether one account row holds a role. Absent/false both mean no role. */
-function holdsRole(account: Account, role: 'developer' | 'moderator' | 'screenshare'): boolean {
-	// Match the same staff override used when minting account tokens.
-	if (role === 'screenshare') return account.hasScreenshare === true
-	return (role === 'developer' ? account.isDeveloper : account.isModerator) === true
-}
-
 /**
  * The ONE-player lookup (`/role/{role}/{id}`): a BARE JSON boolean — the client reads the body
  * as a bool, not as an object — or an empty 404 for a player this server has no account for,
@@ -369,14 +410,14 @@ function holdsRole(account: Account, role: 'developer' | 'moderator' | 'screensh
  */
 async function roleAnswer(
 	c: Context<App>,
-	role: 'developer' | 'moderator' | 'screenshare',
+	role: 'admin' | 'developer' | 'moderator' | 'screenshare',
 	id: string
 ) {
 	logger.info(`${role} role lookup`, { id })
 	const accountId = Number.parseInt(id, 10)
 	const account = Number.isNaN(accountId) ? null : await getAccount(c.env.DB, accountId)
 	if (!account) return c.body(null, 404)
-	return c.json(holdsRole(account, role))
+	return c.json(await accountHasRole(c.env.DB, accountId, role))
 }
 
 /**
@@ -389,51 +430,75 @@ async function roleAnswer(
  * question "which of these are developers" has the answer "none of them", not "no such thing".
  *
  * Answered in the order the query asked, de-duplicated, so a caller can read the result
- * against its own list. One round trip however many ids are named: `getAccountsByIds` splits
- * the read across statements when it exceeds D1's bound-parameter limit.
+ * against its own list. `filterRoleHolders` reads `account_role` alone — no account blobs —
+ * and splits the read across statements when it exceeds D1's bound-parameter limit.
  */
-async function roleFilterAnswer(c: Context<App>, role: 'developer' | 'moderator') {
+async function roleFilterAnswer(
+	c: Context<App>,
+	role: 'admin' | 'developer' | 'moderator' | 'screenshare'
+) {
 	// `queries` and not `query`: the ids arrive as a REPEATED parameter, and `query` would
 	// collapse them to the first and silently answer about one player out of the set.
 	const asked = c.req.queries('id') ?? []
+	// The client switches VERB on the id count: under 100 ids it GETs with the query string,
+	// at 100 or more it POSTs the same repeated `id=` as a form body and expects the same
+	// array back. `all: true` for the reason `queries` is used above.
+	if (c.req.method === 'POST') {
+		const body = await c.req.parseBody({ all: true }).catch(() => ({}) as Record<string, unknown>)
+		for (const v of [body.id].flat()) if (typeof v === 'string') asked.push(v)
+	}
 	const ids = [...new Set(asked.map((v) => Number.parseInt(v, 10)).filter(Number.isInteger))]
 	logger.info(`${role} role filter`, { asked: asked.length, ids: ids.length })
 	if (ids.length === 0) return c.json([])
 
-	const accounts = await getAccountsByIds(c.env.DB, ids)
-	const holders = new Set(accounts.filter((a) => holdsRole(a, role)).map((a) => a.accountId))
+	const holders = new Set(await filterRoleHolders(c.env.DB, role, ids))
 	return c.json(ids.filter((id) => holders.has(id)))
 }
 
 /**
  * The role names beyond `gameClient` for an account's token `role` claim. Base roles
- * (gameClient) are added by generateToken. `screenshare` requires an explicit staff
- * grant via `hasScreenshare`. The other roles come from account flags and Studio access.
+ * (gameClient) are added by generateToken.
  *
- * `betastudio` rides on `studio` — the account's Studio access as `hasStudioAccess`
- * resolves it: the `hasStudio` flag staff set from the website, OR a Discord link holding
- * a role in the `STUDIO_ROLLOUT` var — and developer does not imply it. RecFlare Studio
- * treats that exact claim as Full access, which is what lets the editor upload. The
- * caller resolves it (it costs a link read) so this stays a pure projection of the
- * account. `influencer` rides on `isInfluencer` (`runx admin grant-influencer`) and lives
- * only in the token — no `/role/*` lookup answers it. Order is stable so tokens are
- * deterministic: screenshare, developer, moderator, junior, betastudio, then influencer.
+ * They are the account's rows in `account_role` (`@repo/domain`'s roles-db), widened by the
+ * staff hierarchy so a token carries the full set it is entitled to: admin ⊃ developer ⊃
+ * moderator (see `@repo/jwt`'s RBAC policy). This is why every `developer` gate works for an
+ * admin, and why a developer also carries `moderator`. A role added to the `role` table and
+ * granted to an account rides here under its name with no change to this code.
+ *
+ * Two roles are not (only) rows:
+ *  - `junior` is the account's `isJunior` property, which the account DTO also carries.
+ *  - `betastudio` is ALSO conferred by a Discord link holding a role in the `STUDIO_ROLLOUT`
+ *    var — the two grants `hasStudioAccess` describes, asked here off the one role read so
+ *    an account that holds the role costs no link read. Developer does not imply it.
+ *    RecFlare Studio treats that exact claim as Full access, which is what lets the editor
+ *    upload.
+ *
+ * Order is stable so tokens are deterministic: screenshare, admin, developer, moderator,
+ * junior, betastudio, influencer, then any other role by name.
  */
-function accountRoles(
-	account: Pick<
-		Account,
-		'isDeveloper' | 'isModerator' | 'isJunior' | 'isInfluencer' | 'hasScreenshare'
-	> | null,
-	studio: boolean
-): string[] {
-	const roles: string[] = account?.hasScreenshare === true ? ['screenshare'] : []
-	if (!account) return roles
-	if (account.isDeveloper) roles.push('developer')
-	if (account.isModerator) roles.push('moderator')
+const TOKEN_ROLE_ORDER = [
+	'screenshare',
+	'admin',
+	'developer',
+	'moderator',
+	'junior',
+	'betastudio',
+	'influencer',
+]
+async function tokenRoles(
+	env: App['Bindings'],
+	account: Pick<Account, 'accountId' | 'isJunior'> | null
+): Promise<string[]> {
+	if (!account) return []
+	const roles = expandRoles(await getAccountRoles(env.DB, account.accountId))
 	if (account.isJunior) roles.push('junior')
-	if (studio) roles.push('betastudio')
-	if (account.isInfluencer) roles.push('influencer')
-	return roles
+	if (
+		!roles.includes('betastudio') &&
+		(await accountHoldsDiscordRole(env.DB, account.accountId, parseRoleIdList(env.STUDIO_ROLLOUT)))
+	) {
+		roles.push('betastudio')
+	}
+	return sortRoles(roles, TOKEN_ROLE_ORDER)
 }
 
 /**
@@ -479,6 +544,176 @@ function oauthError(
 }
 
 /**
+ * Second-factor guesses one account may make per window, across every pending sign-in —
+ * the per-challenge cap alone resets with each new `login_context`. A guesser already holds
+ * the password (the grant re-proves it on every retry), so this is what stands between them
+ * and a million-code search: 10 per 15 minutes is ~1,000 a day against 10^6 codes.
+ */
+const TWO_FACTOR_GUESSES_PER_ACCOUNT = 10
+const TWO_FACTOR_GUESS_WINDOW_SECONDS = 15 * 60
+
+/**
+ * Hold a password grant for its second factor, when the account has one (two-factor.ts).
+ * Called once the password has verified and before anything about the sign-in is recorded
+ * (no link, no login time), so a sign-in that never passes leaves no trace on the account.
+ * Answers null when the sign-in may proceed — no second factor, or it was just passed — and
+ * otherwise the response to send instead: one of the client's challenge codes
+ * (TWO_FACTOR_ERRORS), which it answers by re-POSTing the whole form plus `2fa_code` or
+ * `security_code`, echoing `login_context`.
+ *
+ * The codes are the client's exact strings; anything else would read as a plain failure.
+ */
+async function secondFactorChallenge(
+	c: Context<App>,
+	body: Record<string, unknown>,
+	accountId: number
+): Promise<Response | null> {
+	const settings = await getTwoFactor(c.env.DB, accountId)
+	if (settings.method === 'none') return null
+	const method = settings.method
+	const loginContext = typeof body.login_context === 'string' ? body.login_context : ''
+	const key = await loginChallengeKey(loginContext, accountId)
+	const fieldName = method === 'totp' ? '2fa_code' : 'security_code'
+	const posted = typeof body[fieldName] === 'string' ? (body[fieldName] as string).trim() : ''
+	const required =
+		method === 'totp' ? TWO_FACTOR_ERRORS.totpRequired : TWO_FACTOR_ERRORS.emailRequired
+	const wrong = method === 'totp' ? TWO_FACTOR_ERRORS.totpWrong : TWO_FACTOR_ERRORS.emailWrong
+
+	// An emailed code needs an address to go to. `method: email` is only set while the
+	// account has one, but the address can be changed after; with none on file there is no
+	// way to deliver the factor, so the sign-in is refused rather than waved through.
+	const account = method === 'email' ? await getAccount(c.env.DB, accountId) : null
+	if (method === 'email' && !account?.email) {
+		logger.warn('email two-factor on an account with no address; sign-in refused', { accountId })
+		return oauthError(c, 'invalid_grant', 'no email address to send a security code to')
+	}
+
+	/** Mail a fresh login code. `force` skips the resend cooldown (the last one was spent). */
+	const sendCode = async (force: boolean): Promise<'sent' | 'pending' | 'quota' | 'failed'> => {
+		const issue = await beginEmailCode(c.env.DB, 'login', accountId, null, { force })
+		// Within the cooldown the code already mailed is still live: nothing new to send.
+		if (issue.refused === 'cooldown') return 'pending'
+		if (issue.refused === 'quota') return 'quota'
+		try {
+			await c.env.EMAIL.send(
+				loginCodeEmail({
+					to: account!.email!,
+					from: emailSender(c.env),
+					domain: c.env.DOMAIN,
+					code: issue.code!,
+					validMinutes: Math.round(EMAIL_CODE_TTL_SECONDS / 60),
+				})
+			)
+		} catch (err) {
+			logger.error('could not send the sign-in security code', {
+				accountId,
+				error: err instanceof Error ? err.message : String(err),
+			})
+			await cancelEmailCode(c.env.DB, 'login', accountId)
+			return 'failed'
+		}
+		logger.info('sign-in security code sent', { accountId })
+		return 'sent'
+	}
+	const deliveryFailure = (sent: 'quota' | 'failed') =>
+		sent === 'quota'
+			? oauthError(c, 'invalid_grant', 'too many security codes sent today; try again tomorrow')
+			: oauthError(c, 'server_error', 'the security code email could not be sent', 500)
+
+	// First leg: no code posted. Open the pending sign-in and ask for one.
+	if (posted === '') {
+		await openLoginChallenge(c.env.DB, key, accountId, method)
+		if (method === 'email') {
+			const sent = await sendCode(false)
+			if (sent === 'quota' || sent === 'failed') return deliveryFailure(sent)
+		}
+		logger.info('sign-in held for a second factor', { accountId, method })
+		return oauthError(
+			c,
+			required,
+			method === 'totp'
+				? 'enter the code from your authenticator app'
+				: 'enter the security code emailed to you'
+		)
+	}
+
+	// Retry: a code was posted. Counted before it is checked, per sign-in and per account.
+	const attempts = await countLoginChallengeAttempt(c.env.DB, key, accountId, method)
+	const quota = await takeRateLimit(
+		c.env.DB,
+		`login_2fa:${accountId}`,
+		TWO_FACTOR_GUESSES_PER_ACCOUNT,
+		TWO_FACTOR_GUESS_WINDOW_SECONDS
+	)
+	if (attempts > LOGIN_CHALLENGE_MAX_ATTEMPTS || !quota.allowed) {
+		// Refused UNCHECKED and answered like a wrong code: a guesser learns nothing from it.
+		logger.warn('second-factor guess refused: too many attempts', {
+			accountId,
+			method,
+			attempts,
+			accountGuesses: quota.count,
+		})
+		return oauthError(c, wrong, 'too many attempts; wait a few minutes and sign in again')
+	}
+
+	if (method === 'totp') {
+		if (await spendTotpCode(c.env.DB, accountId, settings, posted)) {
+			await closeLoginChallenge(c.env.DB, key)
+			return null
+		}
+		logger.info('sign-in refused: wrong authenticator code', { accountId, attempts })
+		return oauthError(c, wrong, 'incorrect 2FA code')
+	}
+
+	const { outcome } = await completeEmailCode(c.env.DB, 'login', accountId, posted)
+	if (outcome === 'ok') {
+		await closeLoginChallenge(c.env.DB, key)
+		return null
+	}
+	// One guess per emailed code (the row is burned), so a wrong one is followed by a fresh
+	// email straight away — otherwise the re-prompt would ask for a code that can no longer
+	// work. The daily cap still bounds how many go out.
+	logger.info('sign-in refused: wrong security code', { accountId, outcome, attempts })
+	const sent = await sendCode(true)
+	if (sent === 'quota' || sent === 'failed') return deliveryFailure(sent)
+	return oauthError(c, wrong, 'incorrect security code; a new one has been emailed')
+}
+
+/**
+ * The shared gate on changing two-factor settings: the account must have a password (the
+ * factor guards the password grant; without one it would guard nothing) and the request must
+ * re-prove it. Null when the change may go ahead. Wrong guesses count against the same
+ * per-account budget as sign-in codes, so this isn't a side door for testing passwords.
+ */
+async function refuseTwoFactorChange(
+	c: Context<App>,
+	accountId: number,
+	body: Record<string, unknown>
+): Promise<Response | null> {
+	const hash = await getPasswordHash(c.env.DB, accountId)
+	if (!hash) {
+		return c.json(
+			{ success: false, error: 'Set a password first: two-factor sign-in protects it.' },
+			400
+		)
+	}
+	const quota = await takeRateLimit(
+		c.env.DB,
+		`2fa_settings:${accountId}`,
+		TWO_FACTOR_GUESSES_PER_ACCOUNT,
+		TWO_FACTOR_GUESS_WINDOW_SECONDS
+	)
+	if (!quota.allowed) {
+		return c.json({ success: false, error: 'Too many attempts. Wait a few minutes.' }, 400)
+	}
+	const password = typeof body.password === 'string' ? body.password : ''
+	if (!(await verifyPassword(password, hash))) {
+		return c.json({ success: false, error: 'Your password is incorrect.' }, 400)
+	}
+	return null
+}
+
+/**
  * Issue the same token body every other grant returns, for an account that has
  * already been authenticated — here, because the player approved a Studio code
  * on the website. Studio reads `expires_in` as seconds (`TimeSpan.FromSeconds`).
@@ -514,12 +749,13 @@ async function issueSession(
 	const roleAccount = await getAccount(c.env.DB, accountId)
 	if (!roleAccount) return oauthError(c, 'invalid_grant', 'account no longer exists')
 
+	const roles = await tokenRoles(c.env, roleAccount)
 	const accessToken = await generateToken(
 		String(accountId),
 		roleAccount.platformId ?? '',
 		accountPlatform(roleAccount),
 		jwtSecret,
-		accountRoles(roleAccount, await hasStudioAccess(c.env.DB, roleAccount, c.env.STUDIO_ROLLOUT)),
+		roles,
 		accountPrivileges(roleAccount),
 		GAME_VERSION,
 		roleAccount.hasPlus === true
@@ -527,8 +763,9 @@ async function issueSession(
 	const refreshToken = await issueRefreshToken(c.env.DB, accountId)
 	await setLastLoginTime(c.env.DB, accountId, new Date().toISOString())
 	await setLoginContext(c.env.DB, accountId, { ip: clientIp })
+	await recordAccountIp(c.env.DB, accountId, clientIp, { country: requestCountry(c.req.raw) })
 
-	const staffRoles = STAFF_ROLES.filter((role) => holdsRole(roleAccount, role))
+	const staffRoles = STAFF_ROLES.filter((role) => roles.includes(role))
 	if (staffRoles.length > 0) {
 		try {
 			await writeAuditLog(c.env.DB, {
@@ -577,8 +814,9 @@ async function issueSession(
  * Creating an account when the identity opens none is deliberate — it is the Discord
  * sign-up — and takes the same guards `create_account` does for a verified platform
  * identity: the evasion arms (a banned player's next move is a new account), the per-IP
- * cap (`www` forwards the browser's real address over the service binding) and the
- * per-identity cap. NOT the PASSWORD_SIGNUP switch: that exists because a password account
+ * cap (`www` forwards the browser's real address over the service binding), the
+ * per-identity cap, and the minimum account age (platform-age.ts: a Discord user made
+ * under 30 days ago is refused). NOT the PASSWORD_SIGNUP switch: that exists because a password account
  * has no identity but its address, and this one has a Discord user Discord itself vouched
  * for, one account per user. The new account carries no `platform`/`platformId` on its
  * blob — only the link — so its DTO and token read like a password account's and the
@@ -645,6 +883,14 @@ async function identityAssertionGrant(c: Context<App>, body: Record<string, unkn
 	) {
 		logger.info('identity signup rejected: per-IP account limit', { ip: clientIp })
 		return oauthError(c, 'invalid_grant', 'too many accounts created from this network')
+	}
+	const age = await checkPlatformAccountAge(c.env, identity.platform, identity.platformId)
+	if (!age.allowed) {
+		logger.info('identity signup rejected: platform account age', {
+			platform: identity.platform,
+			reason: age.reason,
+		})
+		return oauthError(c, 'invalid_grant', age.description)
 	}
 
 	const account = await createAccount(c.env.DB, {
@@ -897,6 +1143,9 @@ const app = new Hono<App>()
 				'APKs: with no Meta SDK they have no real identity to ask about and stall on an',
 				'empty picker. It consults nothing and returns one canned, non-redeemable entry',
 				'with `requirePassword: true`, sending the build to username/password login.',
+				'Platform `6` (Google Play / Android) is stubbed the same way for EVERY id — no',
+				'Android identity can be verified, so each lookup answers one canned,',
+				'non-redeemable `requirePassword: true` entry echoing the id asked about.',
 				'Older clients GET this; the 20250424.01 build POSTs it with a',
 				'`deviceId` / `platformAuth` / `time` form body attesting the platform session.',
 				'That body is accepted and ignored — both methods answer identically from the',
@@ -921,7 +1170,7 @@ const app = new Hono<App>()
 			responses: {
 				200: json(
 					CachedLogin.or(FakeCachedLogin).array(),
-					'Matching accounts; `[]` if none. The canned entry for `1/1`.'
+					'Matching accounts; `[]` if none. The canned entry for `1/1` and for any `6/:id`.'
 				),
 			},
 		}),
@@ -942,6 +1191,11 @@ const app = new Hono<App>()
 			// their pickers.
 			if (platformInt === PlatformType.Oculus && id === SIDELOAD_PLATFORM_ID) {
 				return c.json([FAKE_OCULUS_CACHED_LOGIN])
+			}
+			// ANDROID: every id, not one placeholder. No Google Play identity is verifiable, so
+			// none is ever linked and there are no genuine links for this to shadow.
+			if (platformInt === PlatformType.GooglePlay) {
+				return c.json([fakeAndroidCachedLogin(id)])
 			}
 			// Listed straight from the link table, which is also what the `cached_login`
 			// grant authorizes against — so the picker can't offer an account the grant
@@ -1107,7 +1361,21 @@ const app = new Hono<App>()
 				'that verifies, that identity is LINKED to the account — this is how a player who',
 				'signed up on one platform gets a cached login on a second device. The login is',
 				'never failed over the link: an unverifiable proof (or one over the per-identity',
-				'cap) just leaves the account without a cached login there.',
+				'cap) just leaves the account without a cached login there. `require_password=true`',
+				'opts out of the link: the login succeeds and the identity is left unlinked.',
+				'',
+				'**Two-factor sign-in** (opt-in per account, set on the website through',
+				'`/account/me/2fa/*`). A `password` grant on an account with a second factor is held',
+				'once the password verifies, answered with an OAuth `error` the client acts on:',
+				'`continue_2fa` (authenticator app) or `security_code required` (a code emailed to the',
+				'account). The client re-POSTs the same form plus `2fa_code` / `security_code`,',
+				'echoing `login_context`; the password is re-proven every time. A wrong code answers',
+				'`invalid 2fa_code` / `invalid security_code` (a wrong emailed code is spent, and a',
+				'fresh one mailed). TOTP is RFC 6238 (SHA-1, 6 digits, 30 s, ±1 step), and a code is',
+				'never accepted twice. Guesses are capped per pending sign-in (5) and per account (10',
+				'per 15 minutes). Only the password grant is held: `cached_login` is a device the',
+				'player linked by passing a password sign-in, `refresh_token` continues a session that',
+				'already passed, and the website’s Discord sign-in vouches for itself.',
 				'',
 				'**Platform identity.** An account can be reached from several platform identities;',
 				'the links are the one thing both the picker and `cached_login` consult, and only a',
@@ -1129,7 +1397,7 @@ const app = new Hono<App>()
 				'powers refresh on every login and every refresh grant. `junior` rides along for an',
 				'account flagged `isJunior`. `screenshare` requires a staff grant on the Studio Access',
 				'page. `betastudio` is stamped',
-				'from the account’s `hasStudio` flag (staff set it on the website) or from a Discord',
+				'from the account’s `betastudio` role (staff grant it on the website) or from a Discord',
 				'link holding a role in the `STUDIO_ROLLOUT` var. RecFlare Studio',
 				'treats that claim as permission to upload; `developer` does not confer it. A junior',
 				'also carries',
@@ -1267,7 +1535,9 @@ const app = new Hono<App>()
 			// The client's real IP, per Cloudflare (the client can't spoof CF-Connecting-IP —
 			// the edge sets it — unlike X-Forwarded-For, which is why we don't read that).
 			// Recorded as the immutable `signupIp` at creation and as `lastLoginIp` on every
-			// login; both feed the per-IP signup cap. Absent (empty) outside the CF edge.
+			// login; both feed the per-IP signup cap. Every grant also adds it to the account's
+			// `account_ip` history (below), which the ban-evasion IP arm matches on. Absent
+			// (empty) outside the CF edge.
 			const clientIp = c.req.header('cf-connecting-ip') ?? ''
 
 			// The support gate (see UNSUPPORTED_BUILD_DESCRIPTION): a posted build this server
@@ -1503,6 +1773,23 @@ const app = new Hono<App>()
 						400
 					)
 				}
+				// Last, because it may ask Steam: the platform account itself has to be old
+				// enough (platform-age.ts). Password/anonymous signups have none to age.
+				if (verifiedPlatformId !== null) {
+					const age = await checkPlatformAccountAge(
+						c.env,
+						verifiedPlatform ?? 0,
+						verifiedPlatformId
+					)
+					if (!age.allowed) {
+						logger.info('signup rejected: platform account age', {
+							platform: verifiedPlatform,
+							platformId: verifiedPlatformId,
+							reason: age.reason,
+						})
+						return c.json({ error: 'invalid_grant', error_description: age.description }, 400)
+					}
+				}
 
 				// Bind the platform identity ONLY when the platform proved it (a Steam ticket or
 				// a Meta-validated nonce). A password/anonymous create_account (no platform)
@@ -1594,6 +1881,12 @@ const app = new Hono<App>()
 					resolvedId = (await getAccountByUsername(c.env.DB, postedUsername))?.accountId ?? null
 				}
 				if (resolvedId === null) {
+					// Field NAMES only, never values: this is where a grant this server doesn't
+					// know lands, and the names are how an unimplemented one gets recognised.
+					logger.info('token request named no account', {
+						grantType,
+						fields: Object.keys(body).sort(),
+					})
 					return c.json(
 						{ error: 'invalid_request', error_description: 'account_id or username is required' },
 						400
@@ -1610,12 +1903,21 @@ const app = new Hono<App>()
 						400
 					)
 				}
+				// Two-factor sign-in (opt-in, two-factor.ts): held here, after the password and
+				// before the link and the login are recorded below. Only this grant is held —
+				// see the route description for why cached_login, refresh_token and the
+				// website's identity_assertion are not.
+				const challenge = await secondFactorChallenge(c, body, resolvedId)
+				if (challenge) return challenge
 				accountId = String(resolvedId)
 				// The password proved the account; the platform proof (when the client sent one
 				// and it verified) proves the device's platform identity. Linking the two is
 				// what gives a player who signed up on Steam a cached login on their headset —
 				// they type their password once there, and never again.
-				if (verifiedPlatformId !== null) {
+				// `require_password=true` is the client declining exactly that: this sign-in is
+				// to stay a password one, so it links nothing and the next launch asks again.
+				// It only withholds a NEW link; one that already exists is left alone.
+				if (verifiedPlatformId !== null && body.require_password !== 'true') {
 					await linkLoginIdentity(
 						c.env.DB,
 						resolvedId,
@@ -1719,15 +2021,13 @@ const app = new Hono<App>()
 				platform = accountPlatform(roleAccount)
 				platformId = roleAccount.platformId ?? ''
 			}
+			const roles = await tokenRoles(c.env, roleAccount)
 			const accessToken = await generateToken(
 				accountId,
 				platformId,
 				platform,
 				jwtSecret,
-				accountRoles(
-					roleAccount,
-					await hasStudioAccess(c.env.DB, roleAccount, c.env.STUDIO_ROLLOUT)
-				),
+				roles,
 				accountPrivileges(roleAccount),
 				version,
 				// Rec Room Plus, off the same account read as the roles above — `econ` decides the
@@ -1740,6 +2040,16 @@ const app = new Hono<App>()
 			// Issue a fresh, persisted refresh token (single-use; the client redeems it via
 			// grant_type=refresh_token). A refresh grant thus rotates its token.
 			const refreshToken = await issueRefreshToken(c.env.DB, Number(accountId))
+
+			// EVERY grant adds the address it came from to the account's IP history — a
+			// refresh included, unlike `lastLoginIp` (written in the login branches above),
+			// which records logins only. A refresh is the one grant that sees an address
+			// change mid-session, and the history is what the ban-evasion IP arm and the staff
+			// panel read (see @repo/domain's account-ip-db). One UPSERT, after the token is
+			// minted, so the row means a grant that actually happened.
+			await recordAccountIp(c.env.DB, Number(accountId), clientIp, {
+				country: requestCountry(c.req.raw),
+			})
 
 			// A STAFF sign-in is an audit event in its own right. What these accounts then do is
 			// recorded against them on the `audit_log` table (`notify` files every `/internal/*`
@@ -1757,9 +2067,7 @@ const app = new Hono<App>()
 			// a staffer's successful sign-in into a 500. It leaves a loud line in the worker log
 			// instead — the one thing a gap in an audit trail should never do quietly.
 			const staffRoles =
-				roleAccount && grantType !== 'refresh_token'
-					? STAFF_ROLES.filter((role) => holdsRole(roleAccount, role))
-					: []
+				grantType !== 'refresh_token' ? STAFF_ROLES.filter((role) => roles.includes(role)) : []
 			if (staffRoles.length > 0) {
 				try {
 					await writeAuditLog(c.env.DB, {
@@ -1846,6 +2154,248 @@ const app = new Hono<App>()
 
 			const ok = await setPasswordHash(c.env.DB, id, await hashPassword(newPassword))
 			if (!ok) return c.body(null, 404)
+			return c.json({ success: true })
+		}
+	)
+
+	// STUBS, NOT IMPLEMENTED. Some client calls these two paths (BestHTTP; seen in production,
+	// never in a capture) and nothing is known about what it sends or expects back. They
+	// answer the same 404 they always have, and exist only to record who asks and with which
+	// field NAMES (never values), so the real shapes can be read off the log before anything
+	// is built. They are not what the mobile client's "Remember password" uses — that is a
+	// `cached_login` grant on platform 6, which is deliberately refused: its `platform_auth`
+	// is the bare Play id, not a proof.
+	.post(
+		'/account/me/createlogintoken',
+		describeRoute({
+			tags: ['Account'],
+			summary: 'Unimplemented — logs the request and answers 404',
+			responses: { 404: { description: 'Always' } },
+		}),
+		async (c) => {
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			logger.info('unimplemented: createlogintoken', {
+				accountId: await authedId(c),
+				fields: Object.keys(body).sort(),
+				query: Object.keys(c.req.query()).sort(),
+				contentType: c.req.header('content-type') ?? '',
+			})
+			return c.notFound()
+		}
+	)
+	.delete(
+		'/cachedlogin/current',
+		describeRoute({
+			tags: ['Cached login'],
+			summary: 'Unimplemented — logs the request and answers 404',
+			responses: { 404: { description: 'Always' } },
+		}),
+		async (c) => {
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			logger.info('unimplemented: delete cachedlogin/current', {
+				accountId: await authedId(c),
+				fields: Object.keys(body).sort(),
+				query: Object.keys(c.req.query()).sort(),
+				contentType: c.req.header('content-type') ?? '',
+			})
+			return c.notFound()
+		}
+	)
+
+	// Two-factor sign-in settings (two-factor.ts). Auth-gated, for the website's account page:
+	// the game has no screen for them. Two-factor guards the PASSWORD grant, so every change
+	// needs a password on the account and re-proves it — a stolen session alone can't turn it
+	// off, or swap in an authenticator of its own. Only one factor at a time; switching means
+	// turning the current one off first. Answers `{ success, error }`, like the other forms.
+	.get(
+		'/account/me/2fa',
+		describeRoute({
+			tags: ['Account'],
+			summary: 'The caller’s two-factor sign-in settings',
+			security: [{ bearerAuth: [] }],
+			responses: {
+				200: json(TwoFactorStatus, 'Which second factor, if any, the password grant asks for'),
+				401: { description: 'Missing or invalid bearer token (empty body)' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return c.body(null, 401)
+			const [settings, account, hash] = await Promise.all([
+				getTwoFactor(c.env.DB, id),
+				getAccount(c.env.DB, id),
+				getPasswordHash(c.env.DB, id),
+			])
+			return c.json({
+				method: settings.method,
+				totpPending: settings.totpPendingSecret !== null,
+				hasEmail: Boolean(account?.email),
+				hasPassword: Boolean(hash),
+			})
+		}
+	)
+
+	.post(
+		'/account/me/2fa/totp',
+		describeRoute({
+			tags: ['Account'],
+			summary: 'Start setting up an authenticator app',
+			description: [
+				'Generates a secret and returns it with its `otpauth://` URI. Nothing changes about',
+				'sign-in until `POST /account/me/2fa/totp/confirm` posts a code from it. Refused while',
+				'any second factor is on. Calling again replaces the pending secret.',
+			].join(' '),
+			security: [{ bearerAuth: [] }],
+			responses: {
+				200: json(TotpSetupResponse, 'The secret to load into the app'),
+				400: json(ChangePasswordResponse, 'A second factor is already on'),
+				401: { description: 'Missing or invalid bearer token (empty body)' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return c.body(null, 401)
+			const settings = await getTwoFactor(c.env.DB, id)
+			if (settings.method !== 'none') {
+				return c.json(
+					{ success: false, error: 'Turn off your current two-factor method first.' },
+					400
+				)
+			}
+			const account = await getAccount(c.env.DB, id)
+			const secret = await beginTotpSetup(c.env.DB, id)
+			return c.json({
+				success: true as const,
+				secret,
+				uri: otpauthUri(secret, c.env.DOMAIN, account?.username ?? String(id)),
+			})
+		}
+	)
+
+	.post(
+		'/account/me/2fa/totp/confirm',
+		describeRoute({
+			tags: ['Account'],
+			summary: 'Turn on authenticator-app sign-in',
+			description: [
+				'Confirms the pending secret with a `code` from the app and the account `password`;',
+				'from then on the password grant answers `continue_2fa` until it is re-posted with a',
+				'`2fa_code`.',
+			].join(' '),
+			security: [{ bearerAuth: [] }],
+			requestBody: form(TwoFactorChangeRequest, 'Password and a code from the app'),
+			responses: {
+				200: json(ChangePasswordResponse, 'Authenticator sign-in is on'),
+				400: json(ChangePasswordResponse, 'Wrong password or code, or nothing pending'),
+				401: { description: 'Missing or invalid bearer token (empty body)' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return c.body(null, 401)
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			const refused = await refuseTwoFactorChange(c, id, body)
+			if (refused) return refused
+			const settings = await getTwoFactor(c.env.DB, id)
+			if (settings.method !== 'none') {
+				return c.json(
+					{ success: false, error: 'Turn off your current two-factor method first.' },
+					400
+				)
+			}
+			if (settings.totpPendingSecret === null) {
+				return c.json({ success: false, error: 'Start setting up the authenticator first.' }, 400)
+			}
+			const code = typeof body.code === 'string' ? body.code : ''
+			if (!(await confirmTotp(c.env.DB, id, code))) {
+				return c.json(
+					{ success: false, error: 'That code is incorrect. Check the app and try again.' },
+					400
+				)
+			}
+			logger.info('two-factor sign-in turned on', { accountId: id, method: 'totp' })
+			return c.json({ success: true })
+		}
+	)
+
+	.post(
+		'/account/me/2fa/email',
+		describeRoute({
+			tags: ['Account'],
+			summary: 'Turn on emailed security codes at sign-in',
+			description: [
+				'Needs a confirmed address on the account and its `password`. From then on the',
+				'password grant emails a code and answers `security_code required` until it is',
+				're-posted with a `security_code`.',
+			].join(' '),
+			security: [{ bearerAuth: [] }],
+			requestBody: form(TwoFactorChangeRequest, 'The account password'),
+			responses: {
+				200: json(ChangePasswordResponse, 'Emailed codes are on'),
+				400: json(ChangePasswordResponse, 'Wrong password, no address, or a factor is already on'),
+				401: { description: 'Missing or invalid bearer token (empty body)' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return c.body(null, 401)
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			const refused = await refuseTwoFactorChange(c, id, body)
+			if (refused) return refused
+			if ((await getTwoFactor(c.env.DB, id)).method !== 'none') {
+				return c.json(
+					{ success: false, error: 'Turn off your current two-factor method first.' },
+					400
+				)
+			}
+			const account = await getAccount(c.env.DB, id)
+			if (!account?.email) {
+				return c.json({ success: false, error: 'Add an email address to your account first.' }, 400)
+			}
+			await enableEmailTwoFactor(c.env.DB, id)
+			logger.info('two-factor sign-in turned on', { accountId: id, method: 'email' })
+			return c.json({ success: true })
+		}
+	)
+
+	.post(
+		'/account/me/2fa/disable',
+		describeRoute({
+			tags: ['Account'],
+			summary: 'Turn two-factor sign-in off',
+			description: [
+				'Needs the account `password`, and with an authenticator on, a current `code` from it.',
+				'Forgets the authenticator secret.',
+			].join(' '),
+			security: [{ bearerAuth: [] }],
+			requestBody: form(
+				TwoFactorChangeRequest,
+				'Password, plus an authenticator code if one is on'
+			),
+			responses: {
+				200: json(ChangePasswordResponse, 'Two-factor sign-in is off'),
+				400: json(ChangePasswordResponse, 'Wrong password or code'),
+				401: { description: 'Missing or invalid bearer token (empty body)' },
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return c.body(null, 401)
+			const body = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>)
+			const refused = await refuseTwoFactorChange(c, id, body)
+			if (refused) return refused
+			const settings = await getTwoFactor(c.env.DB, id)
+			if (settings.method === 'totp') {
+				const code = typeof body.code === 'string' ? body.code : ''
+				if (settings.totpSecret === null || (await matchTotp(settings.totpSecret, code)) === null) {
+					return c.json(
+						{ success: false, error: 'Enter a current code from your authenticator app.' },
+						400
+					)
+				}
+			}
+			await disableTwoFactor(c.env.DB, id)
+			logger.info('two-factor sign-in turned off', { accountId: id, was: settings.method })
 			return c.json({ success: true })
 		}
 	)
@@ -2058,8 +2608,8 @@ const app = new Hono<App>()
 	// Developer role lookup. Returns a bare JSON boolean (the client reads the body as
 	// a bool), and 404s for an unknown player — mirroring the reference API. The role
 	// is off by default and only an operator grants it (via `runx admin grant-developer`,
-	// which sets the account's isDeveloper flag); it also rides in the token's `role`
-	// claim (see accountRoles).
+	// which grants the account the `developer` role); it also rides in the token's `role`
+	// claim (see tokenRoles).
 	.get('/role/developer/:id', describeRoute(roleLookup('developer')), (c) =>
 		roleAnswer(c, 'developer', c.req.param('id'))
 	)
@@ -2071,6 +2621,20 @@ const app = new Hono<App>()
 	.get('/role/developer', describeRoute(roleFilter('developer')), (c) =>
 		roleFilterAnswer(c, 'developer')
 	)
+	.post('/role/developer', describeRoute(roleFilter('developer', 'post')), (c) =>
+		roleFilterAnswer(c, 'developer')
+	)
+
+	// Admin role lookup, mirroring developer (bare boolean, 404 for unknown player). The top
+	// of the staff hierarchy; web-granting it is impossible, so it is operator-granted only
+	// (via `runx admin grant-admin`). It rides in the token's `role` claim, and — being
+	// hierarchy-aware — an admin also answers true to the developer and moderator lookups.
+	.get('/role/admin/:id', describeRoute(roleLookup('admin')), (c) =>
+		roleAnswer(c, 'admin', c.req.param('id'))
+	)
+
+	// The admin bulk form, kept in step with developer's and moderator's.
+	.get('/role/admin', describeRoute(roleFilter('admin')), (c) => roleFilterAnswer(c, 'admin'))
 
 	// Moderator role lookup, mirroring developer (bare boolean, 404 for unknown player).
 	// Operator-granted only (via `runx admin grant-moderator`); the flag also rides in
@@ -2083,10 +2647,21 @@ const app = new Hono<App>()
 	.get('/role/moderator', describeRoute(roleFilter('moderator')), (c) =>
 		roleFilterAnswer(c, 'moderator')
 	)
+	.post('/role/moderator', describeRoute(roleFilter('moderator', 'post')), (c) =>
+		roleFilterAnswer(c, 'moderator')
+	)
 
 	// Studio queries each room owner's screenshare role before validating video players.
 	.get('/role/screenshare/:id', describeRoute(roleLookup('screenshare')), (c) =>
 		roleAnswer(c, 'screenshare', c.req.param('id'))
+	)
+
+	// Screenshare's bulk form (`/role/screenshare?id=205`), kept in step with developer's above.
+	.get('/role/screenshare', describeRoute(roleFilter('screenshare')), (c) =>
+		roleFilterAnswer(c, 'screenshare')
+	)
+	.post('/role/screenshare', describeRoute(roleFilter('screenshare', 'post')), (c) =>
+		roleFilterAnswer(c, 'screenshare')
 	)
 
 	// @guess Oculus nonce. The client asks for this before a Meta login; the exact shape
@@ -2146,4 +2721,4 @@ app.get(
 	)
 )
 
-export default app
+export default withDatabase<Env>(app)

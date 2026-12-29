@@ -79,3 +79,19 @@ export async function mergePlayerSettings(
 	const written = await putPlayerSettingsIfChanged(kv, accountId, existing, settings)
 	return { settings, written }
 }
+
+/**
+ * Whether the player wants Roomie at all — a setting of THIS server's, not one the client
+ * posts. The account page on the website writes it (`www`: `PUT /api/account/roomie`), and
+ * `api` reads it to decide `RoomieAI.System.Enabled` in the game configs it serves, which is
+ * what actually removes Roomie from the game.
+ */
+export const ROOMIE_ENABLED_SETTING = 'Recflare.Roomie.Enabled'
+
+/**
+ * Whether Roomie is on for a player with these settings. OFF unless they turned it on: a
+ * player who never touched the switch (or has no settings at all) has no Roomie.
+ */
+export function roomieEnabled(settings: PlayerSettings | null): boolean {
+	return settings?.[ROOMIE_ENABLED_SETTING] === 'true'
+}

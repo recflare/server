@@ -13,7 +13,7 @@ import {
 // The profanity filter behind `api`'s `POST /api/sanitize/v1/isPure`, imported rather
 // than copied so a name is held to the very same word list every other player-typed
 // string is.
-import { nameContainsSwears } from '../../api/src/sanitize'
+import { containsSwears, nameContainsSwears } from '../../api/src/sanitize'
 
 import type { OpenAPIV3_1 } from 'openapi-types'
 
@@ -285,7 +285,13 @@ export const PronounsRequest = z.object({
 
 export const BioRequest = z.object({
 	// Not trimmed — a bio is free text, and leading whitespace is the player's business.
-	bio: z.string().refine(isValidBio).describe('Free text, max 255; empty is allowed'),
+	// Held to the plain word filter, not `nameContainsSwears`: a bio is prose with real
+	// spaces, and splitting it at name seams would only invent words to refuse.
+	bio: z
+		.string()
+		.refine(isValidBio)
+		.refine((value) => !containsSwears(value))
+		.describe('Free text, max 255, no profanity; empty is allowed'),
 })
 
 /**

@@ -15,6 +15,7 @@ returns the editable source manifest and available build metadata.
 | `GET`  | `/cloud-builds/get-build-count-for-user` | Authenticated user's Studio build totals for the current UTC-hour rate-limit window.                                                                                                                                                                                                                                                       |
 | `POST` | `/cloud-builds/from-editor`              | Multipart Windows bundle (`windows`) and Android bundle (`android`), optional `windowsStripped` and `androidStripped`. Stores a finished build on the subroom's current published save and sets `BecameRRStudioRoomAt` the first time. Bearer required, and the token must include `betastudio`. Caller must be the creator or a co-owner. |
 | `GET`  | `/collaboration/owners-in-room`          | Account ids of the room's co-owners (creator, or a Creator/CoOwner role) whose live presence is in that `roomId` and `subRoomId`. Body: `{ success: true, error: null, value: number[] }`. Bearer required.                                                                                                                                |
+| `POST` | `/avatar-items`                          | The website's avatar bundle upload: multipart `name`, `outfitType`, `price`, then a Windows and an Android bundle pair and a thumbnail per body type (`v0_…`, `v1_…`). Stores them as a finished build would and publishes the item. Answers CORS. Needs Studio access and the avatar access bit; types 104 and 203 also need `developer`. |
 
 ## Development
 
@@ -117,3 +118,28 @@ worker for prefab support; restricted validation credentials grant no account ro
 The SDK's access override reads the target account's entitlement. Build-validation
 credentials can inspect only the current owners of their active job's room; peers
 can inspect grants only while they currently manage the same room.
+
+
+## Direct multipart artifact uploads
+
+Builds on merged recflare/server#153. Its storage signer is shared through
+`@repo/hono-helpers`; storage keeps its existing import path via a re-export.
+No video routes are changed here.
+
+Apply `migrations/0005_cloud_artifact_upload.sql` before deploying Studio. Configure
+`RECFLARE_R2_ACCOUNT_ID` using the same account as the `CDN_ASSETS` binding and
+create `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` in the shared Secrets Store.
+These are the credentials used by #153, scoped to the CDN bucket. All bindings
+must exist before deployment; literal `off` secrets disable signed uploads.
+`RECFLARE_R2_CDN_BUCKET` optionally overrides `recflare-cdn` and must match the
+binding's bucket. Keep credentials out of vars and the build worker.
+
+Deploy this server support before updating `recflare/cloud-building`. The worker
+uses its existing authenticated control connection to start an upload, request
+part URLs, and complete it. Each URL expires after 120 seconds and signs the exact
+part number, upload ID, content type, and byte length. Bundle size is capped at
+128 MiB; parts are 16 MiB (at most eight). R2 receives the bytes directly.
+Studio verifies the assembled size, UnityFS header, and SHA-256 before staging it;
+`finish` publishes only the current lease's complete artifact set. Claiming work
+cleans up abandoned sessions without deleting published artifacts. The earlier
+buffered artifact and finish routes remain available for older workers.

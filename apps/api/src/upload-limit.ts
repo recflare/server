@@ -6,12 +6,13 @@ import type { App } from './context'
 export const DEFAULT_MAX_API_UPLOAD_BYTES = 64 * 1024 * 1024
 
 /**
- * Resolve the per-file ceiling shared by API-owned image uploads. A non-positive
+ * Resolve the per-file ceiling shared by API-owned image uploads — the `MAX_API_UPLOAD_BYTES`
+ * var, which is `RECFLARE_MAX_API_UPLOAD_BYTES` in the root `.env`. A non-positive
  * setting does not disable the protection: public upload routes must always remain
  * bounded, so invalid values fall back to the safe default.
  */
 export function maxApiUploadBytes(env: App['Bindings']): number {
-	const configured = intVar(env.RECFLARE_MAX_API_UPLOAD_BYTES, DEFAULT_MAX_API_UPLOAD_BYTES)
+	const configured = intVar(env.MAX_API_UPLOAD_BYTES, DEFAULT_MAX_API_UPLOAD_BYTES)
 	return configured > 0 ? configured : DEFAULT_MAX_API_UPLOAD_BYTES
 }
 

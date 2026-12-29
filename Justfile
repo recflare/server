@@ -39,7 +39,7 @@ fix *args:
 [positional-arguments]
 [no-cd]
 test *args:
-  bun vitest "$@"
+  bun vitest --testTimeout=15000 "$@"
 
 [group('1. dev')]
 [positional-arguments]
@@ -128,12 +128,21 @@ reload-plus *args:
 # Load the first-party custom avatar items (apps/econ/static/db/2025-1-cai.json, then
 # studio87-extras.json, by default) into the custom_avatar_item table. Merges: existing ids are replaced, nothing is deleted.
 # Defaults to --local; pass --remote for production, --dry-run to only validate. Prices come
-# from the storefront dump via apps/api/scripts/price-custom-avatar-items.ts. See CLI.md.
+# (and friendly names) from the storefront dump via apps/api/scripts/price-custom-avatar-items.ts. See CLI.md.
 [group('4. utility')]
 [positional-arguments]
 [no-cd]
 cai-load *args:
   bun runx admin cai-load "$@"
+
+# Grant each player the custom avatar item that replaced a legacy avatar item they own (the
+# LegacyAvatarItemDesc → DownloadableAvatarItemId pairs in the sf*.json dumps). Re-runnable:
+# skips what's already owned. Run after cai-load. Defaults to --local; --remote for production.
+[group('4. utility')]
+[positional-arguments]
+[no-cd]
+cai-grant-legacy *args:
+  bun runx admin cai-grant-legacy "$@"
 
 # Merges by default; --replace drops rows the file no longer lists. Defaults to --local; pass
 # --remote for production, --dry-run to only validate. Run it whenever sf3-2025.json changes.

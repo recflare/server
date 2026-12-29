@@ -5,18 +5,21 @@ import {
 	acceptFriendRequest,
 	addFriend,
 	countOnlineFriends,
+	countRecentNotificationsFrom,
 	createNotification,
 	deleteNotifications,
 	getAccountsByIds,
 	getMutualFriendIds,
 	getNotificationsForPlayer,
 	getRelationshipsForPlayer,
+	MAX_VOICE_VOLUME,
 	MessageType,
 	MUTUAL_FRIENDS_LIMIT,
 	RelationshipType,
 	removeFriend,
 	sendFriendRequest,
 	setRelationshipFlag,
+	setRelationshipVoiceVolume,
 } from '@repo/domain'
 import { logger } from '@repo/hono-helpers'
 
@@ -42,7 +45,9 @@ import {
 	SendMultipleMessagesRequest,
 	SuccessErrorEnvelope,
 	UNAUTHORIZED_RESPONSE,
+	UpdateVoiceVolumeRequest,
 } from '../openapi'
+import { removeUnrenderableText } from '../sanitize'
 
 import type { Context } from 'hono'
 import type {
@@ -71,6 +76,30 @@ const PLAYER_SENDABLE_MESSAGE_TYPES: ReadonlySet<number> = new Set([
 	MessageType.TextMessage,
 	MessageType.FriendCodeUsed,
 ])
+
+/**
+ * The send burst limit: at most {@link MESSAGE_BURST_LIMIT} player-sent messages per
+ * {@link MESSAGE_BURST_WINDOW_MS}, counted per recipient row (a `sendMultiple` to five
+ * players is five). Generous for what the client sends on its own — an invite reply, a
+ * DM — and far below a script's rate. Kept under `MAX_NOTIFICATIONS_PER_PLAYER` so
+ * flooding one inbox cannot trim the evidence away (see `countRecentNotificationsFrom`).
+ */
+const MESSAGE_BURST_LIMIT = 10
+const MESSAGE_BURST_WINDOW_MS = 10_000
+
+/**
+ * Whether the caller has used up their burst. Checked before a send, so a single
+ * `sendMultiple` is never refused for its own size — only for what came before it.
+ */
+async function isOverMessageBurst(c: Context<App>, fromPlayerId: number): Promise<boolean> {
+	const recent = await countRecentNotificationsFrom(
+		c.env.DB,
+		fromPlayerId,
+		[...PLAYER_SENDABLE_MESSAGE_TYPES],
+		new Date(Date.now() - MESSAGE_BURST_WINDOW_MS)
+	)
+	return recent >= MESSAGE_BURST_LIMIT
+}
 
 /**
  * Push the `MessageReceived` frame for an ALREADY-STORED message, resolving false when the
@@ -276,7 +305,7 @@ export const socialRoutes = new Hono<App>({ strict: false })
 				'Every relationship the signed-in player has, projected from their point of view — ' +
 				'a bare array. `None` rows are included: that is how an unfriending, or an ' +
 				'ignore/mute of someone you were never friends with, is recorded, and they still ' +
-				'carry the caller’s favorited/ignored/muted flags.',
+				'carry the caller’s favorited/ignored/muted flags and voice volume.',
 			security: AUTHED,
 			responses: {
 				200: json(RelationshipDto.array(), 'The caller’s relationships'),
@@ -397,14 +426,18 @@ export const socialRoutes = new Hono<App>({ strict: false })
 			if (!PLAYER_SENDABLE_MESSAGE_TYPES.has(type)) {
 				return c.json({ success: false, error: 'Invalid message type' }, 400)
 			}
+			if (await isOverMessageBurst(c, fromPlayerId)) {
+				return c.json({ success: false, error: 'You are sending messages too quickly!' }, 429)
+			}
 
 			const message = await createNotification(c.env.DB, {
 				FromPlayerId: fromPlayerId,
 				ToPlayerId: toPlayerId,
 				Type: type,
 				// `Data` stays a string, empty included — distinct from the null the types
-				// carrying no payload of their own send.
-				Data: str(body.Data) ?? '',
+				// carrying no payload of their own send. Scrubbed of what crashes the
+				// recipient's client to draw (see `removeUnrenderableText`).
+				Data: removeUnrenderableText(str(body.Data) ?? ''),
 			})
 
 			const delivered = await pushMessage(c, message)
@@ -475,7 +508,10 @@ export const socialRoutes = new Hono<App>({ strict: false })
 			if (!PLAYER_SENDABLE_MESSAGE_TYPES.has(type)) {
 				return c.json({ success: false, error: 'Invalid message type' }, 400)
 			}
-			const data = typeof body.Data === 'string' ? body.Data : ''
+			if (await isOverMessageBurst(c, fromPlayerId)) {
+				return c.json({ success: false, error: 'You are sending messages too quickly!' }, 429)
+			}
+			const data = typeof body.Data === 'string' ? removeUnrenderableText(body.Data) : ''
 
 			// Every recipient is attempted even if an earlier one fails — the reachable
 			// players get their message either way. One STORED message each, so every
@@ -705,6 +741,41 @@ export const socialRoutes = new Hono<App>({ strict: false })
 		}
 	)
 
+	// How loud the caller hears another player. Per-side like the flags above, but the
+	// client reads the updated relationship from the response, so nothing is pushed.
+	.post(
+		'/api/relationships/v2/updateVoiceVolume',
+		describeRoute({
+			tags: ['Social'],
+			summary: 'Set another player’s voice volume',
+			description:
+				'Sets how loud the caller hears `PlayerId`, as a percentage. Private to the ' +
+				'caller, and works on a player they have no relationship with.',
+			security: AUTHED,
+			requestBody: jsonBody(UpdateVoiceVolumeRequest, 'The player and their new volume'),
+			responses: {
+				200: json(RelationshipDto, 'The relationship, from the caller’s point of view'),
+				400: json(ErrorResponse, 'An invalid player id or volume, or the caller themselves'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const body = await c.req.json<Record<string, unknown> | null>().catch(() => null)
+			const target = body?.PlayerId
+			if (typeof target !== 'number' || !Number.isInteger(target) || target <= 0 || target === id) {
+				return c.json({ error: 'invalid player id' }, 400)
+			}
+			const volume = body?.VoiceVolume
+			if (typeof volume !== 'number' || !Number.isInteger(volume)) {
+				return c.json({ error: 'invalid voice volume' }, 400)
+			}
+			const clamped = Math.min(MAX_VOICE_VOLUME, Math.max(0, volume))
+			return c.json(await setRelationshipVoiceVolume(c.env.DB, id, target, clamped))
+		}
+	)
+
 	.get(
 		'/api/messages/v2/get',
 		describeRoute({
@@ -732,7 +803,12 @@ export const socialRoutes = new Hono<App>({ strict: false })
 		async (c) => {
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
-			return c.json(await getNotificationsForPlayer(c.env.DB, id))
+			// Scrubbed on the way out as well as on the send: a row stored before the send
+			// scrubbed it would otherwise crash its recipient on every login.
+			const messages = await getNotificationsForPlayer(c.env.DB, id)
+			return c.json(
+				messages.map((m) => (m.Data === null ? m : { ...m, Data: removeUnrenderableText(m.Data) }))
+			)
 		}
 	)
 	// The inbox's delete button. A POST rather than a DELETE because the ids arrive as

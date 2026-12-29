@@ -5,12 +5,16 @@ import { useWorkersLogger } from 'workers-tagged-logger'
 import {
 	Accessibility,
 	addPlayerListItem,
+	CURATED_ROWS,
 	getHotRooms,
 	getNewRooms,
 	getPlayerList,
 	getRecentlyUpdatedRooms,
+	getTrendingRooms,
 	getVisitedRooms,
+	isCuratedRowSlug,
 	removePlayerListItem,
+	withDatabase,
 } from '@repo/domain'
 import { withCleanSpec, withNotFound, withOnError } from '@repo/hono-helpers'
 import { validateAndGetAccountId } from '@repo/jwt'
@@ -44,7 +48,7 @@ import {
 import type { Context } from 'hono'
 import type { CuratedList, Room } from '@repo/domain'
 import type { CatalogKindValue } from '../../econ/src/catalog-load'
-import type { App } from './context'
+import type { App, Env } from './context'
 
 // The item catalog's sellable-rarity rule, from the worker that owns the table. Imported
 // rather than restated so a row can never offer an id the storefront omits.
@@ -193,8 +197,9 @@ const tagRow = (tag: string): RowFeed => ranked((db) => getHotRooms(db, tag, 0, 
  *
  * The three "what's happening" rows — Hot, Recently Updated, New — share one notion of
  * which rooms are eligible (public, listable, and made by a PLAYER rather than by the Coach
- * account), so none of them can show a room its siblings hide. A CATEGORY row deliberately
- * does not: `quest` is carried by five rooms on this server and every one of them is the
+ * account), so none of them can show a room its siblings hide. `activenow` and a CATEGORY
+ * row deliberately do not — `activenow` is about where players are, whoever built the room —
+ * and for a category: `quest` is carried by five rooms on this server and every one of them is the
  * Coach's, so filtering them out would leave the Quests carousel permanently empty. A
  * category row asks what a room is about, not who made it.
  *
@@ -204,6 +209,13 @@ const ROW_FEEDS: Record<string, RowFeed> = {
 	// The same ranking the rooms worker's `/rooms/hot` serves — live player count first,
 	// then engagement — so the Hot row shows the rooms people are actually in.
 	hotlist: ranked((db) => getHotRooms(db, HOT_LIST_FEED, 0, LIST_SIZE)),
+
+	// "Active now": the listable rooms somebody is standing in RIGHT NOW, busiest first — the
+	// same feed as the rooms worker's `rising` carousel. Unlike Hot, presence FILTERS here
+	// rather than merely ranks, so a room nobody is in never pads the row and a quiet server
+	// serves an empty one. And unlike the three rows around it, the Coach's rooms count: the
+	// row answers "where are people?", and the Rec Center with a crowd in it is an answer.
+	activenow: ranked((db) => getTrendingRooms(db, 0, LIST_SIZE)),
 
 	// Ordered by when each room's live scene was last PUBLISHED. A staged save doesn't
 	// count: nothing anyone else can load has changed, so it must not float the room.
@@ -232,10 +244,10 @@ const ROW_FEEDS: Record<string, RowFeed> = {
  * these ever read the token. A row here is answered from the caller's own account id; there
  * is nothing sensible to serve a caller who has no token (see the handler).
  *
- * Deliberately NOT filtered to public/listable/player-made the way the `ROW_FEEDS` rankings
- * are. This is the player's own history: a room they visited that has since gone private is
- * still a room they can get back to, and hiding it here while
- * `rooms` `GET /rooms/visitedby/me` still lists it would have the same history read two ways.
+ * Deliberately NOT filtered to listable/player-made the way the `ROW_FEEDS` rankings are.
+ * This is the player's own history: every public room they visited, plus the non-public ones
+ * they own or co-own. The filter lives in `getVisitedRooms`, so `rooms`
+ * `GET /rooms/visitedby/me` hides the same rooms.
  */
 const PERSONAL_ROW_FEEDS: Record<string, (db: D1Database, accountId: number) => Promise<Room[]>> = {
 	// Rooms the caller has been in, most recently visited first — the "Continue Playing"
@@ -243,18 +255,6 @@ const PERSONAL_ROW_FEEDS: Record<string, (db: D1Database, accountId: number) => 
 	// which every `match` matchmake stamps, and served straight from `getVisitedRooms` so this
 	// row and `rooms` `GET /rooms/visitedby/me` can never disagree about where someone has been.
 	recentlyvisited: (db, accountId) => getVisitedRooms(db, accountId, 0, LIST_SIZE),
-}
-
-/**
- * Rows that are a HAND-CURATED list in the `list` table, keyed by row slug and naming the
- * list behind it. The list is the Coach's (account 1), of the row's requested `type`, so
- * staff edit a row by editing that list's `list_item`s; its insertion order is the row's.
- *
- * The owner is pinned rather than matched on name alone: any player can create a list of any
- * name through `createlistifneeded`, and a name-only lookup would let one fill the row.
- */
-const LIST_ROWS: Record<string, string> = {
-	staffpicks: 'staffpicks',
 }
 
 /**
@@ -407,7 +407,8 @@ async function randomCatalogIds(c: Context<App>, rule: StoreRowRule): Promise<nu
 /**
  * `RecRoom.Avatars.OutfitType`, the slot a custom avatar item is worn in — the members a store
  * row filters on. The full enum is documented beside the `custom_avatar_item` schema in `api`
- * (`custom-avatar-items-db.ts`); the Roomie slots start at 500.
+ * (`custom-avatar-items-db.ts`); the Roomie slots are 500–512, in the order of the store's
+ * `Roomie*Items` carousel types (27–39).
  */
 const OutfitType = {
 	Hat: 0,
@@ -424,6 +425,19 @@ const OutfitType = {
 	TeamWrist: 203,
 	Legs: 300,
 	Feet: 301,
+	RoomieHat: 500,
+	RoomieWaist: 501,
+	RoomieEye: 502,
+	RoomieMouth: 503,
+	RoomieEquipment: 504,
+	RoomieFace: 505,
+	RoomieWrist: 506,
+	RoomieTopper: 507,
+	RoomieEar: 508,
+	RoomieHair: 509,
+	RoomieMask: 510,
+	RoomieWings: 511,
+	RoomieNose: 512,
 } as const
 
 /** Where the Roomie's slots start. A Roomie's items are not something a player wears. */
@@ -448,7 +462,31 @@ const CUSTOM_ITEM_ROW_OUTFIT_TYPES: Record<string, number[]> = {
 	footwearitems: [OutfitType.Feet],
 	bottomsitems: [OutfitType.Legs],
 	shoulderitems: [OutfitType.Shoulder],
+	// The only row that offers the Roomie's slots (all of them), which every unnamed slug
+	// leaves out.
+	roomieitems: Object.entries(OutfitType)
+		.filter(([name]) => name.startsWith('Roomie'))
+		.map(([, slot]) => slot),
 }
+
+/** The one GENERIC row of PLAYER-made stock: the store's Community category. */
+const COMMUNITY_ITEMS_ROW = 'communityitems'
+
+/**
+ * What {@link COMMUNITY_ITEMS_ROW} draws from: items built in the studio by anyone but the
+ * Coach (1), in any slot — but not custom shirts (105), which have a store tab of their own,
+ * nor room badges (1000), which are not worn. Published and priced, like every other row.
+ *
+ * All LITERALS, matching the partial `idx_custom_avatar_item_community` (api migrations/0043)
+ * term for term: bound or rephrased, SQLite stops using it and reads every record.
+ */
+const COMMUNITY_ITEMS_WHERE = [
+	'creator_account_id <> 1',
+	'accessibility <> 0',
+	'price > 0',
+	'outfit_type <> 105',
+	'outfit_type <> 1000',
+]
 
 /**
  * A random handful of custom avatar item GUIDs for one store row, read live from the
@@ -456,9 +494,9 @@ const CUSTOM_ITEM_ROW_OUTFIT_TYPES: Record<string, number[]> = {
  * Random for the reason {@link randomCatalogIds} is: nothing here ranks store items yet.
  *
  * Only what the store can actually SELL: first-party items (the Coach's — a player's own shirt
- * is not stock), published (`Accessibility` 0 is a draft, which the bag refuses), and priced. A
- * price of 0 would sell the item for nothing, so an unpriced item stays out of the store rather
- * than turning up free.
+ * is not stock; {@link COMMUNITY_ITEMS_ROW} is the exception), published (`Accessibility` 0 is
+ * a draft, which the bag refuses), and priced. A price of 0 would sell the item for nothing, so
+ * an unpriced item stays out of the store rather than turning up free.
  *
  * Empty when the table was never loaded (`just cai-load`), for the reason an empty catalog
  * draw is: a fallback would hide that behind a row that looks fine.
@@ -468,17 +506,21 @@ async function randomCustomAvatarItemIds(c: Context<App>, key: string): Promise<
 	/** Bind a value and get its placeholder, so the numbering can't drift as clauses are added. */
 	const bind = (v: string | number): string => `?${binds.push(v)}`
 
-	const where = [
-		`creator_account_id = ${bind(COACH_ACCOUNT_ID)}`,
-		'accessibility <> 0',
-		'price > 0',
-	]
-	const slots = CUSTOM_ITEM_ROW_OUTFIT_TYPES[key]
-	where.push(
-		slots === undefined
-			? `outfit_type < ${bind(ROOMIE_OUTFIT_TYPE_BASE)}`
-			: `outfit_type IN (${slots.map((t) => bind(t)).join(', ')})`
-	)
+	// Answered from the partial `idx_custom_avatar_item_store` (api migrations/0038) without
+	// loading a record. `accessibility <> 0` and `price > 0` must stay LITERALS, as written:
+	// bound or rephrased, SQLite stops matching the index and walks every Coach item again.
+	const where: string[] = []
+	if (key === COMMUNITY_ITEMS_ROW) {
+		where.push(...COMMUNITY_ITEMS_WHERE)
+	} else {
+		where.push(`creator_account_id = ${bind(COACH_ACCOUNT_ID)}`, 'accessibility <> 0', 'price > 0')
+		const slots = CUSTOM_ITEM_ROW_OUTFIT_TYPES[key]
+		where.push(
+			slots === undefined
+				? `outfit_type < ${bind(ROOMIE_OUTFIT_TYPE_BASE)}`
+				: `outfit_type IN (${slots.map((t) => bind(t)).join(', ')})`
+		)
+	}
 
 	const { results } = await c.env.DB.prepare(
 		`SELECT custom_avatar_item_id FROM custom_avatar_item WHERE ${where.join(' AND ')}
@@ -490,9 +532,9 @@ async function randomCustomAvatarItemIds(c: Context<App>, key: string): Promise<
 }
 
 /**
- * A GENERIC row's entities: first-party custom avatar items under the `1.` CustomAvatarItem
- * prefix that a Generic row's composite ids require. The store's `UnifiedAlgorithmicList`
- * sections are what ask for these, by slug.
+ * A GENERIC row's entities: custom avatar items (first-party, or players' in the Community row)
+ * under the `1.` CustomAvatarItem prefix that a Generic row's composite ids require. The store's
+ * `UnifiedAlgorithmicList` sections are what ask for these, by slug.
  *
  * Every entity is a custom avatar item today, but the row is one that CAN mix sorts — a
  * `0.<catalog_id>` purchasable item beside a `1.<guid>` — so the prefix goes on each id rather
@@ -871,7 +913,7 @@ const app = new Hono<App>()
 	// `Rooms_Battle_AlgoEndpoint_PlayHighlight_TabsTest_Explore`), and the answer is the
 	// ranked entities that fill it, which the client then resolves by id itself.
 	//
-	// `HotList`, `recentlyupdated` and `new` are ranked for real (see `ROW_FEEDS`),
+	// `HotList`, `activenow`, `recentlyupdated` and `new` are ranked for real (see `ROW_FEEDS`),
 	// `recentlyvisited` is per-caller (see `PERSONAL_ROW_FEEDS`), and a few are hand-picked id
 	// lists (see `STATIC_ROW_ENTITIES`). Every other row — an unknown key included — answers an
 	// EMPTY 200 rather than a 404, which the client renders as a row that failed to load
@@ -893,14 +935,17 @@ const app = new Hono<App>()
 				'only the IDS travel — the client resolves each room or item itself.',
 				'',
 				'`HotList`, `recentlyupdated` and `new` are ranked live off the same room tables the',
-				'`rooms` worker’s browse feeds read, so a row and its feed can’t disagree. The',
+				'`rooms` worker’s browse feeds read, so a row and its feed can’t disagree. `activenow`',
+				'serves only the public, listable rooms with a player in them right now, busiest first —',
+				'the Coach’s rooms included — and is EMPTY when nobody is in one. The',
 				'`*_algoendpoint` category rows serve the public rooms carrying one tag, busiest first.',
 				'`recentlyvisited` is per-caller and is the one row that reads the token; without one it',
 				'answers EMPTY rather than 401ing, since canned rooms would claim the caller visited',
 				'rooms they never did — and an empty carousel is what a brand-new account legitimately',
-				'has. A couple of store rows are hand-picked id lists. `staffpicks` serves the Coach’s',
-				'(account 1) list named `staffpicks` of the requested type from the `list` table, in',
-				'insertion order — empty until that list exists.',
+				'has. A couple of store rows are hand-picked id lists. `supporterpicks`, `staffpicks` and',
+				'`inkshowcase` serve the Coach’s (account 1) list of that name and the requested type from the `list`',
+				'table, in insertion order — empty until that list exists. Staff edit them on www’s',
+				'`/admin`.',
 				'',
 				'Every other row — an unknown key included — answers an EMPTY 200 rather than a 404,',
 				'which the client renders as a row that failed to load instead of one it hides.',
@@ -914,8 +959,10 @@ const app = new Hono<App>()
 				'for these, and the SLUG picks the slot by `OutfitType`: `headwearitems` hats,',
 				'`topsitems` shirts and team jerseys, `handsitems` wrists, `hairitems` hair,',
 				'`facialhairitems` beards, `waistitems` waist, `accessoriesitems` ears/eyes/neck,',
-				'`footwearitems` feet, `bottomsitems` legs, `shoulderitems` shoulders. Any other slug',
-				'draws every slot but the Roomie’s.',
+				'`footwearitems` feet, `bottomsitems` legs, `shoulderitems` shoulders, `roomieitems`',
+				'every Roomie slot (500–512). `communityitems` draws the players’ studio-built items',
+				'instead of the Coach’s, in any slot, without custom shirts (105) or room badges (1000).',
+				'Any other slug draws every slot but the Roomie’s.',
 				'`?type=4` (PurchasableItems) serves the `catalog` table instead, with BARE',
 				'`catalog_id`s: a typed row’s `Type` already says what its ids are, so only a Generic',
 				'row needs the prefix. There the SLUG picks what is drawn: `skinsitems` returns',
@@ -977,10 +1024,13 @@ const app = new Hono<App>()
 				return c.json({ Type: echoed, Entities: toEntities(rooms) })
 			}
 
-			// A hand-curated row serves its list's ids as stored. No list yet answers an empty row.
-			const listName = LIST_ROWS[key]
-			if (listName !== undefined) {
-				const list = await getPlayerList(c.env.DB, COACH_ACCOUNT_ID, echoed, listName)
+			// A hand-curated row (`CURATED_ROWS` in `@repo/domain`, which www's `/admin` edits)
+			// serves its list's ids as stored; no list yet answers an empty row. The owner is
+			// pinned to the Coach rather than matched on name alone: any player can create a list
+			// of any name through `createlistifneeded`, and a name-only lookup would let one fill
+			// the row.
+			if (isCuratedRowSlug(key)) {
+				const list = await getPlayerList(c.env.DB, COACH_ACCOUNT_ID, echoed, CURATED_ROWS[key].name)
 				return c.json({ Type: echoed, Entities: entities(list?.ItemIds ?? []) })
 			}
 
@@ -1085,4 +1135,4 @@ app.get(
 	)
 )
 
-export default app
+export default withDatabase<Env>(app)

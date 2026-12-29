@@ -95,7 +95,8 @@ export const CachedLogin = z.object({
 })
 
 /**
- * The stubbed Oculus cached login served to sideloaded APKs. Same shape as `CachedLogin`,
+ * The stubbed cached login served to sideloaded Oculus APKs and to every Android (platform
+ * 6) lookup. Same shape as `CachedLogin`,
  * but `requirePassword` is true — with no Meta SDK there is nothing to prove platform
  * ownership with, so the client falls through to username/password.
  */
@@ -192,6 +193,28 @@ export const TokenRequest = z.object({
 			'identity_assertion grant: the HS256 assertion `www` minted with the shared JWT_SECRET ' +
 				'after completing a Discord OAuth2 exchange, naming the platform and platform_id it proved'
 		),
+	login_context: z
+		.string()
+		.optional()
+		.describe(
+			'Opaque, client-chosen; echoed on every retry of a sign-in held for a second factor, ' +
+				'so the retries are counted against the same pending sign-in'
+		),
+	'2fa_code': z
+		.string()
+		.optional()
+		.describe('Password grant retry after `continue_2fa`: the authenticator app’s 6 digits'),
+	security_code: z
+		.string()
+		.optional()
+		.describe('Password grant retry after `security_code required`: the emailed 6 digits'),
+	require_password: z
+		.string()
+		.optional()
+		.describe(
+			'`true` when the client insists on a password grant: the login then does NOT link ' +
+				'the verified `platform_auth` identity to the account, so no cached login follows'
+		),
 	device_id: z
 		.string()
 		.optional()
@@ -247,6 +270,36 @@ export const ChangePasswordRequest = z.object({
 export const ChangePasswordResponse = z.object({
 	success: z.boolean(),
 	error: z.string().optional(),
+})
+
+/** `GET /account/me/2fa`. */
+export const TwoFactorStatus = z.object({
+	method: z
+		.enum(['none', 'totp', 'email'])
+		.describe('The second factor the password grant asks for; `none` when it asks for none'),
+	totpPending: z
+		.boolean()
+		.describe('An authenticator is being set up and waits on a code to confirm it'),
+	hasEmail: z.boolean().describe('The account has a confirmed address, which `email` needs'),
+	hasPassword: z.boolean().describe('Two-factor guards the password grant, so it needs one'),
+})
+
+/** `POST /account/me/2fa/totp` — the secret to load into the authenticator app. */
+export const TotpSetupResponse = z.object({
+	success: z.literal(true),
+	secret: z.string().describe('Base32 secret, for typing in by hand'),
+	uri: z.string().describe('`otpauth://totp/…` — render as a QR code for the app to scan'),
+})
+
+/** Form body for the two-factor settings changes. */
+export const TwoFactorChangeRequest = z.object({
+	password: z.string().describe('The account’s current password'),
+	code: z
+		.string()
+		.optional()
+		.describe(
+			'Confirming an authenticator: a code from it. Turning off an authenticator: a current code'
+		),
 })
 
 /** `POST /account/recoverpassword` form body — the one thing the client sends. */
@@ -319,7 +372,7 @@ export const RestrictionDto = z.object({
 	DisplayReason: z.string().nullable().describe('Reason shown to the player. Free text'),
 })
 
-export function roleLookup(role: 'developer' | 'moderator' | 'screenshare') {
+export function roleLookup(role: 'admin' | 'developer' | 'moderator' | 'screenshare') {
 	return {
 		tags: ['Roles'],
 		summary: `Whether a player has the ${role} role`,
@@ -327,7 +380,7 @@ export function roleLookup(role: 'developer' | 'moderator' | 'screenshare') {
 			role === 'screenshare'
 				? 'Returns a bare JSON boolean. Screenshare is disabled by default and requires an explicit staff grant, matching the access-token role policy; unknown accounts return 404. Studio uses this to validate room-owner video permissions.'
 				: `Returns a bare JSON boolean (\`true\`/\`false\`), not an object. Off by default and ` +
-					`granted only by an operator via \`runx admin grant-${role}\`. The same flag also rides ` +
+					`granted only by an operator via \`runx admin grant-${role}\`. The same role also rides ` +
 					`in the access token's \`role\` claim, so the client rarely needs this route.\n\n` +
 					`This is the ONE-player form. \`/role/${role}?id=\` is a different question with a ` +
 					`different answer shape — which of several players hold the role, as an array.`,
@@ -352,7 +405,10 @@ export function roleLookup(role: 'developer' | 'moderator' | 'screenshare') {
  * array of ints. Not the single lookup's boolean — a different question, so a different shape;
  * the two live side by side because the client asks both ways.
  */
-export function roleFilter(role: 'developer' | 'moderator') {
+export function roleFilter(
+	role: 'admin' | 'developer' | 'moderator' | 'screenshare',
+	verb: 'get' | 'post' = 'get'
+) {
 	return {
 		tags: ['Roles'],
 		summary: `Which of these players have the ${role} role`,
@@ -364,8 +420,15 @@ export function roleFilter(role: 'developer' | 'moderator') {
 			`answer, as is an id matching no account — neither is an error, and a query naming no ` +
 			`ids answers \`[]\`. Results keep the order the query asked in, and a repeated id ` +
 			`yields at most one entry.\n\n` +
-			`The role is off by default and granted only by an operator via ` +
-			`\`runx admin grant-${role}\`.`,
+			`The client picks the VERB by how many ids it asks about: under 100 it GETs with the ` +
+			`query string, at 100 or more it POSTs the same repeated \`id=\` as an ` +
+			`\`application/x-www-form-urlencoded\` body. Both answer the same array` +
+			(verb === 'post' ? ', and this is the POST form.' : '.') +
+			`\n\n` +
+			(role === 'screenshare'
+				? 'The role is off by default and requires an explicit staff grant on the Studio Access page.'
+				: `The role is off by default and granted only by an operator via ` +
+					`\`runx admin grant-${role}\`.`),
 		parameters: [
 			{
 				name: 'id',

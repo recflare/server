@@ -59,6 +59,10 @@ export const CURATED_LIST_SCHEMA_DDL: string[] = [
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_list_item_pair ON list_item (list_id, item_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_list_item_list ON list_item (list_id)`,
+	`CREATE TABLE IF NOT EXISTS curated_row_display (
+		list_id INTEGER PRIMARY KEY,
+		style TEXT NOT NULL CHECK(style IN ('standard','large','portrait','small','banner','scale100','fit4','fit5','fit6'))
+	)`,
 ]
 
 /**
@@ -198,6 +202,118 @@ export async function addPlayerListItem(
 }
 
 /**
+ * The discovery rows that are a HAND-CURATED list rather than a ranking: the row slug the
+ * client asks `lists` for (`/algorithmiclists/:slug`, a section's `sourceMetadata`) mapped
+ * to the list behind it. Each is the Coach's (account 1) list of that name, of rooms
+ * (`ListEntityType` 1), served in stored order. `lists` serves these and www's `/admin`
+ * edits them, both from this table, so a new curated row is one entry here.
+ *
+ * `title` is the row's `DisplayTitle` in the discovery captures, for the editor only.
+ */
+export const CURATED_ROWS = {
+	supporterpicks: { name: 'supporterpicks', title: 'Supporter Showcase' },
+	staffpicks: { name: 'staffpicks', title: 'Featured This Week' },
+	inkshowcase: { name: 'inkshowcase', title: 'Ink Showcase' },
+} as const satisfies Record<string, { name: string; title: string }>
+
+export type CuratedRowSlug = keyof typeof CURATED_ROWS
+
+/** Whether `slug` names a curated row (case-sensitive; the client's slugs are lowercase). */
+export function isCuratedRowSlug(slug: string): slug is CuratedRowSlug {
+	return Object.hasOwn(CURATED_ROWS, slug)
+}
+
+/** Who owns every curated row's list: the Coach. */
+export const CURATED_ROW_OWNER = 1
+
+/** What a curated row's list holds: rooms. */
+export const CURATED_ROW_TYPE = 1
+
+export const CURATED_ROW_STYLES = [
+	'standard',
+	'large',
+	'portrait',
+	'small',
+	'banner',
+	'scale100',
+	'fit4',
+	'fit5',
+	'fit6',
+] as const
+export type CuratedRowStyle = (typeof CURATED_ROW_STYLES)[number]
+
+export async function getCuratedRowDisplays(db: D1Database) {
+	const { results } = await db
+		.prepare(
+			`SELECT l.list_name_lower AS slug, d.style,
+		(SELECT item_id FROM list_item WHERE list_id=l.list_id ORDER BY list_item_id LIMIT 1) AS roomId
+		FROM curated_row_display d JOIN list l ON l.list_id=d.list_id
+		WHERE l.creator_account_id=?1 AND l.list_type=?2`
+		)
+		.bind(CURATED_ROW_OWNER, CURATED_ROW_TYPE)
+		.all<{ slug: string; style: CuratedRowStyle; roomId: string | null }>()
+	return results.filter((row) => isCuratedRowSlug(row.slug))
+}
+
+/**
+ * Replace a list's contents with `itemIds`, in that order, creating the list if needed —
+ * the staff editor for hand-curated rows like `staffpicks`, where the order IS the row's.
+ * Unlike {@link addPlayerListItem} this rewrites the whole set, so one call can add, remove
+ * and reorder. Duplicates keep their first position. The delete and inserts run as one
+ * batch, so a reader never sees the list half-written.
+ */
+export async function setListItems(
+	db: D1Database,
+	key: PlayerListKey,
+	itemIds: string[],
+	style?: CuratedRowStyle
+): Promise<CuratedList> {
+	await db
+		.prepare(
+			`INSERT OR IGNORE INTO list (creator_account_id, list_type, list_name,
+			                             list_description, image_name, accessibility, created_at)
+			 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6)`
+		)
+		.bind(
+			key.creatorAccountId,
+			key.type,
+			key.name,
+			DEFAULT_LIST_IMAGE,
+			key.accessibility,
+			new Date().toISOString()
+		)
+		.run()
+
+	const row = await db
+		.prepare(
+			`SELECT list_id FROM list
+			 WHERE creator_account_id = ?1 AND list_type = ?2 AND list_name_lower = lower(?3)`
+		)
+		.bind(key.creatorAccountId, key.type, key.name)
+		.first<{ list_id: number }>()
+	const listId = row!.list_id
+
+	await db.batch([
+		db.prepare('DELETE FROM list_item WHERE list_id = ?1').bind(listId),
+
+		...(style === undefined
+			? []
+			: [
+					db
+						.prepare(
+							'INSERT INTO curated_row_display(list_id,style) VALUES(?1,?2) ON CONFLICT(list_id) DO UPDATE SET style=excluded.style'
+						)
+						.bind(listId, style),
+				]),
+		...[...new Set(itemIds)].map((itemId) =>
+			db.prepare('INSERT INTO list_item (list_id, item_id) VALUES (?1, ?2)').bind(listId, itemId)
+		),
+	])
+
+	return (await getPlayerList(db, key.creatorAccountId, key.type, key.name))!
+}
+
+/**
  * A player's own list, looked up the way the client asks for one:
  * `?creatorAccountId=&type=&name=`. Undefined when that player has no such list — the
  * caller decides what an absent list answers, since a static capture may cover the name.
@@ -260,4 +376,33 @@ export async function removePlayerListItem(
 		.run()
 
 	return { ok: true, list: toCuratedList(row, await getListItems(db, listId)) }
+}
+
+/**
+ * A player's SHOWCASED rooms — the hand-picked rail the game draws on their profile
+ * (`rooms`: `GET /showcase/:playerId`). Stored as one more of the player's own lists, beside
+ * `__SavedForLater_Rooms`: owned by the player, of rooms (`ListEntityType` 1), in the order
+ * they picked them. The double-underscore name keeps it out of the way of any list a player
+ * names themselves. The game has no screen that edits it; www's account page does.
+ */
+export const SHOWCASE_LIST_NAME = '__Showcase_Rooms'
+
+/** How many rooms a player may showcase. */
+export const MAX_SHOWCASED_ROOMS = 5
+
+/** The list key behind a player's showcase. Public: a showcase is on their profile. */
+export function showcaseListKey(accountId: number): PlayerListKey {
+	return {
+		creatorAccountId: accountId,
+		type: CURATED_ROW_TYPE,
+		name: SHOWCASE_LIST_NAME,
+		accessibility: 1,
+	}
+}
+
+/** A player's showcased room ids, in their order. Empty when they never picked any. */
+export async function getShowcasedRoomIds(db: D1Database, accountId: number): Promise<number[]> {
+	const key = showcaseListKey(accountId)
+	const list = await getPlayerList(db, key.creatorAccountId, key.type, key.name)
+	return (list?.ItemIds ?? []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
 }

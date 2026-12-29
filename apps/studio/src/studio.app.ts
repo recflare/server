@@ -7,23 +7,26 @@ import {
 	getPlayerIdsInRoomSubRoom,
 	getRoomCoOwnerIds,
 	getSubRoom,
+	withDatabase,
 } from '@repo/domain'
-import { withNotFound, withOnError } from '@repo/hono-helpers'
+import { withDefaultCors, withNotFound, withOnError } from '@repo/hono-helpers'
 import {
-	isStaff,
+	can,
+	PERMISSIONS,
 	studioBuildValidationId,
 	validateAndGetAccountId,
 	validateAndGetRoles,
 } from '@repo/jwt'
 
 import { hasStudioAccess } from '../../auth/src/platform-db'
+import { uploadAvatarItemHandler } from './avatar-upload'
 import cloudBuilds from './cloud-builds'
 import distribution from './distribution'
 import { getUserBuildCount, listCloudBuilds, storeLocalCloudBuild } from './local-builds'
 import { parseMultipart } from './multipart'
 
 import type { Context } from 'hono'
-import type { App } from './context'
+import type { App, Env } from './context'
 import type { FormFields } from './multipart'
 
 /**
@@ -179,6 +182,12 @@ const app = new Hono<App>()
 	.route('/', cloudBuilds)
 	.route('/', distribution)
 
+	// The website's avatar bundle upload. A browser calls it, so it answers CORS: `*` is safe
+	// here because it authenticates with the bearer token in `Authorization`, never a cookie,
+	// so there is no ambient credential for a hostile page to ride. Do not add cookie auth.
+	.use('/avatar-items', withDefaultCors())
+	.post('/avatar-items', uploadAvatarItemHandler)
+
 	.get('/', async (c) => {
 		return c.text('hello, world!')
 	})
@@ -211,13 +220,20 @@ const app = new Hono<App>()
 			const account = await getAccount(c.env.DB, id)
 			roles = (await hasStudioAccess(c.env.DB, account, c.env.STUDIO_ROLLOUT)) ? ['betastudio'] : []
 		}
-		if (caller !== null && caller !== id && !isStaff(roles)) {
+		if (caller !== null && caller !== id && !(await can(roles, PERMISSIONS.STUDIO_GRANTS_VIEW))) {
 			// The SDK validates a registry against every owner of its room. Allow
 			// peers to inspect grants only when both currently manage the same room.
 			const shared = await c.env.DB.prepare(
-				`SELECT 1 FROM room r WHERE
-			 (r.creator_account_id=?1 OR EXISTS (SELECT 1 FROM json_each(r.data,'$.Roles') role WHERE json_extract(role.value,'$.AccountId')=?1 AND json_extract(role.value,'$.Role') IN (30,255))) AND
-			 (r.creator_account_id=?2 OR EXISTS (SELECT 1 FROM json_each(r.data,'$.Roles') role WHERE json_extract(role.value,'$.AccountId')=?2 AND json_extract(role.value,'$.Role') IN (30,255))) LIMIT 1`
+				// Each side is the rooms an account manages: created (idx_rooms_creator) or held
+				// at CoOwner/Creator in `room_role` (its primary key). A `json_each` over
+				// `room.data` here parsed every room's blob, twice, on every call.
+				`SELECT 1 FROM (
+				   SELECT room_id FROM room WHERE creator_account_id = ?1
+				   UNION SELECT room_id FROM room_role WHERE account_id = ?1 AND role IN (30, 255)
+				 ) WHERE room_id IN (
+				   SELECT room_id FROM room WHERE creator_account_id = ?2
+				   UNION SELECT room_id FROM room_role WHERE account_id = ?2 AND role IN (30, 255)
+				 ) LIMIT 1`
 			)
 				.bind(caller, id)
 				.first()
@@ -321,4 +337,4 @@ const app = new Hono<App>()
 		})
 	})
 
-export default app
+export default withDatabase<Env>(app)

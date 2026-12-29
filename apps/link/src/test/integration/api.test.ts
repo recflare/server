@@ -88,16 +88,20 @@ describe('POST /actionlink', () => {
 		extraDataId: '174',
 	}
 
-	it('answers a bare JSON string code and stores what the client sent', async () => {
+	it('answers a full share URL as a JSON string and stores what the client sent', async () => {
 		for (const body of [ROOM, CLUB, EVENT]) {
 			const before = Date.now()
 			const res = await actionlink(950001, body)
 			expect(res.status).toBe(200)
 			expect(res.headers.get('content-type')).toContain('application/json')
 			const text = await res.text()
-			const code = JSON.parse(text) as unknown
+			const url = JSON.parse(text) as string
+			const parsed = new URL(url)
+			expect(parsed.origin).toBe('https://rec.example.com')
+			expect(parsed.pathname).toBe('/')
+			const code = parsed.searchParams.get('a')
 			expect(typeof code).toBe('string')
-			expect(text).toBe(JSON.stringify(code))
+			expect(text).toBe(JSON.stringify(url))
 			expect(code).toMatch(/^[A-Z2-9]{6}$/)
 
 			const row = await getLink(env.DB, code as string)
@@ -129,6 +133,44 @@ describe('POST /actionlink', () => {
 		expect((await actionlink(950003, noType)).status).toBe(400)
 		expect((await actionlink(950003, { ...ROOM, validHours: '0' })).status).toBe(400)
 		expect((await actionlink(950003, { ...ROOM, validHours: 'soon' })).status).toBe(400)
+	})
+})
+
+describe('GET /actionlink/:code', () => {
+	const EVENT_DATA = '{"ExtraJson":"{\\u0022PlayerEventId\\u0022:385}","Platform":0,"Type":4}'
+
+	it('answers the bare { CreatorPlayerId, Data, IsValid } object for a minted code', async () => {
+		const url = (await (
+			await actionlink(205, {
+				data: EVENT_DATA,
+				validHours: '8640',
+				codeType: '4',
+				extraDataId: '385',
+			})
+		).json()) as string
+		const code = new URL(url).searchParams.get('a')!
+		const res = await SELF.fetch(`${ORIGIN}/actionlink/${code}`)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toStrictEqual({
+			CreatorPlayerId: 205,
+			Data: EVENT_DATA,
+			IsValid: true,
+		})
+	})
+
+	it('marks an expired code invalid', async () => {
+		await env.DB.prepare(
+			`INSERT INTO link (code, creator_account_id, code_type, extra_data_id, data, valid_hours, created_at, expires_at)
+			 VALUES ('OLD234', 205, 4, 385, ?1, 1, '2020-01-01T00:00:00.000Z', '2020-01-01T01:00:00.000Z')`
+		)
+			.bind(EVENT_DATA)
+			.run()
+		const res = await SELF.fetch(`${ORIGIN}/actionlink/OLD234`)
+		expect(await res.json()).toMatchObject({ IsValid: false })
+	})
+
+	it('404s an unknown code', async () => {
+		expect((await SELF.fetch(`${ORIGIN}/actionlink/ZZZZZZ`)).status).toBe(404)
 	})
 })
 

@@ -1,13 +1,24 @@
 import { Hono } from 'hono'
 import { useWorkersLogger } from 'workers-tagged-logger'
 
+import { withDatabase } from '@repo/domain'
 import { getAccount, updateAccount } from '@repo/domain/src/accounts-db'
 import { PlatformType } from '@repo/domain/src/enums'
-import { countOnlinePlayers } from '@repo/domain/src/presence-db'
+import {
+	mergePlayerSettings,
+	readPlayerSettings,
+	ROOMIE_ENABLED_SETTING,
+	roomieEnabled,
+} from '@repo/domain/src/player-settings-kv'
+import { countOnlinePlayers, getOnlineSnapshot } from '@repo/domain/src/presence-db'
+import { revokeRole } from '@repo/domain/src/roles-db'
 import { getStatSeries } from '@repo/domain/src/stats-db'
 import { intVar, logger, withDefaultCors, withOnError } from '@repo/hono-helpers'
-import { generateIdentityAssertion, validateAndGetAccountId } from '@repo/jwt'
+import { generateIdentityAssertion, PERMISSIONS, validateAndGetAccountId } from '@repo/jwt'
 
+// The ban resolution `api` enforces, so a ban that would block this account at login also
+// blocks it from being deleted (and so from shedding the platform links evasion matches on).
+import { banEvasionMatch, resolveBan } from '../../api/src/bans-db'
 // The `platform_account` link table, owned (and migrated) by the `auth` worker. A claimed
 // Discord identity is stored there as a PlatformType.Discord link — it is an account ↔
 // external identity exactly like the Steam and Meta ones, and unlike a field on the
@@ -21,6 +32,7 @@ import {
 	isPlatformIdentityLinked,
 	linkPlatformIdentity,
 	recordFirstRoles,
+	unlinkAllPlatforms,
 	unlinkPlatform,
 } from '../../auth/src/platform-db'
 // The signup grant's default and the Discord supporter gift, both `econ`'s. The gift is
@@ -45,30 +57,41 @@ import {
 import { refreshDiscordRoles } from './discord-roles'
 import { docsPage, fetchSpec } from './docs'
 import { privacyPage } from './privacy'
+import { setShowcaseHandler } from './showcase'
 import {
 	addUsernameChangeHandler,
 	banReportHandler,
 	bansInForceHandler,
 	clearDormHandler,
+	clearIpsHandler,
 	clearPasswordHandler,
-	clearRoomInstancesHandler,
-	createReportHandler,
+	deleteReportHandler,
+	featuredRoomsHandler,
+	getCuratedRowHandler,
 	getReportHandler,
 	giftItemHandler,
 	giftOnlineTokensHandler,
 	giftRoleTokensHandler,
+	giftRoomConsumableHandler,
 	giftRoomTokensHandler,
 	giftTokensHandler,
 	giftXpHandler,
 	grantPlusHandler,
 	linkedAccountsHandler,
+	listAccountFlagsHandler,
+	listCuratedRowsHandler,
+	listStaffRolesHandler,
+	markImagesInvisibleHandler,
 	playerHistoryHandler,
-	requireDeveloper,
+	requirePermission,
 	requireStaff,
 	runDiscordRoleGiftHandler,
 	sandboxStatusHandler,
 	searchReportsHandler,
+	setAccountFlagsHandler,
+	setCuratedRowHandler,
 	setSandboxHandler,
+	setStaffRoleHandler,
 	syncDiscordRolesHandler,
 	topReportedHandler,
 } from './staff'
@@ -81,15 +104,19 @@ import {
 import { passwordSignupOpen, turnstileKeys, verifyTurnstile } from './turnstile'
 import {
 	accountsBase,
+	aiBase,
 	apiBase,
 	authBase,
 	cdnBase,
+	chatBase,
 	imgBase,
+	matchBase,
 	notifyBase,
 	postAuthForm,
 	readAuthError,
 	roomsBase,
 	storageBase,
+	studioBase,
 } from './upstream'
 
 import type { Context } from 'hono'
@@ -226,8 +253,14 @@ const app = new Hono<App>()
 				img: imgBase(c.env),
 				notify: notifyBase(c.env),
 				rooms: roomsBase(c.env),
+				match: matchBase(c.env),
 				cdn: cdnBase(c.env),
 				storage: storageBase(c.env),
+				studio: studioBase(c.env),
+				chat: chatBase(c.env),
+				// The Roomie API key card on the account page saves and removes the player's key
+				// on `ai` directly; nothing about the key passes through www.
+				ai: aiBase(c.env),
 			},
 		})
 	})
@@ -289,6 +322,29 @@ const app = new Hono<App>()
 			points: buckets.map((b) => ({ t: b.t, players: b.peak })),
 		})
 	})
+
+	// The live breakdown: the `/server-status` head-count split by platform, by client
+	// build and by room, for the Discord status bot (github.com/recflare/status) and any
+	// status page that wants more than one number. It exists so that bot can be a plain
+	// HTTP client — it used to run these queries itself, on database credentials of its own.
+	// Public and CORS-open on the same terms as `/server-status`.
+	//
+	// `rooms` names only listable public rooms (see getOnlineSnapshot), so `players` minus
+	// their sum is everyone in a lobby, a dorm or a private room. `queriedAt` is epoch
+	// seconds, there so a poller can print when the numbers were true rather than when it
+	// got around to posting them.
+	.get('/api/stats/live', withDefaultCors(), async (c) => {
+		const now = Math.floor(Date.now() / 1000)
+		const snapshot = await getOnlineSnapshot(c.env.DB, now)
+		// Presence moves on a heartbeat, not by the second, and the bot polls every few
+		// minutes; a minute of cache keeps a page full of viewers from each costing a scan.
+		c.header('cache-control', 'public, max-age=60')
+		return c.json({ status: 'online', ...snapshot, queriedAt: now })
+	})
+
+	// The homepage's row of featured rooms: the `staffpicks` curated row, public rooms only
+	// (src/staff.ts). Public and same-origin — only the SPA reads it.
+	.get('/api/featured-rooms', featuredRoomsHandler)
 
 	// ---- Signup -------------------------------------------------------------
 
@@ -505,12 +561,12 @@ const app = new Hono<App>()
 	 * (which shows the same flag from `/api/benefits/status` so it can say so before anyone
 	 * presses anything).
 	 *
-	 * The grants the link carried go with it. `hasPlus` and `hasStudio` are both cleared:
+	 * The grants the link carried go with it. `hasPlus` and the `betastudio` role are both cleared:
 	 * the Discord roles are what the claim granted Plus for and what the Studio rollout reads,
 	 * and a player taking the link off is giving that proof back — unlike a role that merely
 	 * lapses, which the claim deliberately never revokes for. This clears an operator's
-	 * grant too (`runx admin grant-plus`/`grant-studio` write the same flags, and nothing on
-	 * the row says which wrote them); the page warns, and staff can re-grant. Both reach the
+	 * grant too (`runx admin grant-plus`/`grant-studio` write the same flag and role, and
+	 * nothing says which wrote them); the page warns, and staff can re-grant. Both reach the
 	 * game on the NEXT token, like every account flag.
 	 *
 	 * What it does NOT do is forget that the account has claimed. A link with roles recorded
@@ -547,19 +603,20 @@ const app = new Hono<App>()
 		if (removed.length === 0) {
 			return c.json({ error: 'No Discord account is linked to this account.' }, 404)
 		}
-		// One write: remember the claim (when there was one), and take back what the link
-		// carried. `undefined` drops the key from the blob, which is how "no Plus" is spelled.
+		// Remember the claim (when there was one), and take back what the link carried.
+		// `undefined` drops the key from the blob, which is how "no Plus" is spelled; Studio
+		// access is the `betastudio` role, a row of its own.
 		await updateAccount(c.env.DB, accountId, {
 			hasClaimedDiscord: claimed || account.hasClaimedDiscord === true ? true : undefined,
 			hasPlus: undefined,
-			hasStudio: undefined,
 		})
+		const hadStudio = await revokeRole(c.env.DB, accountId, 'betastudio')
 		logger.info('unlinked a discord from an account', {
 			accountId,
 			links: removed.length,
 			claimed,
 			hadPlus: account.hasPlus === true,
-			hadStudio: account.hasStudio === true,
+			hadStudio,
 		})
 		return c.json({
 			hasPlus: false,
@@ -778,17 +835,26 @@ const app = new Hono<App>()
 		})
 	})
 
-	// Whether the signed-in account has studio upload access (`hasStudio`). The page
+	// Whether the signed-in account has studio upload access (the `betastudio` role). The page
 	// Studio opens (`/settings/recroomstudio`) asks this; it does not list anyone
-	// else. Staff manage the flag on the routes below.
+	// else. Staff manage the role on the routes below.
 	/**
-	 * Mark the caller's account for deletion. A MARK only: `isDeleted` and `deletedAt` go on
-	 * the account blob and nothing else changes — no row is removed, the session stays
-	 * valid, and the game keeps serving the account. Reversal is meant to be the player
-	 * signing in again (a `lastLoginTime` later than `deletedAt`), which is why there is no
-	 * "undo" here and why this never touches `auth`. Idempotent: re-posting keeps the
-	 * ORIGINAL `deletedAt`, so a second click can't push the mark past a login that already
-	 * reversed it.
+	 * Mark the caller's account for deletion. `isDeleted` and `deletedAt` go on the account
+	 * blob, and every `platform_account` link (Steam, Meta, Discord) is removed, so those
+	 * identities can no longer sign into it and are free for another account. Nothing else
+	 * is removed and the session stays valid. Reversal is meant to be the player signing in
+	 * again (a `lastLoginTime` later than `deletedAt`) — which, with the links gone, only
+	 * a password or email sign-in can do. There is no "undo" here.
+	 *
+	 * Idempotent: re-posting keeps the ORIGINAL `deletedAt`, so a second click can't push
+	 * the mark past a login that already reversed it, but it still removes any link made
+	 * since.
+	 *
+	 * Removing a Discord link follows `/api/benefits/unlink`: the claim is remembered
+	 * (`hasClaimedDiscord`) and the Plus/Studio it carried are taken back.
+	 *
+	 * Refused (403) while any ban reaches the account — its own, or a linked account's under
+	 * `BAN_EVASION_MATCH` — so a banned player can't shed the links evasion matching uses.
 	 */
 	.post('/api/account/delete', async (c) => {
 		const accountId = await claimant(c)
@@ -797,13 +863,78 @@ const app = new Hono<App>()
 		const account = await getAccount(c.env.DB, accountId)
 		if (!account) return c.json({ error: 'No such account.' }, 404)
 
-		const deletedAt =
-			account.isDeleted === true && account.deletedAt ? account.deletedAt : new Date().toISOString()
-		if (!(account.isDeleted === true && account.deletedAt)) {
-			await updateAccount(c.env.DB, accountId, { isDeleted: true, deletedAt })
-			logger.info('a player marked their account for deletion', { accountId })
+		// A banned account — or one linked to a banned account — can't delete itself:
+		// deleting removes the platform links the ban-evasion check matches on.
+		const ban = await resolveBan(c.env.DB, accountId, {
+			arms: banEvasionMatch(c.env.BAN_EVASION_MATCH),
+		})
+		if (ban) {
+			logger.info('refused an account deletion: a ban reaches the account', {
+				accountId,
+				via: ban.via,
+				bannedAccountId: ban.bannedAccountId,
+			})
+			return c.json({ error: 'Visit the discord to appeal your ban' }, 403)
+		}
+
+		const previous = account.isDeleted === true ? account.deletedAt : undefined
+		const alreadyMarked = Boolean(previous)
+		const deletedAt = previous || new Date().toISOString()
+
+		// Asked BEFORE the links go — see `/api/benefits/unlink`.
+		const claimed = await hasRecordedRoles(c.env.DB, accountId, PlatformType.Discord)
+		const removed = await unlinkAllPlatforms(c.env.DB, accountId)
+		const hadDiscord = removed.some((l) => l.platform === PlatformType.Discord)
+
+		if (!alreadyMarked || hadDiscord) {
+			await updateAccount(c.env.DB, accountId, {
+				isDeleted: true,
+				deletedAt,
+				...(hadDiscord
+					? {
+							hasClaimedDiscord: claimed || account.hasClaimedDiscord === true ? true : undefined,
+							hasPlus: undefined,
+						}
+					: {}),
+			})
+		}
+		if (hadDiscord) await revokeRole(c.env.DB, accountId, 'betastudio')
+		if (!alreadyMarked || removed.length > 0) {
+			logger.info('a player marked their account for deletion', {
+				accountId,
+				unlinked: removed.map((l) => l.platform),
+			})
 		}
 		return c.json({ isDeleted: true, deletedAt })
+	})
+
+	// Sets the caller's profile showcase (src/showcase.ts). Read back from the game's own
+	// `rooms` `GET /showcase/:playerId`. Token-checked here for the same reason as the
+	// deletion above: www writes the row, so it decides whose row.
+	.put('/api/account/showcase', setShowcaseHandler)
+
+	// Whether the caller wants Roomie at all: the switch on the account page's Roomie AI
+	// card. Stored as a player setting (`ROOMIE_ENABLED_SETTING`, off unless turned on) that
+	// `api` reads when it serves the game configs, so it takes effect on the player's next
+	// sign-in (the 20260323 build only). Independent of the OpenAI key beside it, which lives
+	// on `ai`: off means no Roomie in the game, companion mode included, whatever key is saved.
+	.get('/api/account/roomie', async (c) => {
+		const accountId = await claimant(c)
+		if (accountId === null) return c.body(null, 401)
+		const settings = await readPlayerSettings(c.env.RECFLARE_PLAYER_SETTINGS, accountId)
+		return c.json({ enabled: roomieEnabled(settings) })
+	})
+	.put('/api/account/roomie', async (c) => {
+		const accountId = await claimant(c)
+		if (accountId === null) return c.body(null, 401)
+		const body = (await c.req.json().catch(() => null)) as { enabled?: unknown } | null
+		if (body === null || typeof body !== 'object' || typeof body.enabled !== 'boolean') {
+			return c.json({ error: 'Expected a JSON body with a boolean `enabled`' }, 400)
+		}
+		await mergePlayerSettings(c.env.RECFLARE_PLAYER_SETTINGS, accountId, {
+			[ROOMIE_ENABLED_SETTING]: String(body.enabled),
+		})
+		return c.json({ enabled: body.enabled })
 	})
 
 	.get('/api/studio-access', studioAccessStatusHandler)
@@ -823,50 +954,162 @@ const app = new Hono<App>()
 	// Registered before `/api/staff/reports/:id` so the literal path isn't captured as an
 	// id — `top-reported` is not a number, but the param route would still match it and
 	// answer a 400 instead of the list.
-	.get('/api/staff/reports/top-reported', topReportedHandler)
-	.get('/api/staff/reports', searchReportsHandler)
-	.post('/api/staff/reports', createReportHandler)
-	.get('/api/staff/reports/:id', getReportHandler)
-	.post('/api/staff/reports/:id/ban', banReportHandler)
-	.get('/api/staff/bans', bansInForceHandler)
-	.get('/api/staff/players/:id', playerHistoryHandler)
-	.get('/api/staff/players/:id/linked', linkedAccountsHandler)
+	.get(
+		'/api/staff/reports/top-reported',
+		requirePermission(PERMISSIONS.REPORTS_VIEW),
+		topReportedHandler
+	)
+	.get('/api/staff/reports', requirePermission(PERMISSIONS.REPORTS_VIEW), searchReportsHandler)
+	.get('/api/staff/reports/:id', requirePermission(PERMISSIONS.REPORTS_VIEW), getReportHandler)
+	.post('/api/staff/reports/:id/ban', requirePermission(PERMISSIONS.REPORTS_ACT), banReportHandler)
+	.delete('/api/staff/reports/:id', requirePermission(PERMISSIONS.REPORTS_ACT), deleteReportHandler)
+	.get('/api/staff/bans', requirePermission(PERMISSIONS.REPORTS_VIEW), bansInForceHandler)
+	.get('/api/staff/players/:id', requirePermission(PERMISSIONS.PLAYERS_VIEW), playerHistoryHandler)
+	.get(
+		'/api/staff/players/:id/linked',
+		requirePermission(PERMISSIONS.PLAYERS_VIEW),
+		linkedAccountsHandler
+	)
 	// The staff card on a player's profile page — account fixes the game has no endpoint for.
 	// The gifts create value from nothing, so they are developer-only, not all staff.
-	.post('/api/staff/players/:id/gift-tokens', requireDeveloper, giftTokensHandler)
+	.post(
+		'/api/staff/players/:id/gift-tokens',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftTokensHandler
+	)
 	// One id field for a custom avatar item, a skin or a consumable; the kind is resolved here.
-	.post('/api/staff/players/:id/gift-item', requireDeveloper, giftItemHandler)
-	.post('/api/staff/players/:id/gift-xp', requireDeveloper, giftXpHandler)
+	.post(
+		'/api/staff/players/:id/gift-item',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftItemHandler
+	)
+	.post('/api/staff/players/:id/gift-xp', requirePermission(PERMISSIONS.GIFTS_SEND), giftXpHandler)
 	// Everyone standing in a room, across all of its instances.
-	.post('/api/staff/rooms/:roomId/gift-tokens', requireDeveloper, giftRoomTokensHandler)
-	// Delete every live instance of a room — for one whose sessions are stuck. All staff.
-	.post('/api/staff/rooms/:roomId/clear-instances', clearRoomInstancesHandler)
-	// The account page's token drop: the same gift to everyone online at once.
-	.post('/api/staff/online/gift-tokens', requireDeveloper, giftOnlineTokensHandler)
+	.post(
+		'/api/staff/rooms/:roomId/gift-tokens',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftRoomTokensHandler
+	)
+	// Its sibling: one of a consumable to the same audience.
+	.post(
+		'/api/staff/rooms/:roomId/gift-consumable',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftRoomConsumableHandler
+	)
+	// The admin page's token drop: the same gift to everyone online at once.
+	.post(
+		'/api/staff/online/gift-tokens',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftOnlineTokensHandler
+	)
 	// Its sibling: the same gift to every account whose Discord link holds a role, offline
 	// included — the supporter cron's audience, with an operator's amount and message.
-	.post('/api/staff/discord-roles/:roleId/gift-tokens', requireDeveloper, giftRoleTokensHandler)
+	.post(
+		'/api/staff/discord-roles/:roleId/gift-tokens',
+		requirePermission(PERMISSIONS.GIFTS_SEND),
+		giftRoleTokensHandler
+	)
 	// The daily role sweep, run now and answered with its summary (halt reason included) —
 	// the cron reports only to a log line, and this is the way to see why it wrote nothing.
-	.post('/api/staff/discord-roles/sync', requireDeveloper, syncDiscordRolesHandler)
+	.post(
+		'/api/staff/discord-roles/sync',
+		requirePermission(PERMISSIONS.DISCORD_SYNC),
+		syncDiscordRolesHandler
+	)
 	// Econ's weekly supporter gift, paid now: a bonus round for everyone holding a mapped role.
-	.post('/api/staff/discord-roles/supporter-gift', requireDeveloper, runDiscordRoleGiftHandler)
+	.post(
+		'/api/staff/discord-roles/supporter-gift',
+		requirePermission(PERMISSIONS.DISCORD_SYNC),
+		runDiscordRoleGiftHandler
+	)
 	// Rec Room Plus is worth tokens and a discount, so granting it is developer-only too.
-	.post('/api/staff/players/:id/grant-plus', requireDeveloper, grantPlusHandler)
-	.post('/api/staff/players/:id/username-changes', addUsernameChangeHandler)
-	.post('/api/staff/players/:id/clear-password', clearPasswordHandler)
+	.post(
+		'/api/staff/players/:id/grant-plus',
+		requirePermission(PERMISSIONS.PLUS_GRANT),
+		grantPlusHandler
+	)
+	.post(
+		'/api/staff/players/:id/username-changes',
+		requirePermission(PERMISSIONS.PLAYERS_FIX),
+		addUsernameChangeHandler
+	)
+	.post(
+		'/api/staff/players/:id/clear-password',
+		requirePermission(PERMISSIONS.PLAYERS_FIX),
+		clearPasswordHandler
+	)
 	// Blanks the dorm's newest save so a player can go back to the 2023 client.
-	.post('/api/staff/players/:id/clear-dorm', clearDormHandler)
-	// The signed-in staff member's OWN sandbox flag: read it, and opt in or out. Self-only,
-	// so plain staff (not developer-only) — it moves nobody but the caller, and `match`
-	// honours it on their next room join.
-	.get('/api/staff/sandbox', sandboxStatusHandler)
-	.put('/api/staff/sandbox', setSandboxHandler)
-	// RecFlare Studio upload access. The same staff gate as moderation: a moderator
-	// decides who can upload, and the role lands on the player's next token.
-	.get('/api/staff/studio-access', listStudioAccessHandler)
-	.post('/api/staff/studio-access', grantStudioAccessHandler)
-	.delete('/api/staff/studio-access/:id', revokeStudioAccessHandler)
+	.post(
+		'/api/staff/players/:id/clear-dorm',
+		requirePermission(PERMISSIONS.PLAYERS_FIX),
+		clearDormHandler
+	)
+	// Forgets the player's IPs (history, signup, last login), which ban evasion matches on.
+	.post(
+		'/api/staff/players/:id/clear-ips',
+		requirePermission(PERMISSIONS.PLAYERS_FIX),
+		clearIpsHandler
+	)
+	// Griefing tools: flags every image the player has uploaded deleted, private and locked.
+	.post(
+		'/api/staff/players/:id/mark-images-invisible',
+		requirePermission(PERMISSIONS.CONTENT_MODERATE),
+		markImagesInvisibleHandler
+	)
+	// The signed-in developer's OWN sandbox flag: read it, and opt in or out. Developer-only:
+	// moderators get moderation tools and nothing else; `match` honours it on the next join.
+	.get('/api/staff/sandbox', requirePermission(PERMISSIONS.SANDBOX_USE), sandboxStatusHandler)
+	.put('/api/staff/sandbox', requirePermission(PERMISSIONS.SANDBOX_USE), setSandboxHandler)
+	// The admin page's Moderators / Influencers / Sandbox lists (`?flag=` picks one), and the
+	// setter for all three. Developer-only: two are roles, and the third
+	// moves someone else onto the sandbox Tachyon servers.
+	.get(
+		'/api/staff/account-flags',
+		requirePermission(PERMISSIONS.ACCOUNT_FLAGS_MANAGE),
+		listAccountFlagsHandler
+	)
+	.put(
+		'/api/staff/account-flags',
+		requirePermission(PERMISSIONS.ACCOUNT_FLAGS_MANAGE),
+		setAccountFlagsHandler
+	)
+	// Staff role management. Viewing the roster, and adding or removing a moderator, need
+	// `staff-role:grant-moderator` (a developer or an admin). The SETTER re-checks both the
+	// role in its body and the one the player holds: anything that makes or unmakes a
+	// developer additionally needs `staff-role:grant-developer` (admin only), and Admin is
+	// never granted or changed here (operator-only).
+	.get(
+		'/api/staff/staff-roles',
+		requirePermission(PERMISSIONS.GRANT_MODERATOR),
+		listStaffRolesHandler
+	)
+	.put(
+		'/api/staff/players/:id/staff-role',
+		requirePermission(PERMISSIONS.GRANT_MODERATOR),
+		setStaffRoleHandler
+	)
+	// RecFlare Studio / Avatar Studio / screen-share access. Developer-only: moderators get
+	// moderation tools and nothing else. The role lands on the player's next token.
+	.get(
+		'/api/staff/studio-access',
+		requirePermission(PERMISSIONS.STUDIO_ACCESS_MANAGE),
+		listStudioAccessHandler
+	)
+	.post(
+		'/api/staff/studio-access',
+		requirePermission(PERMISSIONS.STUDIO_ACCESS_MANAGE),
+		grantStudioAccessHandler
+	)
+	.delete(
+		'/api/staff/studio-access/:id',
+		requirePermission(PERMISSIONS.STUDIO_ACCESS_MANAGE),
+		revokeStudioAccessHandler
+	)
+	// The hand-curated discovery rows (`staffpicks`, `inkshowcase`, …) that `lists` serves
+	// for `/algorithmiclists/:slug`. Developer-only, like the rest of the admin page.
+	.get('/api/staff/lists', requirePermission(PERMISSIONS.LISTS_MANAGE), listCuratedRowsHandler)
+	.get('/api/staff/lists/:slug', requirePermission(PERMISSIONS.LISTS_MANAGE), getCuratedRowHandler)
+	.put('/api/staff/lists/:slug', requirePermission(PERMISSIONS.LISTS_MANAGE), setCuratedRowHandler)
 
 	// ---- Privacy policy -----------------------------------------------------
 	// Server-rendered rather than a SPA route so the page has real text without
@@ -910,4 +1153,4 @@ export const scheduled: ExportedHandlerScheduledHandler<Env> = (_controller, env
 
 // A Worker only runs `scheduled` when it's on the default export, so www takes the object
 // form the runtime requires (as `match` does for its presence sweep).
-export default { fetch: app.fetch, scheduled } satisfies ExportedHandler<Env>
+export default withDatabase<Env>({ fetch: app.fetch, scheduled })

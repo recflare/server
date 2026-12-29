@@ -1,3 +1,5 @@
+import { applyCuratedRowDisplays } from './curated-row-display'
+
 import type { Context } from 'hono'
 import type { App } from './context'
 
@@ -23,17 +25,23 @@ const SAFE_NAME = /^[A-Za-z0-9_-]+$/
  * Fetch `static/<type>.json` through the ASSETS binding. `null` when no such file is
  * published, or when the name isn't one a file could have.
  *
- * The asset response is handed back whole rather than parsed and re-serialized: it
- * already carries the right content type and an etag, so a client that sends
- * `If-None-Match` gets its 304 for free.
+ * Apply saved curated-row styles and hash the final body so style and banner-room
+ * changes invalidate conditional responses.
  */
 export async function fetchPageSource(c: Context<App>, type: string): Promise<Response | null> {
 	if (!SAFE_NAME.test(type)) return null
 
-	// Forwarding the original request keeps its conditional headers, so the binding
-	// answers 304 on a match; only the URL is rewritten to the asset's path.
-	const res = await c.env.ASSETS.fetch(new Request(new URL(`/${type}.json`, c.req.url), c.req.raw))
-	return res.ok || res.status === 304 ? res : null
+	const rows = await readSections(c, type)
+	if (rows === null) return null
+	const body = JSON.stringify(await applyCuratedRowDisplays(c.env.DB, rows))
+	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body))
+	const etag = `"${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')}"`
+	const headers = { 'content-type': 'application/json', 'cache-control': 'no-cache', etag }
+	const matches = c.req
+		.header('if-none-match')
+		?.split(',')
+		.some((tag) => tag.trim().replace(/^W\//, '') === etag || tag.trim() === '*')
+	return new Response(matches ? null : body, { status: matches ? 304 : 200, headers })
 }
 
 /**

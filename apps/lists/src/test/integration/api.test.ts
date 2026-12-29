@@ -218,6 +218,18 @@ beforeAll(async () => {
 	await seedCustomItem(CUSTOM_ITEM_EXCLUDED.free, 'Free Shirt', 101, { price: 0 })
 	await seedCustomItem(CUSTOM_ITEM_EXCLUDED.playerMade, 'Player Shirt', 101, { creator: 5 })
 	await seedCustomItem(CUSTOM_ITEM_EXCLUDED.roomie, "Roomie's Cape", 501)
+	// Players' items the Community row must leave out: a custom shirt, a room badge, a draft and
+	// an unpriced one. (`playerMade`, above, is what it should serve.)
+	for (const [i, [name, slot, over]] of (
+		[
+			['Player Tee', 105, {}],
+			['Player Badge', 1000, {}],
+			['Player Draft', 0, { accessibility: 0 }],
+			['Player Freebie', 0, { price: 0 }],
+		] as const
+	).entries()) {
+		await seedCustomItem(customItemId(900 + i), name, slot, { creator: 5, ...over })
+	}
 
 	// Creation order and publish order are deliberately near-REVERSES of each other, so the
 	// `new` row and the `recentlyupdated` row can't both be passing on the same ordering.
@@ -994,7 +1006,20 @@ it('filters the GENERIC store category rows by OutfitType', async () => {
 	expect(await names('handsitems')).toEqual(['Karate Wrist Wrap'])
 	expect(await names('bottomsitems')).toEqual(['Barista Pants'])
 	expect(await names('footwearitems')).toEqual(['Flower Sandals'])
+	// The Roomie's slots, which no other row offers, have a row of their own.
+	expect(await names('roomieitems')).toEqual(["Roomie's Cape"])
 	expect(await names('HeadwearItems')).toEqual(['Top Hat'])
+	// Players' studio items, and none of the Coach's.
+	expect(await names('communityitems')).toEqual(['Player Shirt'])
+	// Its filter must match the partial index term for term, or every draw reads the table.
+	const plan = await env.DB.prepare(
+		`EXPLAIN QUERY PLAN SELECT custom_avatar_item_id FROM custom_avatar_item
+		 WHERE creator_account_id <> 1 AND accessibility <> 0 AND price > 0
+		 AND outfit_type <> 105 AND outfit_type <> 1000 ORDER BY RANDOM() LIMIT ?1`
+	)
+		.bind(GENERIC_ROW_SIZE)
+		.all<{ detail: string }>()
+	expect(plan.results.map((r) => r.detail).join('\n')).toContain('idx_custom_avatar_item_community')
 
 	// Tops are shirts AND team jerseys, still under the row size and still without the draft,
 	// free and player-made shirts.
@@ -1251,6 +1276,31 @@ it('serves the live hot-room ranking for /algorithmiclists/HotList', async () =>
 	expect(((await lower.json()) as { Entities: unknown[] }).Entities).toEqual(body.Entities)
 })
 
+it('serves only the rooms with players in them for /algorithmiclists/activenow', async () => {
+	// Storage is shared across this file, so the players the Hot test seated are still here.
+	await env.DB.prepare('DELETE FROM presence').run()
+	// Nobody anywhere: the row is empty rather than padded with rooms nobody is in.
+	expect(await rowIds('activenow')).toEqual([])
+
+	// Three in room 2, two in room 3, one in room 4. Room 2 is the Coach's and still leads:
+	// this row is about where players are, not about who built the room.
+	await putInRoom(911, 2)
+	await putInRoom(912, 2)
+	await putInRoom(913, 2)
+	await putInRoom(914, 3)
+	await putInRoom(915, 3)
+	await putInRoom(916, 4)
+	// The private room, the dorm and the room opted out of lists are busy and still absent.
+	await putInRoom(917, 5)
+	await putInRoom(918, 6)
+	await putInRoom(919, 9)
+
+	// Exactly the occupied listable rooms, busiest first — every other public room is empty
+	// and so is not in the row at all.
+	expect(await rowIds('activenow')).toEqual(['2', '3', '4'])
+	expect(await rowIds('ActiveNow')).toEqual(['2', '3', '4'])
+})
+
 /** Fetch a discovery row and return the room ids it serves, in order. */
 async function rowIds(list: string): Promise<string[]> {
 	const res = await SELF.fetch(`${ORIGIN}/algorithmiclists/${list}?type=1`)
@@ -1340,12 +1390,17 @@ it('keeps one player’s recentlyvisited row out of another’s', async () => {
 	expect(await personalRowIds('recentlyvisited', await bearer('43'))).toEqual(['7'])
 })
 
-it('serves recentlyvisited a room the caller can still get back to, private or stock', async () => {
-	// Room 5 is private and room 2 is the Coach's — both are dropped from the RANKED rows,
+it('serves recentlyvisited every public room, and a private one only to its owner', async () => {
+	// Room 2 is the Coach's and room 9 opted out of lists — both are dropped from RANKED rows,
 	// and both belong here: this is where the caller has actually been, not a recommendation.
-	await recordVisit(44, 5, '2026-07-05T00:00:00Z')
-	await recordVisit(44, 2, '2026-07-06T00:00:00Z')
-	expect(await personalRowIds('recentlyvisited', await bearer('44'))).toEqual(['2', '5'])
+	// Room 5 is private and account 500's, so only 500 keeps it.
+	for (const player of [44, 500]) {
+		await recordVisit(player, 5, '2026-07-05T00:00:00Z')
+		await recordVisit(player, 2, '2026-07-06T00:00:00Z')
+		await recordVisit(player, 9, '2026-07-04T00:00:00Z')
+	}
+	expect(await personalRowIds('recentlyvisited', await bearer('44'))).toEqual(['2', '9'])
+	expect(await personalRowIds('recentlyvisited', await bearer('500'))).toEqual(['2', '5', '9'])
 })
 
 it('answers recentlyvisited empty for a caller with no history and no token', async () => {
@@ -1553,6 +1608,44 @@ it('serves the Coach’s `staffpicks` list for /algorithmiclists/staffpicks', as
 		Type: 1,
 		Entities: ['7', '3', '5'].map((Id) => ({ Id, Context: null })),
 	})
+})
+
+// "Ink Showcase" is the same kind of row, from its own list.
+it('serves the Coach’s `inkshowcase` list for /algorithmiclists/inkshowcase', async () => {
+	const empty = await SELF.fetch(`${ORIGIN}/algorithmiclists/inkshowcase?type=1`)
+	expect(await empty.json()).toEqual({ Type: 1, Entities: [] })
+
+	const { list_id } = (await env.DB.prepare(
+		`INSERT INTO list (creator_account_id, list_type, list_name, accessibility, created_at)
+		 VALUES (1, 1, 'inkshowcase', 1, ?1) RETURNING list_id`
+	)
+		.bind(new Date().toISOString())
+		.first<{ list_id: number }>())!
+	await env.DB.prepare('INSERT INTO list_item (list_id, item_id) VALUES (?1, ?2)')
+		.bind(list_id, '11')
+		.run()
+
+	const res = await SELF.fetch(`${ORIGIN}/algorithmiclists/inkshowcase?type=1`)
+	expect(await res.json()).toEqual({ Type: 1, Entities: [{ Id: '11', Context: null }] })
+})
+
+// "Supporter Showcase": same kind again.
+it('serves the Coach’s `supporterpicks` list for /algorithmiclists/supporterpicks', async () => {
+	const empty = await SELF.fetch(`${ORIGIN}/algorithmiclists/supporterpicks?type=1`)
+	expect(await empty.json()).toEqual({ Type: 1, Entities: [] })
+
+	const { list_id } = (await env.DB.prepare(
+		`INSERT INTO list (creator_account_id, list_type, list_name, accessibility, created_at)
+		 VALUES (1, 1, 'supporterpicks', 1, ?1) RETURNING list_id`
+	)
+		.bind(new Date().toISOString())
+		.first<{ list_id: number }>())!
+	await env.DB.prepare('INSERT INTO list_item (list_id, item_id) VALUES (?1, ?2)')
+		.bind(list_id, '13')
+		.run()
+
+	const res = await SELF.fetch(`${ORIGIN}/algorithmiclists/supporterpicks?type=1`)
+	expect(await res.json()).toEqual({ Type: 1, Entities: [{ Id: '13', Context: null }] })
 })
 
 /** The client's un-save call: DELETE the item from the list by id. */

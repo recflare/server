@@ -156,6 +156,29 @@ export async function validateAndGetPlus(request: Request, secret: string): Prom
 }
 
 /**
+ * Validate a request's bearer token and return its `rn.plat` claim — the PlatformType the
+ * caller signed in from, as a number. 4 (RecNet) is the website; the game's tokens carry
+ * the real store platform. `null` for no valid token, or one without a usable claim.
+ */
+export async function validateAndGetPlatform(
+	request: Request,
+	secret: string
+): Promise<number | null> {
+	const authHeader = request.headers.get('Authorization')
+	if (!authHeader || !authHeader.toLowerCase().startsWith('bearer ')) return null
+
+	const token = authHeader.slice('bearer '.length)
+	try {
+		const payload = await verify(token, secret, 'HS256') // checks exp/nbf/signature
+		const platform = payload['rn.plat']
+		// Stamped as a string (see generateToken).
+		return typeof platform === 'string' && /^-?\d+$/.test(platform) ? Number(platform) : null
+	} catch {
+		return null
+	}
+}
+
+/**
  * Validate a request's bearer token and return its `rn.ver` claim — the game build the
  * caller posted to `/connect/token`, stamped by {@link generateToken}. `null` when the
  * request carries no valid token, and `null` too when a valid token has no `rn.ver` (an

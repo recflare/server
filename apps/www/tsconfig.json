@@ -5,6 +5,8 @@
 		// automatic JSX runtime and the DOM libs. The worker code itself uses no DOM
 		// globals, so widening `lib` here is harmless.
 		"jsx": "react-jsx",
-		"lib": ["ESNext", "DOM", "DOM.Iterable"]
+		"lib": ["ESNext", "DOM", "DOM.Iterable"],
+		// The client's `@/` imports, aliased to src/client in vite.config.ts.
+		"paths": { "@/*": ["./src/client/*"] }
 	}
 }

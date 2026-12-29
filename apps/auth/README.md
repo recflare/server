@@ -62,10 +62,12 @@ route without documenting it fails rather than silently shipping an incomplete s
 
 Access tokens live for 1 hour (`TOKEN_TTL_SECONDS` in `@repo/jwt`) and carry a `role`
 claim, so developer/moderator powers refresh on every login and every refresh grant.
-Grant those flags with `runx admin grant-developer` / `grant-moderator`.
+Roles are rows in `account_role` (naming a `role` row — migration 0022), not properties
+of the account; grant them with `runx admin grant-developer` / `grant-moderator`, or any
+role by name with `runx admin grant-role <role>`.
 
 `betastudio` is a separate claim. RecFlare Studio treats it as permission to upload,
-and developer does not include it. It is stamped from the account's `hasStudio` flag,
+and developer does not include it. It is stamped from the account's own `betastudio` role,
 or from a Discord link holding a role named in `STUDIO_ROLLOUT`
 (`RECFLARE_STUDIO_ROLLOUT` in the root `.env`) — a staged Studio rollout to a Discord
 role, read from the same role snapshot as the build rollout gate. Staff add and remove

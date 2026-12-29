@@ -1,6 +1,9 @@
+import { PlatformType } from '@repo/domain/src/enums'
 import {
-	isStaff,
+	can,
+	PERMISSIONS,
 	validateAndGetAccountId,
+	validateAndGetPlatform,
 	validateAndGetPlus,
 	validateAndGetRoles,
 } from '@repo/jwt'
@@ -33,7 +36,7 @@ export async function authedRoles(c: Context<App>): Promise<string[] | null> {
  * of someone else's photo or invention — so each such use should also write an audit row.
  */
 export async function authedStaff(c: Context<App>): Promise<boolean> {
-	return isStaff(await authedRoles(c))
+	return can(await authedRoles(c), PERMISSIONS.CONTENT_MODERATE)
 }
 
 /**
@@ -43,6 +46,12 @@ export async function authedStaff(c: Context<App>): Promise<boolean> {
  */
 export async function authedPlus(c: Context<App>): Promise<boolean> {
 	return validateAndGetPlus(c.req.raw, await c.env.JWT_SECRET.get())
+}
+
+/** Whether the caller signed in on the website (`rn.plat` = RecNet) rather than in the game. */
+export async function authedFromWeb(c: Context<App>): Promise<boolean> {
+	const platform = await validateAndGetPlatform(c.req.raw, await c.env.JWT_SECRET.get())
+	return platform === PlatformType.RecNet
 }
 
 /** Results.Unauthorized() equivalent — 401 with empty body. */

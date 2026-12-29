@@ -25,7 +25,12 @@ export enum RelationshipType {
 	Friend = 3,
 }
 
-/** Schema DDL (mirror of migrations/0001_relationship.sql, sans seed rows). */
+/** The voice volume of a player nobody has adjusted — a percentage, so 100 is normal. */
+export const DEFAULT_VOICE_VOLUME = 100
+/** The loudest a player can be set to; the client clamps its slider to 0–200. */
+export const MAX_VOICE_VOLUME = 200
+
+/** Schema DDL (mirror of the api worker's relationship migrations, sans seed rows). */
 export const RELATIONSHIP_SCHEMA_DDL: string[] = [
 	`CREATE TABLE IF NOT EXISTS relationship (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -37,7 +42,9 @@ export const RELATIONSHIP_SCHEMA_DDL: string[] = [
 		requester_muted INTEGER NOT NULL DEFAULT 0,
 		target_favorited INTEGER NOT NULL DEFAULT 0,
 		target_ignored INTEGER NOT NULL DEFAULT 0,
-		target_muted INTEGER NOT NULL DEFAULT 0
+		target_muted INTEGER NOT NULL DEFAULT 0,
+		requester_voice_volume INTEGER NOT NULL DEFAULT 100,
+		target_voice_volume INTEGER NOT NULL DEFAULT 100
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_relationship ON relationship (requester_id, target_id)`,
 	// Covering indexes for getFriendIds: each half of its OR seeks to (player, type) and reads
@@ -59,6 +66,8 @@ interface RelationshipRow {
 	target_favorited: number
 	target_ignored: number
 	target_muted: number
+	requester_voice_volume: number
+	target_voice_volume: number
 }
 
 /** The per-player relationship projection returned to the client (RelationshipResponse). */
@@ -68,6 +77,8 @@ export interface RelationshipResponse {
 	Muted: number
 	PlayerID: number
 	RelationshipType: RelationshipType
+	/** How loud this player hears the other: 0–200, 100 is normal. */
+	VoiceVolume: number
 }
 
 /**
@@ -95,6 +106,7 @@ function noneResponse(otherId: number): RelationshipResponse {
 		Favorited: 0,
 		Ignored: 0,
 		Muted: 0,
+		VoiceVolume: DEFAULT_VOICE_VOLUME,
 	}
 }
 
@@ -108,16 +120,19 @@ function flipType(type: number): RelationshipType {
 /**
  * Project a stored row into the RelationshipResponse for `playerId` (who must be
  * one of the pair). `PlayerID` is the *other* player; the type and the
- * favorited/ignored/muted flags are taken from `playerId`'s side of the row.
+ * favorited/ignored/muted flags and voice volume are taken from `playerId`'s side of the row.
  */
 function toResponse(row: RelationshipRow, playerId: number): RelationshipResponse {
 	const isRequester = row.requester_id === playerId
 	return {
 		PlayerID: isRequester ? row.target_id : row.requester_id,
-		RelationshipType: isRequester ? (row.relationship_type as RelationshipType) : flipType(row.relationship_type),
+		RelationshipType: isRequester
+			? (row.relationship_type as RelationshipType)
+			: flipType(row.relationship_type),
 		Favorited: isRequester ? row.requester_favorited : row.target_favorited,
 		Ignored: isRequester ? row.requester_ignored : row.target_ignored,
 		Muted: isRequester ? row.requester_muted : row.target_muted,
+		VoiceVolume: isRequester ? row.requester_voice_volume : row.target_voice_volume,
 	}
 }
 
@@ -234,6 +249,36 @@ export async function countOnlineFriends(
 	return row?.n ?? 0
 }
 
+/**
+ * Whether any of a player's friends is in a room right now — live presence with an
+ * instance of `roomId`. This is what lets the friends list resolve a friend's unpublished
+ * room (their dorm, most often): presence has already told the caller that room id, so
+ * serving it reveals nothing new, and it can't be used to enumerate rooms — the caller only
+ * ever resolves rooms their own friends are standing in.
+ */
+export async function hasFriendInRoom(
+	db: D1Database,
+	playerId: number,
+	roomId: number,
+	now = Math.floor(Date.now() / 1000)
+): Promise<boolean> {
+	const row = await db
+		.prepare(
+			`SELECT 1 AS ok FROM relationship r
+			 JOIN presence p
+			   ON p.account_id = CASE WHEN r.requester_id = ?1 THEN r.target_id ELSE r.requester_id END
+			 WHERE r.relationship_type = ?2
+			   AND (r.requester_id = ?1 OR r.target_id = ?1)
+			   AND p.room_id = ?3
+			   AND p.room_instance_id IS NOT NULL
+			   AND p.expires_at > ?4
+			 LIMIT 1`
+		)
+		.bind(playerId, RelationshipType.Friend, roomId, now)
+		.first<{ ok: number }>()
+	return row !== null
+}
+
 /** How many mutual friends the mutual-friends lookup will return at most. */
 export const MUTUAL_FRIENDS_LIMIT = 100
 
@@ -247,10 +292,7 @@ export async function getMutualFriendIds(
 	playerId: number,
 	otherId: number
 ): Promise<number[]> {
-	const [mine, theirs] = await Promise.all([
-		getFriendIds(db, playerId),
-		getFriendIds(db, otherId),
-	])
+	const [mine, theirs] = await Promise.all([getFriendIds(db, playerId), getFriendIds(db, otherId)])
 	const ours = new Set(theirs)
 	return mine
 		.filter((id) => ours.has(id))
@@ -290,6 +332,8 @@ async function upsertPair(
 			target_favorited: 0,
 			target_ignored: 0,
 			target_muted: 0,
+			requester_voice_volume: DEFAULT_VOICE_VOLUME,
+			target_voice_volume: DEFAULT_VOICE_VOLUME,
 		}
 	}
 
@@ -300,18 +344,21 @@ async function upsertPair(
 		favorited: reqIsRequester ? existing.requester_favorited : existing.target_favorited,
 		ignored: reqIsRequester ? existing.requester_ignored : existing.target_ignored,
 		muted: reqIsRequester ? existing.requester_muted : existing.target_muted,
+		voiceVolume: reqIsRequester ? existing.requester_voice_volume : existing.target_voice_volume,
 	}
 	const tgtFlags = {
 		favorited: reqIsRequester ? existing.target_favorited : existing.requester_favorited,
 		ignored: reqIsRequester ? existing.target_ignored : existing.requester_ignored,
 		muted: reqIsRequester ? existing.target_muted : existing.requester_muted,
+		voiceVolume: reqIsRequester ? existing.target_voice_volume : existing.requester_voice_volume,
 	}
 	await db
 		.prepare(
 			`UPDATE relationship
 			 SET requester_id = ?1, target_id = ?2, relationship_type = ?3,
 			     requester_favorited = ?4, requester_ignored = ?5, requester_muted = ?6,
-			     target_favorited = ?7, target_ignored = ?8, target_muted = ?9
+			     target_favorited = ?7, target_ignored = ?8, target_muted = ?9,
+			     requester_voice_volume = ?10, target_voice_volume = ?11
 			 WHERE (requester_id = ?1 AND target_id = ?2) OR (requester_id = ?2 AND target_id = ?1)`
 		)
 		.bind(
@@ -323,7 +370,9 @@ async function upsertPair(
 			reqFlags.muted,
 			tgtFlags.favorited,
 			tgtFlags.ignored,
-			tgtFlags.muted
+			tgtFlags.muted,
+			reqFlags.voiceVolume,
+			tgtFlags.voiceVolume
 		)
 		.run()
 	return {
@@ -336,6 +385,8 @@ async function upsertPair(
 		target_favorited: tgtFlags.favorited,
 		target_ignored: tgtFlags.ignored,
 		target_muted: tgtFlags.muted,
+		requester_voice_volume: reqFlags.voiceVolume,
+		target_voice_volume: tgtFlags.voiceVolume,
 	}
 }
 
@@ -485,4 +536,44 @@ export async function setRelationshipFlag(
 
 	const updated = await findPair(db, playerId, otherId)
 	return updated ? toResponse(updated, playerId) : noneResponse(otherId)
+}
+
+/**
+ * Set how loud `playerId` hears `otherId`, on the caller's OWN side of the row like
+ * {@link setRelationshipFlag}; a pair with no row yet gets a bare `None` one. Setting the
+ * volume it already has writes nothing. Returns the relationship from `playerId`'s point
+ * of view. `volume` is expected to be an integer in 0–{@link MAX_VOICE_VOLUME}.
+ */
+export async function setRelationshipVoiceVolume(
+	db: D1Database,
+	playerId: number,
+	otherId: number,
+	volume: number
+): Promise<RelationshipResponse> {
+	const existing = await findPair(db, playerId, otherId)
+	const current = existing ? toResponse(existing, playerId) : noneResponse(otherId)
+	if (current.VoiceVolume === volume) return current
+
+	if (!existing) {
+		// ON CONFLICT: a slider can post twice before the first insert lands.
+		await db
+			.prepare(
+				`INSERT INTO relationship (requester_id, target_id, relationship_type, requester_voice_volume)
+				 VALUES (?1, ?2, ?3, ?4)
+				 ON CONFLICT (requester_id, target_id)
+				 DO UPDATE SET requester_voice_volume = excluded.requester_voice_volume`
+			)
+			.bind(playerId, otherId, RelationshipType.None, volume)
+			.run()
+	} else {
+		const side = existing.requester_id === playerId ? 'requester' : 'target'
+		await db
+			.prepare(
+				`UPDATE relationship SET ${side}_voice_volume = ?3
+				 WHERE (requester_id = ?1 AND target_id = ?2) OR (requester_id = ?2 AND target_id = ?1)`
+			)
+			.bind(playerId, otherId, volume)
+			.run()
+	}
+	return { ...current, VoiceVolume: volume }
 }

@@ -23,6 +23,8 @@
 
 import { bindPlaceholders, chunkForBinds } from './d1-binds'
 
+import type { StoredSong } from './now-playing'
+
 /** Presence is kept this long (s) after the last matchmake/heartbeat refresh. */
 export const PRESENCE_TTL_SECONDS = 900
 
@@ -62,6 +64,9 @@ export function gameBuild(version: string | null | undefined): string | null {
  * - `20250718` (the `20250718.01` client, manifest `1151455856673601091`, reached through
  *   the `patch-2025` patch) is BETA — supported, and the build the "newer than `20230414`"
  *   gates in `econ`/`api`/`rooms` are written and tested against.
+ * - `20260323` (the `20260323.14` client, manifest `8867414017562658247`, reached through
+ *   the `patch-2026` patch) is OFFICIAL — supported, with endpoints and response shapes of
+ *   its own, and under staged rollout by default (see {@link ROLLOUT_GAME_VERSIONS}).
  * - The rest are ALPHA: waved past the version check, but nothing else in the stack
  *   targets them, so they can still hit protocol differences this check would otherwise
  *   have caught. Expect breakage rather than treating a bug there as a regression.
@@ -76,7 +81,7 @@ export const SUPPORTED_GAME_VERSIONS: string[] = [
 	'20230616', // alpha
 	'20231207', // alpha
 	'20250424', // alpha (20250424.01)
-	'20260323', // alpha (20260323.14), under staged rollout — see ROLLOUT_GAME_VERSIONS
+	'20260323', // official (20260323.14), under staged rollout — see ROLLOUT_GAME_VERSIONS
 ]
 
 /**
@@ -223,6 +228,8 @@ export interface PresenceInput<TRoomInstance = unknown> {
 	 * matchmake supplies one.
 	 */
 	loginLock?: string
+	/** The song the player is sharing with friends, if any. */
+	nowPlaying?: StoredSong
 }
 
 /** A stored presence row — the input plus its absolute expiry (epoch seconds). */
@@ -449,6 +456,137 @@ export async function countPlayersByRoom(
 		.bind(now)
 		.all<{ roomId: number; n: number }>()
 	return new Map(results.map((r) => [r.roomId, r.n]))
+}
+
+/**
+ * What a status page calls each client platform, keyed by the `PlatformType` integer a
+ * presence row carries. Display names, not the enum's: the client's `Oculus` is "Quest"
+ * to anyone reading a head-count.
+ */
+const PLATFORM_LABELS: Record<number, string> = {
+	0: 'Steam',
+	1: 'Quest',
+	2: 'PlayStation',
+	3: 'Xbox',
+	4: 'RecNet',
+	5: 'iOS',
+	6: 'Google Play',
+	7: 'Standalone',
+	8: 'Pico',
+}
+
+/** One platform's share of a head-count. */
+export interface PlatformCount {
+	/** The `PlatformType` integer, or null for a presence row that carries none. */
+	platform: number | null
+	/** Its display name; `platform N` for an integer with no label, `unknown` for null. */
+	name: string
+	players: number
+}
+
+/** The live breakdown behind `www`'s `/api/stats/live` — see {@link getOnlineSnapshot}. */
+export interface OnlineSnapshot {
+	/** Everyone online; equals {@link countOnlinePlayers} at the same instant. */
+	players: number
+	/** Busiest first. */
+	platforms: PlatformCount[]
+	/** Per build (`gameBuild`, or `unknown`), busiest first, each split by platform. */
+	versions: Array<{ build: string; players: number; platforms: PlatformCount[] }>
+	/** Listable public rooms with someone in them, busiest first. */
+	rooms: Array<{ roomId: number; name: string; players: number }>
+}
+
+/**
+ * Who is online right now, broken down by platform, client build and room — the numbers
+ * a status page or Discord bot shows, in one read. Unexpired presence only, lobby
+ * included, exactly the population {@link countOnlinePlayers} counts.
+ *
+ * `rooms` is the LISTABLE subset (no dorms, public, not `ExcludeFromLists` — the filter
+ * every public feed applies), so `players` minus the rooms' sum is everyone in a lobby,
+ * a dorm or a private room, and none of those rooms is named to an anonymous caller.
+ *
+ * Both statements go out as one batch, so the totals and the room list describe the same
+ * instant. Versions are folded to builds here rather than in SQL so `20250718.01` and
+ * `20250718.2` count together by the same {@link gameBuild} every gate uses.
+ */
+export async function getOnlineSnapshot(
+	db: D1Database,
+	now = nowSeconds()
+): Promise<OnlineSnapshot> {
+	const [byClient, byRoom] = await db.batch<Record<string, unknown>>([
+		db
+			.prepare(
+				`SELECT json_extract(data, '$.platform') AS platform,
+				        json_extract(data, '$.appVersion') AS appVersion,
+				        COUNT(*) AS n
+				 FROM presence
+				 WHERE expires_at > ?1
+				 GROUP BY 1, 2`
+			)
+			.bind(now),
+		db
+			.prepare(
+				`SELECT room.room_id AS roomId, room.name AS name, COUNT(*) AS n
+				 FROM presence
+				 JOIN room ON room.room_id = presence.room_id
+				 WHERE presence.expires_at > ?1
+				   AND presence.room_instance_id IS NOT NULL
+				   AND room.is_dorm IS NOT 1
+				   AND room.accessibility = 1
+				   AND room.exclude_from_lists IS NOT 1
+				 GROUP BY room.room_id
+				 ORDER BY n DESC, room.room_id`
+			)
+			.bind(now),
+	])
+
+	const busiestFirst = (a: PlatformCount, b: PlatformCount) =>
+		b.players - a.players || a.name.localeCompare(b.name)
+	const bump = (into: Map<number | null, PlatformCount>, platform: number | null, n: number) => {
+		const entry = into.get(platform) ?? {
+			platform,
+			name: platform === null ? 'unknown' : (PLATFORM_LABELS[platform] ?? `platform ${platform}`),
+			players: 0,
+		}
+		entry.players += n
+		into.set(platform, entry)
+	}
+
+	let players = 0
+	const platforms = new Map<number | null, PlatformCount>()
+	const builds = new Map<
+		string,
+		{ players: number; platforms: Map<number | null, PlatformCount> }
+	>()
+	for (const row of byClient?.results ?? []) {
+		const n = Number(row.n) || 0
+		const platform = typeof row.platform === 'number' ? row.platform : null
+		const build = gameBuild(typeof row.appVersion === 'string' ? row.appVersion : null) ?? 'unknown'
+		players += n
+		bump(platforms, platform, n)
+		const entry = builds.get(build) ?? { players: 0, platforms: new Map() }
+		entry.players += n
+		bump(entry.platforms, platform, n)
+		builds.set(build, entry)
+	}
+
+	return {
+		players,
+		platforms: [...platforms.values()].sort(busiestFirst),
+		versions: [...builds]
+			.map(([build, v]) => ({
+				build,
+				players: v.players,
+				platforms: [...v.platforms.values()].sort(busiestFirst),
+			}))
+			// Ties go to the newer build; builds order as plain strings.
+			.sort((a, b) => b.players - a.players || b.build.localeCompare(a.build)),
+		rooms: (byRoom?.results ?? []).map((row) => ({
+			roomId: Number(row.roomId),
+			name: typeof row.name === 'string' ? row.name : '',
+			players: Number(row.n) || 0,
+		})),
+	}
 }
 
 /**

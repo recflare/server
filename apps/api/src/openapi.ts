@@ -117,6 +117,14 @@ export const SuccessErrorEnvelope = z.object({
 	error: z.string().describe('Empty string when the call succeeded'),
 })
 
+/**
+ * `POST /api/PlayerReporting/v3/create`'s success: the envelope plus the stored report row,
+ * which the client ignores and the website's moderation panel opens the ban dialog on.
+ */
+export const CreateReportResponse = SuccessErrorEnvelope.extend({
+	value: z.looseObject({ id: z.number() }).describe('The stored report row'),
+})
+
 // ---- Config ----------------------------------------------------------------
 
 /** `GET /api/config/v1/amplitude` — the client's analytics keys (blank; RudderStack and StatSig off). */
@@ -194,6 +202,15 @@ export const RelationshipDto = z.object({
 	Favorited: z.int().describe('0/1 — the caller‘s own flag'),
 	Ignored: z.int().describe('0/1 — the caller‘s own flag'),
 	Muted: z.int().describe('0/1 — the caller‘s own flag'),
+	VoiceVolume: z
+		.int()
+		.describe('How loud the caller hears the other player: a percentage, 0–200, 100 is normal'),
+})
+
+/** `POST /api/relationships/v2/updateVoiceVolume` JSON body (`PlayerVoiceVolumeDTO`). */
+export const UpdateVoiceVolumeRequest = z.object({
+	PlayerId: z.int().describe('The player whose volume is being changed, not the sender'),
+	VoiceVolume: z.int().describe('A percentage; clamped to 0–200, 100 is normal'),
 })
 
 /**
@@ -374,7 +391,7 @@ export const SetSelectedCheerRequest = z.object({
 	CheerCategory: z
 		.string()
 		.describe(
-			'The category to pin: 0 General, 10 Helpful, 20 Sportmanship, 30 GreatHost, 40 Creative; -1 unpins'
+			'The category to pin: 0 General, 10 Helpful, 20 Sportmanship, 30 GreatHost, 40 Creative; 9000 employee (developer only); -1 unpins'
 		),
 })
 
@@ -524,7 +541,40 @@ export const InventionVersionDto = z.object({
 		.boolean()
 		.optional()
 		.describe('Set from `v9/save` on — absent on a version saved through `v6/save`'),
+	ReferencedInventions: z.array(z.int()).optional(),
+	ReferencedUnityAssetIds: z
+		.array(z.string())
+		.optional()
+		.describe('Studio bundle ids to resolve before spawning the invention'),
+	CreatedAt: z
+		.string()
+		.optional()
+		.describe('When the version was saved; absent on a version 1 saved before `v8/addversion`'),
 })
+
+/** `GET /api/inventions/v1/versions` — every version, oldest first. */
+export const InventionVersionList = z.array(InventionVersionDto)
+
+/** `POST /api/inventions/v2/accessibility` JSON body. */
+export const SetAccessibilityRequest = z.object({
+	InventionId: z.int(),
+	VersionNumber: z
+		.int()
+		.optional()
+		.describe('Accepted and unused — accessibility is per invention'),
+	NewAccessibility: z
+		.union([z.int(), z.string()])
+		.describe('UgcAccessibility: 0/`Private`, 1/`Public`, 2/`Unlisted`'),
+})
+
+/** `GET /api/inventions/v1/specialTags` — tags players may not set themselves. */
+export const SpecialTagsDto = z.object({
+	AutoTags: z.array(z.string()),
+	AGOnlyTags: z.array(z.string()),
+})
+
+/** A bare array of invention ids. */
+export const InventionIdList = z.array(z.int())
 
 /** A tag on an invention. `Type` 0 = custom (creator-submitted), 2 = auto-derived. */
 export const InventionTagDto = z.object({
@@ -610,7 +660,9 @@ export const InventionV9Dto = z.object({
 		.int()
 		.describe('The UGC format the blob was written in; 1 when the save named none'),
 	CurrentVersionNumber: z.int(),
-	LatestVersionNumber: z.int().describe('The same as CurrentVersionNumber on a fresh save'),
+	LatestVersionNumber: z
+		.int()
+		.describe('Always the same as CurrentVersionNumber: the newest version is the current one'),
 	Accessibility: z.int(),
 	ForceCannotPublish: z.boolean().describe('Always false — nothing here forbids publishing'),
 	ModifiedAt: z.string(),
@@ -821,17 +873,19 @@ export const UnpublishInventionRequest = z.object({
 
 /** `POST /api/inventions/v2/delete` JSON body — the id and nothing else. */
 export const DeleteInventionRequest = z.object({
-	InventionId: z.int().describe('The invention to delete; the caller must have created it'),
+	InventionId: z
+		.int()
+		.describe('The invention to delete, or to drop from the inventory of a caller who bought it'),
 })
 
 /**
  * What `v2/delete` answers — the same `{ Value, Success, Error, error_id }` envelope the
  * other newer-client invention routes use, with `Value` always null. The invention is
- * gone, so there is nothing for the client to redraw from: it reads `Success`, and
- * `Error` when that is false.
+ * gone (or out of the caller's inventory), so there is nothing for the client to redraw
+ * from: it reads `Success`, and `Error` when that is false.
  */
 export const InventionDeleteResult = z.object({
-	Value: z.null().describe('Always null — the invention no longer exists'),
+	Value: z.null().describe('Always null — there is no invention to redraw from'),
 	Success: z.boolean(),
 	Error: z.string().nullable().describe('The refusal message; null on success'),
 	error_id: z.string().nullable().describe('Always null'),
@@ -892,6 +946,30 @@ export const SaveInventionV9Request = SaveInventionRequest.extend({
 		})
 		.optional()
 		.describe('The same two lists `v1/settags` takes, folded into the save'),
+})
+
+/**
+ * `POST /api/inventions/v8/addversion` JSON body — a new data blob for an invention the
+ * caller already owns. `v9/save`'s version fields plus `inventionId`; no name,
+ * description or image, which the client sends afterwards through `v2/metadata`.
+ */
+export const AddInventionVersionRequest = z.object({
+	inventionId: z.int(),
+	inventionDataFilename: z
+		.string()
+		.max(256)
+		.describe('The new blob, uploaded through the storage worker; at most 256 characters'),
+	instantiationCost: z.int().min(0).optional(),
+	lightsCost: z.int().min(0).optional(),
+	chipsCost: z.int().min(0).optional(),
+	cloudVariablesCost: z.int().min(0).optional(),
+	aiCost: z.int().min(0).optional(),
+	ugcVersion: z.int().optional(),
+	hasBetaContent: z.boolean().optional(),
+	creationRoomId: z.int().optional().describe('Accepted; the invention keeps its creation room'),
+	referencedInventions: z.array(z.int()).max(1000).optional(),
+	referencedUnityAssetIds: z.array(z.string().max(64)).max(1000).optional(),
+	tagsRequest: SaveInventionV9Request.shape.tagsRequest,
 })
 
 // ---- Avatar / custom avatar items ------------------------------------------
@@ -1170,6 +1248,13 @@ export const PlayerEventDto = z.object({
 	SupportMultiInstanceRoomChat: z.boolean(),
 	DefaultBroadcastPermissions: z.int(),
 	CanRequestBroadcastPermissions: z.int(),
+	BroadcastingRoomInstanceId: z
+		.int()
+		.nullable()
+		.describe(
+			'The room instance a broadcast runs from (as the room server reports it), else null. ' +
+				'Not stored on the record: every read joins it in'
+		),
 })
 
 /**
@@ -1187,8 +1272,8 @@ export const PlayerEventDetailsDto = PlayerEventDto.extend({
 
 /**
  * The client's BASE event, 17 keys — the stored record minus `State`, with `ImageName` as a
- * string (`""`, not null) and a `BroadcastingRoomInstanceId` (always null — nothing
- * broadcasts an event yet). It is also what the v2 envelope carries once `Tags` is added.
+ * string (`""`, not null) and a `BroadcastingRoomInstanceId` (the instance a broadcast
+ * runs from, null while there is none). It is also what the v2 envelope carries once `Tags` is added.
  *
  * THREE reads serve exactly this, through one generic helper on the client and one element
  * type: the browse feed (`GET /api/playerevents/v1`), the room shelf
@@ -1209,7 +1294,7 @@ export const PlayerEventBaseDto = PlayerEventDto.omit({ State: true, ImageName: 
 	BroadcastingRoomInstanceId: z
 		.int()
 		.nullable()
-		.describe('Always null — no event broadcasts to a room instance yet'),
+		.describe('The room instance a broadcast runs from (as the room server reports it), else null'),
 })
 
 /**
@@ -1303,6 +1388,22 @@ export const PlayerEventAccessibilityRequest = z.object({
 		),
 })
 
+/**
+ * `PUT /api/playerevents/v2/{eventId}/multiinstance` form body. Booleans arrive .NET-cased
+ * (`True`/`False`); the permission fields carry the broadcast-permission enum NAME. Note
+ * `supportsMultiInstanceRoomChat` — with an `s` the record's `SupportMultiInstanceRoomChat`
+ * lacks. An absent field keeps its stored value.
+ */
+export const PlayerEventMultiInstanceRequest = z.object({
+	isMultiInstance: z.string().optional().describe('`True` or `False`'),
+	supportsMultiInstanceRoomChat: z.string().optional().describe('`True` or `False`'),
+	defaultBroadcastPermissions: z
+		.string()
+		.optional()
+		.describe('`None`, `RoomOwners` or `All` (case-insensitive) — or its value'),
+	canRequestBroadcastPermissions: z.string().optional().describe('Same form'),
+})
+
 /** `PUT /api/playerevents/v2/{eventId}/name` form body. */
 export const PlayerEventNameRequest = z.object({
 	name: z.string().describe('The new title; blank is refused — an event always has a name'),
@@ -1342,6 +1443,19 @@ export const PlayerEventResponseDto = z.object({
 export const PlayerEventRespondRequest = z.object({
 	PlayerEventId: z.int(),
 	Type: z.int().describe('0 Going, 1 Interested, 2 Can’t go'),
+})
+
+/**
+ * `POST /api/playerevents/v1/broadcast` JSON body — the client's
+ * `BroadcastRoomInstanceRequest`. The caller is the bearer token's player.
+ */
+export const PlayerEventBroadcastRequest = z.object({
+	PlayerEventId: z.int(),
+	BroadcastRoomInstanceId: z
+		.int()
+		.nullable()
+		.optional()
+		.describe('The instance the caller broadcasts from; null or absent when it stops'),
 })
 
 /**
@@ -1633,6 +1747,21 @@ export const VerifyRoleRequest = z.object({
 	context: z.string().optional().describe('e.g. MakerPen — accepted and ignored'),
 })
 
+/**
+ * `POST /api/rooms/v3/report` form body — a report against a room. Form-encoded, like the
+ * player report and unlike the JSON event and invention reports. The reporter is NOT in the
+ * body: it's the bearer token's player, and neither is the room's creator, who is read from
+ * the room.
+ */
+export const RoomReportRequest = z.object({
+	RoomId: z.string().describe('The room being reported'),
+	ReportCategory: z
+		.string()
+		.optional()
+		.describe('The reason picked in the report UI, e.g. `103`. Stored verbatim; unmapped'),
+	Details: z.string().optional().describe('The free-text description the reporter typed'),
+})
+
 // ---- Images ----------------------------------------------------------------
 
 /**
@@ -1728,10 +1857,17 @@ export const ModifyImageAccessibilityRequest = z.object({
 	Accessibility: z.int().describe('0 private, 1 public'),
 })
 
+/** Longest photo caption the game client's caption field accepts; the server holds the same line. */
+export const MAX_IMAGE_DESCRIPTION_LENGTH = 280
+
 /** `POST /api/images/v1/modifydescription` JSON body. */
 export const ModifyImageDescriptionRequest = z.object({
 	ImageName: z.string(),
-	Description: z.string().nullable().describe('The new caption; null or empty clears it'),
+	Description: z
+		.string()
+		.max(MAX_IMAGE_DESCRIPTION_LENGTH)
+		.nullable()
+		.describe('The new caption; null or empty clears it'),
 })
 
 /**

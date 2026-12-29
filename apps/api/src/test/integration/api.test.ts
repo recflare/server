@@ -3,6 +3,7 @@ import { exports } from 'cloudflare:workers'
 import { beforeAll, beforeEach, describe, expect, test } from 'vitest'
 
 import {
+	ACCOUNT_IP_SCHEMA_DDL,
 	addXp,
 	applyLevelUps,
 	AUDIT_LOG_SCHEMA_DDL,
@@ -12,8 +13,10 @@ import {
 	grantInvention,
 	IMAGE_SCHEMA_DDL,
 	INVENTORY_INVENTION_SCHEMA_DDL,
+	isImageNameDeleted,
 	LEVEL_REQUIRED_XP,
 	LEVEL_REWARDS,
+	markPlayerImagesDeleted,
 	MAX_LEVEL,
 	MessageType,
 	NOTIFICATION_SCHEMA_DDL,
@@ -21,6 +24,7 @@ import {
 	PRESENCE_SCHEMA_DDL,
 	PRESENCE_TTL_SECONDS,
 	PROGRESSION_SCHEMA_DDL,
+	recordAccountIp,
 	RELATIONSHIP_SCHEMA_DDL,
 	ROOM_INSTANCE_SCHEMA_DDL,
 	ROOM_SCHEMA_DDL,
@@ -39,9 +43,10 @@ import {
 	SYSTEM_SENDER_ID,
 	THREAD_SCHEMA_DDL,
 } from '../../../../chat/src/thread-db'
+import { INVENTORY_CUSTOM_SCHEMA_DDL } from '../../../../econ/src/inventory-custom-db'
 import priceCapSql from '../../../migrations/0032_custom_avatar_item_price_cap.sql?raw'
 import inventionPriceCapSql from '../../../migrations/0033_invention_price_cap.sql?raw'
-import { banEvasionMatch, resolveBan } from '../../bans-db'
+import { banEvasionMatch, linkedAccounts, resolveBan } from '../../bans-db'
 import {
 	createCustomAvatarItem,
 	SCHEMA_DDL as CUSTOM_AVATAR_ITEM_SCHEMA_DDL,
@@ -58,10 +63,20 @@ import {
 import {
 	countGoing,
 	SCHEMA_DDL as EVENTS_SCHEMA_DDL,
+	FALLBACK_EVENT_IMAGE,
 	getEventAttendees,
 	getEventResponse,
 } from '../../events-db'
-import { SCHEMA_DDL as INVENTIONS_SCHEMA_DDL, MAX_INVENTION_PRICE } from '../../inventions-db'
+import {
+	addInventionVersion,
+	backfillInventionBlobHash,
+	editInvention,
+	getInventionById,
+	SCHEMA_DDL as INVENTIONS_SCHEMA_DDL,
+	MAX_INVENTION_PRICE,
+	MAX_INVENTION_VERSIONS,
+	parsePermissionLevel,
+} from '../../inventions-db'
 import {
 	banFromReport,
 	createReport,
@@ -103,6 +118,8 @@ const ORIGIN = 'https://example.com'
 
 /** The PNG signature — the least an upload route accepts as an image. */
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+/** A PNG no other upload shares: uploadsaved refuses bytes it has already stored. */
+const freshPng = () => new Uint8Array([...PNG_BYTES, ...crypto.getRandomValues(new Uint8Array(16))])
 
 // `/api/rooms/v1/verifyRole` reads room roles from the shared recflare D1. Set
 // up the schema (matching the rooms worker's migration) + a couple of rooms.
@@ -158,7 +175,9 @@ beforeAll(async () => {
 		`CREATE TABLE IF NOT EXISTS account (
 			data TEXT NOT NULL,
 			account_id INTEGER GENERATED ALWAYS AS (json_extract(data, '$.accountId')) VIRTUAL,
-			username_lower TEXT GENERATED ALWAYS AS (lower(json_extract(data, '$.username'))) VIRTUAL
+			username_lower TEXT GENERATED ALWAYS AS (lower(json_extract(data, '$.username'))) VIRTUAL,
+			signup_ip TEXT GENERATED ALWAYS AS (json_extract(data, '$.signupIp')) VIRTUAL,
+			last_login_ip TEXT GENERATED ALWAYS AS (json_extract(data, '$.lastLoginIp')) VIRTUAL
 		)`
 	).run()
 	await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
@@ -166,6 +185,9 @@ beforeAll(async () => {
 			JSON.stringify({ accountId: 42, username: 'Tester', profileImage: 'DefaultProfileImage.jpg' })
 		)
 		.run()
+	// Every address an account has been seen from (owned by auth) — the ban-evasion IP arm
+	// reads it beside the blob's two fields.
+	for (const stmt of ACCOUNT_IP_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 
 	// Images table (owned by the img worker) — uploadsaved records a row here.
 	for (const stmt of IMAGE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -198,6 +220,7 @@ beforeAll(async () => {
 	// Platform identity links (owned by the auth worker) — the sharp arm of the
 	// ban-evasion resolution matches on them.
 	for (const stmt of PLATFORM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of INVENTORY_CUSTOM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 
 	// Warnings table (owned by the api worker) — moderator-issued warnings land here.
 	for (const stmt of WARNINGS_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -241,7 +264,8 @@ async function bearer(
 	sub = '42',
 	roles?: string[],
 	version?: string,
-	plus?: boolean
+	plus?: boolean,
+	platform?: number
 ): Promise<Record<string, string>> {
 	const now = Math.floor(Date.now() / 1000)
 	const signingInput = `${b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))}.${b64url(
@@ -251,6 +275,7 @@ async function bearer(
 			...(roles && { role: roles }),
 			...(version && { 'rn.ver': version }),
 			...(plus && { 'rn.plus': true }),
+			...(platform !== undefined && { 'rn.plat': String(platform) }),
 		})
 	)}`
 	const key = await crypto.subtle.importKey(
@@ -397,8 +422,123 @@ describe('public endpoints', () => {
 	}
 	const KEY_2025_ONLY = 'Avatars.AdvancedFaceCustomizationEnabled'
 
-	test('GET /api/gameconfigs/v1/all serves the 2025 catalog to a newer build', async () => {
+	test('GET /api/gameconfigs/v1/all enables world-marker beacons for every newer-client account', async () => {
+		for (const version of ['20260323.14', '20250718.01']) {
+			for (const accountId of ['42', '43']) {
+				const res = await exports.default.fetch(`${ORIGIN}/api/gameconfigs/v1/all`, {
+					headers: await bearer(accountId, undefined, version),
+				})
+				const entries = (await res.json()) as Array<{
+					Key: string
+					Value: string
+					ActiveExperiments: string | null
+				}>
+				const configs = Object.fromEntries(entries.map((entry) => [entry.Key, entry]))
+				for (const key of [
+					'BeaconMVPEnabled',
+					'AllowVRPlayerBeaconControls',
+					'ReceiveAnnouncement',
+				]) {
+					expect(configs[`Retention.Coordinate.${key}`]).toMatchObject({
+						Value: 'true',
+						ActiveExperiments: null,
+					})
+				}
+				expect(configs['Retention.Coordinate.BeaconDurationS']).toMatchObject({
+					Value: '8',
+					ActiveExperiments: null,
+				})
+				expect(configs['Retention.Coordinate.BeaconBeaconDurationS']).toBeUndefined()
+				expect(
+					entries.some(
+						(entry) =>
+							entry.Key.startsWith('Retention.Coordinate.') &&
+							entry.ActiveExperiments?.includes('retention_2024q4_coordinate_')
+					)
+				).toBe(false)
+			}
+		}
+	})
+
+	test('GET /api/gameconfigs/v1/all configures RecCenter door labels only for 2026', async () => {
+		for (const version of [undefined, '20230414', '20250718.01', '20260323.14', '20260323.15']) {
+			const res = await exports.default.fetch(`${ORIGIN}/api/gameconfigs/v1/all`, {
+				headers: version ? await bearer('42', undefined, version) : {},
+			})
+			expect(res.status).toBe(200)
+			const entries = (await res.json()) as Array<{ Key: string; Value: string }>
+			for (const key of [
+				'Door.Dormroom.Query',
+				'Door.Dormroom.Title',
+				'LiveOps.DormExit.CustomDisplayName',
+				'LiveOps.DormExit.CustomInteractionLabel',
+			]) {
+				const matches = entries.filter((e) => e.Key === key)
+				if (version?.startsWith('20260323') || (!version && key.startsWith('LiveOps.DormExit.'))) {
+					expect(matches).toHaveLength(1)
+					expect(matches[0]?.Value).toBe('^RecCenter')
+				} else {
+					const expected =
+						key === 'Door.Dormroom.Query' ? '' : key === 'Door.Dormroom.Title' ? 'EXIT' : undefined
+					expect(matches[0]?.Value).toBe(expected)
+				}
+			}
+		}
+	})
+
+	test('GET /api/gameconfigs/v1/all bootstraps only DormExit settings before login', async () => {
+		const res = await exports.default.fetch(`${ORIGIN}/api/gameconfigs/v1/all`)
+		expect(res.status).toBe(200)
+		const entries = (await res.json()) as Array<{ Key: string; Value: string }>
+		const configs = Object.fromEntries(entries.map((e) => [e.Key, e.Value]))
+		expect(configs['LiveOps.DormExit.DefaultToWatch']).toBe('false')
+		expect(configs['LiveOps.DormExit.CustomTargetRoom']).toBe('RecCenter')
+		expect(configs['LiveOps.DormExit.SettingsOptionLabel']).toBe('^RecCenter')
+		expect(entries.filter((e) => e.Key.startsWith('LiveOps.DormExit.'))).toHaveLength(5)
+		expect(configs[KEY_2025_ONLY]).toBeUndefined()
+		expect(configs['RoomieAI.System.Enabled']).toBeUndefined()
+	})
+
+	test('GET /api/gameconfigs/v1/all enables Roomie only for a player who turned it on', async () => {
+		const configsFor = async (accountId: string, version: string) => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/gameconfigs/v1/all`, {
+				headers: await bearer(accountId, undefined, version),
+			})
+			expect(res.status).toBe(200)
+			const entries = (await res.json()) as Array<{ Key: string; Value: string }>
+			expect(entries.filter((entry) => entry.Key === 'RoomieAI.System.Enabled')).toHaveLength(1)
+			return Object.fromEntries(entries.map((entry) => [entry.Key, entry.Value]))
+		}
+		await env.RECFLARE_PLAYER_SETTINGS.put(
+			'player:4301',
+			JSON.stringify({ 'Recroom.OOBE': '77', 'Recflare.Roomie.Enabled': 'true' })
+		)
+		await env.RECFLARE_PLAYER_SETTINGS.put(
+			'player:4302',
+			JSON.stringify({ 'Recflare.Roomie.Enabled': 'false' })
+		)
+		// Any point release of the one Roomie build, and both fallback gates either way.
+		for (const version of ['20260323', '20260323.01', '20260323.14']) {
+			const on = await configsFor('4301', version)
+			expect(on['RoomieAI.System.Enabled'], version).toBe('true')
+			expect(on['RoomieAI.SupportNoAIMode']).toBe('true')
+			expect(on['RoomieAI.SupportLowEnergyMode']).toBe('true')
+			// Turned off, or never touched the switch (no settings at all): no Roomie.
+			for (const accountId of ['4302', '4303']) {
+				const off = await configsFor(accountId, version)
+				expect(off['RoomieAI.System.Enabled'], version).toBe('False')
+				expect(off['RoomieAI.SupportNoAIMode']).toBe('true')
+				expect(off['RoomieAI.SupportLowEnergyMode']).toBe('true')
+			}
+		}
+		// Every other build has no Roomie, whatever its player's setting.
 		for (const version of ['20250718.01', '20250424.01', '20231207']) {
+			expect((await configsFor('4301', version))['RoomieAI.System.Enabled'], version).toBe('False')
+		}
+	})
+
+	test('GET /api/gameconfigs/v1/all serves the 2025 catalog to a newer build', async () => {
+		for (const version of ['20260323.14', '20250718.01', '20250424.01', '20231207']) {
 			expect(await gameConfigKeys(version), version).toContain(KEY_2025_ONLY)
 		}
 	})
@@ -778,6 +918,21 @@ describe('public endpoints', () => {
 		).toBe(401)
 	})
 
+	test('employee badge is selectable only by a verified developer and remains a pin, not a giveable cheer', async () => {
+		const pin = async (roles: string[]) =>
+			exports.default.fetch(`${ORIGIN}/api/PlayerCheer/v1/SetSelectedCheer`, {
+				method: 'POST',
+				headers: await bearer('7145', roles),
+				body: new URLSearchParams({ CheerCategory: '9000' }),
+			})
+		expect(await (await pin(['gameClient'])).json()).toMatchObject({ Success: false })
+		expect((await getReputation(env.DB, 7145)).SelectedCheer).toBe(0)
+		expect(await (await pin(['developer'])).json()).toMatchObject({ Success: true })
+		expect((await getReputation(env.DB, 7145)).SelectedCheer).toBe(9000)
+		expect(
+			await (await cheer({ PlayerIdTo: '7146', CheerCategory: '9000' }, '7145')).json()
+		).toMatchObject({ Success: false })
+	})
 	test('cheering needs a token', async () => {
 		const res = await exports.default.fetch(`${ORIGIN}/api/PlayerCheer/v1/create`, {
 			method: 'POST',
@@ -1016,11 +1171,22 @@ describe('public endpoints', () => {
 		)
 	})
 
+	test('the config supplies the room currency award batch interval', async () => {
+		const res = await exports.default.fetch(`${ORIGIN}/api/config/v2`)
+		expect(res.status).toBe(200)
+		const config = (await res.json()) as {
+			RoomCurrencyConfig: { AwardCurrencyCooldownSeconds: number }
+		}
+		// Missing config makes 20260323.14 fall back to 60 seconds between batches,
+		// so repeated CV2 awards appear stuck even though the first award succeeds.
+		expect(config.RoomCurrencyConfig).toEqual({ AwardCurrencyCooldownSeconds: 1 })
+	})
+
 	test('the config carries the room key limit', async () => {
 		const res = await exports.default.fetch(`${ORIGIN}/api/config/v2`)
 		expect(res.status).toBe(200)
 		const config = (await res.json()) as { RoomKeyConfig: { MaxKeysPerRoom: number } }
-		expect(config.RoomKeyConfig).toEqual({ MaxKeysPerRoom: 10 })
+		expect(config.RoomKeyConfig).toEqual({ MaxKeysPerRoom: 50 })
 	})
 
 	test('the level rewards match the published reward table', async () => {
@@ -1310,11 +1476,12 @@ describe('public endpoints', () => {
 		expect(await search('?skip=99&take=10')).toEqual([])
 		expect(await search('?take=0')).toEqual([])
 
-		// `includeCoachItems` picks a SIDE of the catalog rather than widening it: `True` is the
-		// Coach's stock content alone (the storefront tab), `False` the players' alone (the
-		// user-generated-content tab), and the two never overlap. Absent is both. The client
-		// capitalises its booleans, so the comparison folds case.
-		expect((await search('?includeCoachItems=True')).map((i) => i.Name)).toEqual(['Coach Hat'])
+		// `includeCoachItems` widens rather than picking a side: `True` is the players' items
+		// PLUS the Coach's (same as absent), `False` the players' alone. The client capitalises
+		// its booleans, so the comparison folds case.
+		expect((await search('?includeCoachItems=True')).map((i) => i.Name)).toEqual(
+			all.map((i) => i.Name)
+		)
 		expect((await search('?includeCoachItems=false')).map((i) => i.Name)).toEqual([
 			'Trousers A',
 			'Shirt B',
@@ -1363,14 +1530,14 @@ describe('public endpoints', () => {
 
 		// The whole storefront query the client actually sends, unchanged — the parameters that
 		// aren't acted on yet must be accepted rather than 400 or throw, and `includeCoachItems=True`
-		// narrows it to the stock content.
+		// serves the Coach's items alongside the players' in the slots asked for.
 		const real = await search(
 			'?outfitTypes=0&outfitTypes=2&outfitTypes=3&outfitTypes=10&outfitTypes=20&outfitTypes=100' +
 				'&outfitTypes=101&outfitTypes=102&outfitTypes=103&outfitTypes=200&outfitTypes=300' +
 				'&outfitTypes=301&includePurchaseInfos=True&includeCoachItems=True&ordering=0&skip=0' +
 				'&take=100&unityAssetTarget=0&unityAssetVersion=3'
 		)
-		expect(real.map((i) => i.Name)).toEqual(['Coach Hat'])
+		expect(real.map((i) => i.Name)).toEqual(all.map((i) => i.Name))
 		// `includePurchaseInfos=True` notwithstanding: nothing prices a custom item here yet, so
 		// the field is null on every item and the parameter changes nothing.
 		expect(real.every((i) => i.PurchaseInfo === null)).toBe(true)
@@ -1746,11 +1913,67 @@ describe('public endpoints', () => {
 		// "skeleton" is not a substring of "skeletal": only the shirt.
 		expect((await search('?searchQuery=skeleton')).map((i) => i.Name)).toEqual(['Skeleton Tee'])
 
+		// The storefront's search box sends its first-party slots and never 105, yet must find
+		// player-made shirts beside the Coach's items: with text, asking for shirts (101) finds
+		// custom shirts too. "skelet" matches both. A slot list without shirts stays as asked.
+		const slots = '&outfitTypes=100&outfitTypes=101&includeCoachItems=True'
+		expect((await search(`?searchQuery=skelet${slots}`)).map((i) => i.Name).sort()).toEqual([
+			'Skeletal Wings',
+			'Skeleton Tee',
+		])
+		expect(
+			(await search('?searchQuery=skelet&outfitTypes=100&includeCoachItems=True')).map(
+				(i) => i.Name
+			)
+		).toEqual(['Skeletal Wings'])
+
 		// The user-generated-content tab's query does not see it: wrong side of the catalog and
 		// wrong slot both.
 		expect(
 			(await search('?outfitTypes=105&includeCoachItems=False')).map((i) => i.CustomAvatarItemId)
 		).toEqual([shirt.CustomAvatarItemId])
+		// The custom-shirt query the client sends with `includeCoachItems=True` still finds the
+		// player's shirt: the flag adds the Coach's items, it does not take the players' away.
+		// Read as "Coach only", this came back empty.
+		expect(
+			(
+				await search(
+					'?itemTypes=-1&outfitTypes=105&minPrice=0&maxPrice=10000&includePurchaseInfos=True' +
+						'&includeCoachItems=True&ordering=0&skip=0&take=1000&unityAssetTarget=0' +
+						'&unityAssetVersion=5'
+				)
+			).map((i) => i.CustomAvatarItemId)
+		).toEqual([shirt.CustomAvatarItemId])
+
+		// `isOwned=True` narrows to what the CALLER owns: what they bought (`inventory_custom`,
+		// written by `econ` at purchase) or made. It was once ignored, and "owned" listed the
+		// whole store. Account 300 bought the wings; 205 made the shirt; 301 has nothing.
+		await env.DB.prepare(
+			'INSERT INTO inventory_custom (account_id, custom_avatar_item_id, acquired_at) VALUES (?1, ?2, ?3)'
+		)
+			.bind(300, wings.CustomAvatarItemId, new Date().toISOString())
+			.run()
+		const owned = async (sub: string | null, query = '?isOwned=True&includeCoachItems=True') => {
+			const res = await exports.default.fetch(
+				`${ORIGIN}/api/customAvatarItems/v1/search${query}`,
+				sub === null ? {} : { headers: await bearer(sub) }
+			)
+			expect(res.status, query).toBe(200)
+			return ((await res.json()) as Array<{ Name: string }>).map((i) => i.Name)
+		}
+		expect(await owned('300')).toEqual(['Skeletal Wings'])
+		expect(await owned('205')).toEqual(['Skeleton Tee'])
+		expect(await owned('301')).toEqual([])
+		// It ANDs with the rest: the buyer's wings are not a custom shirt.
+		expect(await owned('300', '?isOwned=True&outfitTypes=105')).toEqual([])
+		// No token is nobody's shelf — empty, not a 401 and not the whole catalog.
+		expect(await owned(null)).toEqual([])
+		// Anything but true is no filter.
+		expect((await owned('301', '?isOwned=False')).sort()).toEqual([
+			'Skeletal Wings',
+			'Skeleton Tee',
+		])
+		await env.DB.prepare('DELETE FROM inventory_custom').run()
 
 		// A player-made shirt still carries the full shape — empty saves, empty tags — so the
 		// client decodes both kinds through one parser.
@@ -2634,6 +2857,719 @@ describe('public endpoints', () => {
 		})
 	})
 
+	test('POST /api/inventions/v8/addversion makes a new current version and archives the old', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5160')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				name: 'Versioned',
+				inventionDataFilename: '2026-12-20/first.inv',
+				ugcVersion: 2,
+				instantiationCost: 50,
+				lightsCost: 2,
+				tagsRequest: { AutoTags: ['small'], CustomTags: null },
+			}),
+		})
+		const saved = ((await save.json()) as InventionSaveV9Result).Value!.Invention
+		const id = saved.InventionId
+
+		// The body the 20260323 client sends (AddVersionInventionRequestDTO), camelCase.
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers: { ...(await bearer('5160')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				inventionId: id,
+				hasBetaContent: false,
+				instantiationCost: 80,
+				chipsCost: 3,
+				ugcVersion: 2,
+				creationRoomId: 398,
+				inventionDataFilename: '2026-12-20/second.inv',
+				referencedInventions: [],
+				referencedUnityAssetIds: [],
+				tagsRequest: null,
+			}),
+		})
+		expect(res.status).toBe(200)
+		const result = (await res.json()) as InventionSaveV9Result
+		expect(result.Success).toBe(true)
+		const value = result.Value!
+		expect(value.Invention.InventionId).toBe(id)
+		expect(value.Invention.CurrentVersionNumber).toBe(2)
+		expect(value.InventionVersion).toMatchObject({
+			VersionNumber: 2,
+			BlobName: '2026-12-20/second.inv',
+			InstantiationCost: 80,
+			ChipsCost: 3,
+			// Omitted costs keep the previous version's.
+			LightsCost: 2,
+		})
+		// No tagsRequest keeps the stored tags.
+		expect(value.TagsResponse?.Tags).toEqual(['small'])
+
+		// The current version is the new blob; the old one is still served by number.
+		const current = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/version?inventionId=${id}&version=0`
+		)
+		expect(((await current.json()) as { BlobName: string }).BlobName).toBe('2026-12-20/second.inv')
+		const old = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/version?inventionId=${id}&version=1`
+		)
+		expect(old.status).toBe(200)
+		expect(((await old.json()) as { BlobName: string }).BlobName).toBe('2026-12-20/first.inv')
+
+		const list = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${id}`
+		)
+		expect(list.status).toBe(200)
+		const versions = (await list.json()) as Array<{ VersionNumber: number; BlobName: string }>
+		expect(versions.map((v) => [v.VersionNumber, v.BlobName])).toEqual([
+			[1, '2026-12-20/first.inv'],
+			[2, '2026-12-20/second.inv'],
+		])
+
+		// The legacy record follows the new version too.
+		const record = await exports.default.fetch(`${ORIGIN}/api/inventions/v1?inventionId=${id}`)
+		expect((await record.json()) as SavedInvention).toMatchObject({
+			CurrentVersionNumber: 2,
+			CurrentVersion: { BlobName: '2026-12-20/second.inv' },
+		})
+	})
+
+	test('POST /api/inventions/v8/addversion refuses someone else’s invention through the envelope', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5161')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/mine.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers: { ...(await bearer('5162')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '2026-12-20/stolen.inv' }),
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({
+			Value: null,
+			Success: false,
+			Error: 'Not your invention',
+			error_id: null,
+		})
+		const versions = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${id}`
+		)
+		expect(((await versions.json()) as unknown[]).length).toBe(1)
+	})
+
+	test('POST /api/inventions/v8/addversion answers the envelope when the data filename is empty', async () => {
+		const headers = { ...(await bearer('5165')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/empty-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '  ' }),
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({
+			Value: null,
+			Success: false,
+			Error: 'inventionDataFilename is required',
+			error_id: null,
+		})
+		expect((await getInventionById(env.DB, id))?.CurrentVersionNumber).toBe(1)
+	})
+
+	test('POST /api/inventions/v8/addversion with a refused tagsRequest keeps the tags and makes the version', async () => {
+		const headers = { ...(await bearer('5166')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({
+				inventionDataFilename: '2026-12-20/tags-1.inv',
+				tagsRequest: { AutoTags: ['small'], CustomTags: null },
+			}),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({
+				inventionId: id,
+				inventionDataFilename: '2026-12-20/tags-2.inv',
+				tagsRequest: { AutoTags: ['small'], CustomTags: ['bad-tag'] },
+			}),
+		})
+		const result = (await res.json()) as InventionSaveV9Result
+		expect(result.Success).toBe(true)
+		expect(result.Value!.Invention.CurrentVersionNumber).toBe(2)
+		expect(result.Value!.TagsResponse).toEqual({ Result: 1, Tags: ['small'] })
+		expect((await getInventionById(env.DB, id))?.Tags?.map((t) => t.Tag)).toEqual(['small'])
+	})
+
+	test('addInventionVersion refuses a stale update instead of making a second version 2', async () => {
+		const headers = { ...(await bearer('5167')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/race-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		// Two updates that both read version 1: only the first may become version 2. The
+		// route turns the second's refusal into the v9 envelope (200, Success false).
+		const stale = (await getInventionById(env.DB, id))!
+		const won = await addInventionVersion(env.DB, env.CDN_ASSETS, stale, {
+			inventionDataFilename: '2026-12-20/race-2.inv',
+		})
+		expect('invention' in won).toBe(true)
+		const lost = await addInventionVersion(env.DB, env.CDN_ASSETS, stale, {
+			inventionDataFilename: '2026-12-20/race-2b.inv',
+		})
+		expect(lost).toEqual({ refused: 'changed' })
+		const stored = (await getInventionById(env.DB, id))!
+		expect(stored.CurrentVersionNumber).toBe(2)
+		expect(stored.CurrentVersion.BlobName).toBe('2026-12-20/race-2.inv')
+	})
+
+	test('POST /api/inventions/v8/addversion past the cap prunes the oldest versions, keeping version 1', async () => {
+		const headers = { ...(await bearer('5168')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/limit-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		// Jump the record to the cap rather than saving 100 times: versions 1..99 archived,
+		// version 100 current.
+		await env.DB.prepare(
+			"UPDATE invention SET data = json_set(data, '$.CurrentVersionNumber', ?1, '$.CurrentVersion.VersionNumber', ?1) WHERE id = ?2"
+		)
+			.bind(MAX_INVENTION_VERSIONS, id)
+			.run()
+		for (let n = 1; n < MAX_INVENTION_VERSIONS; n++) {
+			await env.DB.prepare(
+				'INSERT INTO invention_version (invention_id, version_number, data, created_at) VALUES (?1, ?2, ?3, ?4)'
+			)
+				.bind(
+					id,
+					n,
+					JSON.stringify({ InventionId: id, VersionNumber: n, BlobName: `limit-${n}.inv` }),
+					'2026-12-20T00:00:00.000Z'
+				)
+				.run()
+		}
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '2026-12-20/limit-2.inv' }),
+		})
+		expect(res.status).toBe(200)
+		const result = (await res.json()) as InventionSaveV9Result
+		expect(result.Success).toBe(true)
+		// The number keeps counting up; only the history is trimmed.
+		expect(result.Value!.Invention.CurrentVersionNumber).toBe(MAX_INVENTION_VERSIONS + 1)
+
+		const list = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${id}`
+		)
+		const numbers = ((await list.json()) as Array<{ VersionNumber: number }>).map(
+			(v) => v.VersionNumber
+		)
+		expect(numbers.length).toBe(MAX_INVENTION_VERSIONS)
+		expect(numbers[0]).toBe(1)
+		expect(numbers[1]).toBe(3)
+		expect(numbers.at(-1)).toBe(MAX_INVENTION_VERSIONS + 1)
+		expect(numbers).toEqual([...numbers].sort((a, b) => a - b))
+
+		const version = async (n: number) =>
+			(
+				await exports.default.fetch(
+					`${ORIGIN}/api/inventions/v1/version?inventionId=${id}&version=${n}`
+				)
+			).status
+		expect(await version(1)).toBe(200)
+		expect(await version(2)).toBe(404)
+		expect(await version(3)).toBe(200)
+	})
+
+	test('POST /api/inventions/v8/addversion refuses bad costs and oversized inputs through the envelope', async () => {
+		const headers = { ...(await bearer('5174')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/bounds-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		const add = async (extra: Record<string, unknown>) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+					method: 'POST',
+					headers,
+					body: JSON.stringify({
+						inventionId: id,
+						inventionDataFilename: '2026-12-20/bounds-2.inv',
+						...extra,
+					}),
+				})
+			).json()) as InventionSaveV9Result
+
+		const bad: Array<Record<string, unknown>> = [
+			{ instantiationCost: -1 },
+			{ lightsCost: 1.5 },
+			{ chipsCost: -0.5 },
+			{ cloudVariablesCost: -10 },
+			{ aiCost: 2.25 },
+			{ inventionDataFilename: 'a'.repeat(257) },
+			{ referencedInventions: Array.from({ length: 1001 }, (_, i) => i) },
+			{ referencedUnityAssetIds: Array.from({ length: 1001 }, () => 'a') },
+			{ referencedUnityAssetIds: ['a'.repeat(65)] },
+		]
+		for (const extra of bad) {
+			const result = await add(extra)
+			expect(result.Success, JSON.stringify(extra).slice(0, 60)).toBe(false)
+			expect(result.Value).toBeNull()
+			expect(typeof result.Error).toBe('string')
+		}
+		expect((await getInventionById(env.DB, id))?.CurrentVersionNumber).toBe(1)
+
+		// The edges are fine: zero costs, 256-character names, 1000 references, 64-character ids.
+		const edge = await add({
+			instantiationCost: 0,
+			inventionDataFilename: `${'a'.repeat(252)}.inv`,
+			referencedInventions: Array.from({ length: 1000 }, (_, i) => i),
+			referencedUnityAssetIds: ['a'.repeat(64)],
+		})
+		expect(edge.Success).toBe(true)
+	})
+
+	test('addInventionVersion archives under the record’s CurrentVersionNumber, not the version’s own', async () => {
+		const headers = { ...(await bearer('5175')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/legacy-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		// A legacy record whose two numbers disagree.
+		await env.DB.prepare(
+			"UPDATE invention SET data = json_set(data, '$.CurrentVersionNumber', 5) WHERE id = ?1"
+		)
+			.bind(id)
+			.run()
+		const stale = (await getInventionById(env.DB, id))!
+		expect(stale.CurrentVersion.VersionNumber).toBe(1)
+
+		const added = await addInventionVersion(env.DB, env.CDN_ASSETS, stale, {
+			inventionDataFilename: '2026-12-20/legacy-2.inv',
+		})
+		expect('invention' in added).toBe(true)
+		const { results } = await env.DB.prepare(
+			'SELECT version_number, data FROM invention_version WHERE invention_id = ?1'
+		)
+			.bind(id)
+			.all<{ version_number: number; data: string }>()
+		expect(results.map((r) => r.version_number)).toEqual([5])
+		expect((JSON.parse(results[0]!.data) as { VersionNumber: number }).VersionNumber).toBe(5)
+	})
+
+	test('backfilling a stale blob hash never reverts a version added meanwhile', async () => {
+		const headers = { ...(await bearer('5176')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/hash-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		// A reader sees version 1 with no hash; the blob lands; an addversion makes version 2.
+		const stale = (await getInventionById(env.DB, id))!
+		expect(stale.CurrentVersion.BlobHash).toBeNull()
+		const data = new Uint8Array([4, 5, 6])
+		await env.CDN_ASSETS.put('invention/2026-12-20/hash-1.inv', data, {
+			sha256: await crypto.subtle.digest('SHA-256', data),
+		})
+		const added = await addInventionVersion(env.DB, env.CDN_ASSETS, stale, {
+			inventionDataFilename: '2026-12-20/hash-2.inv',
+		})
+		expect('invention' in added).toBe(true)
+
+		// The reader's backfill of the object it read must not write that object back.
+		await backfillInventionBlobHash(env.DB, env.CDN_ASSETS, stale)
+		const stored = (await getInventionById(env.DB, id))!
+		expect(stored.CurrentVersionNumber).toBe(2)
+		expect(stored.CurrentVersion.BlobName).toBe('2026-12-20/hash-2.inv')
+		const archived = await env.DB.prepare(
+			'SELECT version_number FROM invention_version WHERE invention_id = ?1'
+		)
+			.bind(id)
+			.all<{ version_number: number }>()
+		expect(archived.results.map((r) => r.version_number)).toEqual([1])
+
+		// On the record it read, it fills the hash — and only the hash.
+		const fresh = (await getInventionById(env.DB, id))!
+		await env.CDN_ASSETS.put('invention/2026-12-20/hash-2.inv', data, {
+			sha256: await crypto.subtle.digest('SHA-256', data),
+		})
+		await backfillInventionBlobHash(env.DB, env.CDN_ASSETS, fresh)
+		const filled = (await getInventionById(env.DB, id))!
+		expect(filled.CurrentVersion.BlobHash).toBe(await base64Sha256(data))
+		expect(filled).toEqual({
+			...fresh,
+			CurrentVersion: { ...fresh.CurrentVersion, BlobHash: await base64Sha256(data) },
+		})
+	})
+
+	test('editInvention re-reads and re-applies its change when a version landed meanwhile', async () => {
+		const headers = { ...(await bearer('5177')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/edit-1.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		let calls = 0
+		const edited = await editInvention(env.DB, id, async (invention) => {
+			calls += 1
+			// The first attempt is interrupted by another request adding version 2.
+			if (calls === 1) {
+				await addInventionVersion(env.DB, env.CDN_ASSETS, invention, {
+					inventionDataFilename: '2026-12-20/edit-2.inv',
+				})
+			}
+			return { ...invention, Price: 7 }
+		})
+		expect(calls).toBe(2)
+		expect(edited?.Price).toBe(7)
+		const stored = (await getInventionById(env.DB, id))!
+		expect(stored.Price).toBe(7)
+		expect(stored.CurrentVersionNumber).toBe(2)
+		expect(stored.CurrentVersion.BlobName).toBe('2026-12-20/edit-2.inv')
+		expect(await editInvention(env.DB, 987654, (i) => i)).toBeNull()
+	})
+
+	test('a deleted invention’s id is never reused', async () => {
+		const headers = { ...(await bearer('5164')), 'Content-Type': 'application/json' }
+		const save = async (file: string) =>
+			(
+				(await (
+					await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+						method: 'POST',
+						headers,
+						body: JSON.stringify({ inventionDataFilename: file }),
+					})
+				).json()) as InventionSaveV9Result
+			).Value!.Invention.InventionId
+
+		const id = await save('2026-12-20/old-1.inv')
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v8/addversion`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionId: id, inventionDataFilename: '2026-12-20/old-2.inv' }),
+		})
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ InventionId: id }),
+		})
+
+		// It was the newest, and MAX(id) + 1 must still not hand its id out again.
+		expect(await save('2026-12-20/new-1.inv')).toBeGreaterThan(id)
+
+		// Nor the id of one hard-deleted before the soft delete, which left only a buyer's row.
+		const orphan = id + 50
+		await grantInvention(env.DB, 5165, orphan)
+		expect(await save('2026-12-20/new-2.inv')).toBeGreaterThan(orphan)
+	})
+
+	test('POST /api/inventions/v2/updateprice answers the v9 envelope', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5163')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/priced.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+
+		const free = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/updateprice`, {
+			method: 'POST',
+			headers: { ...(await bearer('5163')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id, Price: 0 }),
+		})
+		const ok = (await free.json()) as InventionSaveV9Result
+		expect(ok.Success).toBe(true)
+		expect(ok.Value!.Invention.InventionId).toBe(id)
+
+		const tooHigh = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/updateprice`, {
+			method: 'POST',
+			headers: { ...(await bearer('5163')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id, Price: 5000 }),
+		})
+		expect(tooHigh.status).toBe(200)
+		expect(((await tooHigh.json()) as InventionSaveV9Result).Success).toBe(false)
+	})
+
+	test('POST /api/inventions/v2/accessibility sets unlisted, and private unpublishes', async () => {
+		const headers = { ...(await bearer('5170')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/access.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v4/publish`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ InventionId: id, Accessibility: 1 }),
+		})
+		const set = async (body: unknown) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v2/accessibility`, {
+					method: 'POST',
+					headers,
+					body: JSON.stringify(body),
+				})
+			).json()) as InventionSaveV9Result
+		const stored = async () =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v1?inventionId=${id}`, {
+					headers: await bearer('5170'),
+				})
+			).json()) as SavedInvention
+
+		// By name, as Utf8Json may send the enum.
+		const unlisted = await set({ InventionId: id, VersionNumber: 1, NewAccessibility: 'Unlisted' })
+		expect(unlisted.Success).toBe(true)
+		expect(await stored()).toMatchObject({ Accessibility: 2, IsPublished: true })
+
+		const priv = await set({ InventionId: id, VersionNumber: 1, NewAccessibility: 0 })
+		expect(priv.Success).toBe(true)
+		expect(await stored()).toMatchObject({ Accessibility: 0, IsPublished: false })
+
+		expect((await set({ InventionId: id, NewAccessibility: 'Everyone' })).Success).toBe(false)
+	})
+
+	test('POST /api/inventions/v2/accessibility refuses inherited object keys and stores nothing', async () => {
+		const headers = { ...(await bearer('5172')), 'Content-Type': 'application/json' }
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/inherit.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		const set = async (value: unknown, authHeaders = headers) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/api/inventions/v2/accessibility`, {
+					method: 'POST',
+					headers: authHeaders,
+					body: JSON.stringify({ InventionId: id, VersionNumber: 1, NewAccessibility: value }),
+				})
+			).json()) as InventionSaveV9Result
+
+		for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+			const result = await set(name)
+			expect(result.Success, name).toBe(false)
+			expect(result.Value, name).toBeNull()
+			expect(result.Error, name).toBe('NewAccessibility must be Private, Public or Unlisted')
+			expect((await getInventionById(env.DB, id))?.Accessibility, name).toBe(0)
+		}
+
+		// Names in any case, the number, and the number as a string all work.
+		for (const [value, expected] of [
+			['Public', 1],
+			['Unlisted', 2],
+			['public', 1],
+			[2, 2],
+			[1, 1],
+			['2', 2],
+			['1', 1],
+			['0', 0],
+		] as const) {
+			const result = await set(value)
+			expect(result.Success, String(value)).toBe(true)
+			expect((await getInventionById(env.DB, id))?.Accessibility, String(value)).toBe(expected)
+		}
+		expect((await set('3')).Success).toBe(false)
+		expect((await set('')).Success).toBe(false)
+
+		// An unpublished draft only remembers Public for its next publish.
+		await set('Public')
+		expect(await getInventionById(env.DB, id)).toMatchObject({
+			Accessibility: 1,
+			IsPublished: false,
+		})
+
+		// Someone else's invention is refused, and nothing changes.
+		const other = await set('Unlisted', {
+			...(await bearer('5173')),
+			'Content-Type': 'application/json',
+		})
+		expect(other.Success).toBe(false)
+		expect(other.Error).toBe('Not your invention')
+		expect((await getInventionById(env.DB, id))?.Accessibility).toBe(1)
+	})
+
+	test('parsePermissionLevel ignores inherited object keys and takes names or numbers', () => {
+		for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+			expect(parsePermissionLevel(name), name).toBeUndefined()
+		}
+		expect(parsePermissionLevel('useonly')).toBe(20)
+		expect(parsePermissionLevel('Edit_And_Save')).toBe(40)
+		expect(parsePermissionLevel('20')).toBe(20)
+		expect(parsePermissionLevel('0')).toBe(0)
+		expect(parsePermissionLevel('nonsense')).toBeUndefined()
+	})
+
+	test('POST /api/inventions/v2/updateprice gates prices above 0 on Plus and on the creator', async () => {
+		const owner = {
+			...(await bearer('5178', undefined, undefined, true)),
+			'Content-Type': 'application/json',
+		}
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: owner,
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/gate.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		const price = async (sub: string, plus: boolean, Price: number) => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/updateprice`, {
+				method: 'POST',
+				headers: {
+					...(await bearer(sub, undefined, undefined, plus)),
+					'Content-Type': 'application/json',
+				},
+				body: JSON.stringify({ InventionId: id, Price }),
+			})
+			expect(res.status).toBe(200)
+			return (await res.json()) as InventionSaveV9Result
+		}
+
+		// Without Plus, selling is refused (a 200 in the envelope) and the price stands.
+		const noPlus = await price('5178', false, 500)
+		expect(noPlus).toEqual({
+			Value: null,
+			Success: false,
+			Error: 'Rec Room Plus is required to sell an invention',
+			error_id: null,
+		})
+		expect((await getInventionById(env.DB, id))?.Price).toBe(0)
+		// Taking it off sale needs no Plus.
+		expect((await price('5178', false, 0)).Success).toBe(true)
+		// A fractional price is refused whatever the caller has.
+		expect((await price('5178', true, 1.5)).Success).toBe(false)
+		expect((await getInventionById(env.DB, id))?.Price).toBe(0)
+
+		expect((await price('5178', true, 500)).Success).toBe(true)
+		expect((await getInventionById(env.DB, id))?.Price).toBe(500)
+
+		// A non-creator, Plus or not, is refused and the price stands.
+		const other = await price('5179', true, 10)
+		expect(other.Success).toBe(false)
+		expect(other.Error).toBe('Not your invention')
+		expect((await getInventionById(env.DB, id))?.Price).toBe(500)
+	})
+
+	test('POST /api/inventions/v1/updateprice refuses a fractional price', async () => {
+		const headers = {
+			...(await bearer('5180', undefined, undefined, true)),
+			'Content-Type': 'application/json',
+		}
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v6/save`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ name: 'Fractional', inventionDataFilename: 'frac.inv' }),
+		})
+		const { Invention } = (await save.json()) as InventionSaveResult
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v1/updateprice`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ InventionId: Invention.InventionId, Price: 1.5 }),
+		})
+		expect(res.status).toBe(400)
+		expect(((await res.json()) as { error: string }).error).toBe('Price must be a whole number')
+		expect((await getInventionById(env.DB, Invention.InventionId))?.Price).toBe(0)
+	})
+
+	test('GET /api/inventions/v1/versions lists one entry for an invention never updated', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5181')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/once.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		const res = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/versions?inventionId=${id}`
+		)
+		expect(res.status).toBe(200)
+		const versions = (await res.json()) as Array<{ VersionNumber: number; BlobName: string }>
+		expect(versions.map((v) => [v.VersionNumber, v.BlobName])).toEqual([[1, '2026-12-20/once.inv']])
+	})
+
+	test('/api/inventions/v1/dormskinsfromids matches the dormskin tag in any case', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5182')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ inventionDataFilename: '2026-12-20/dorm-case.inv' }),
+		})
+		const id = ((await save.json()) as InventionSaveV9Result).Value!.Invention.InventionId
+		// Written straight onto the record: saved tags are lowercased, so only a stored
+		// mixed-case tag exercises the comparison.
+		await env.DB.prepare(
+			"UPDATE invention SET data = json_set(data, '$.Tags', json(?1)) WHERE id = ?2"
+		)
+			.bind(JSON.stringify([{ Tag: 'DormSkin', Type: 0 }]), id)
+			.run()
+		const res = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/dormskinsfromids?ids=${id}`
+		)
+		expect(await res.json()).toEqual([id])
+	})
+
+	test('GET /api/inventions/v1/specialTags answers both lists', async () => {
+		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v1/specialTags`)
+		expect(await res.json()).toEqual({ AutoTags: [], AGOnlyTags: [] })
+	})
+
+	test('/api/inventions/v1/dormskinsfromids keeps only the ids tagged dormskin', async () => {
+		const save = async (tags: string[]) =>
+			(
+				(await (
+					await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+						method: 'POST',
+						headers: { ...(await bearer('5171')), 'Content-Type': 'application/json' },
+						body: JSON.stringify({
+							inventionDataFilename: '2026-12-20/dorm.inv',
+							tagsRequest: { AutoTags: tags, CustomTags: null },
+						}),
+					})
+				).json()) as InventionSaveV9Result
+			).Value!.Invention.InventionId
+		const skin = await save(['dormskin'])
+		const plain = await save(['small'])
+
+		const get = await exports.default.fetch(
+			`${ORIGIN}/api/inventions/v1/dormskinsfromids?ids=${plain},${skin}&ids=999999`
+		)
+		expect(await get.json()).toEqual([skin])
+
+		const post = await exports.default.fetch(`${ORIGIN}/api/inventions/v1/dormskinsfromids`, {
+			method: 'POST',
+			body: new URLSearchParams([
+				['ids', String(skin)],
+				['ids', String(plain)],
+			]),
+		})
+		expect(await post.json()).toEqual([skin])
+	})
+
 	test('POST /api/inventions/v9/save leaves the v9-only keys off the stored record', async () => {
 		// The same body a v6 client sends, posted at v9: nothing is back-filled, so the
 		// record is the one v6 has always stored. The response still carries the full v9
@@ -3356,11 +4292,11 @@ describe('public endpoints', () => {
 			inventionId
 		)
 
-		// And the row itself, tags and all, rather than a hidden record still taking the id.
-		const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM invention WHERE id = ?1')
+		// The row stays, marked gone for everyone since nobody had bought it.
+		const row = await env.DB.prepare('SELECT deleted FROM invention WHERE id = ?1')
 			.bind(inventionId)
-			.first<{ n: number }>()
-		expect(row?.n).toBe(0)
+			.first<{ deleted: number }>()
+		expect(row?.deleted).toBe(2)
 
 		// Deleting it twice is a refusal, not a second success: the id resolves to nothing.
 		const again = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
@@ -3376,7 +4312,7 @@ describe('public endpoints', () => {
 		})
 	})
 
-	test('POST /api/inventions/v2/delete refuses anyone but the creator, in-band', async () => {
+	test('POST /api/inventions/v2/delete refuses a player with no claim to it, in-band', async () => {
 		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
 			method: 'POST',
 			headers: { ...(await bearer('5181')), 'Content-Type': 'application/json' },
@@ -3384,8 +4320,7 @@ describe('public endpoints', () => {
 		})
 		const inventionId = ((await save.json()) as InventionSaveV9Result).Value?.Invention.InventionId
 
-		// 5182 BOUGHT it — owning a copy is still not the right to delete it.
-		await grantInvention(env.DB, 5182, inventionId as number)
+		// 5182 neither made it nor bought it.
 		const theirs = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
 			method: 'POST',
 			headers: { ...(await bearer('5182')), 'Content-Type': 'application/json' },
@@ -3429,6 +4364,65 @@ describe('public endpoints', () => {
 		expect(one.status).toBe(200)
 	})
 
+	test('POST /api/inventions/v2/delete by a buyer only drops it from their inventory', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5185')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'Bought By Many', inventionDataFilename: 'many.inv' }),
+		})
+		const inventionId = ((await save.json()) as InventionSaveV9Result).Value?.Invention
+			.InventionId as number
+		for (const id of [5186, 5187, 5188]) await grantInvention(env.DB, id, inventionId)
+
+		const remove = async (auth: Record<string, string>) => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
+				method: 'POST',
+				headers: { ...auth, 'Content-Type': 'application/json' },
+				body: JSON.stringify({ InventionId: inventionId }),
+			})
+			return (await res.json()) as { Success: boolean; Error: string | null }
+		}
+		const shelf = async (id: string) => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/mine`, {
+				headers: await bearer(id),
+			})
+			return ((await res.json()) as SavedInvention[]).map((i) => i.InventionId)
+		}
+
+		expect(await remove(await bearer('5186'))).toEqual({
+			Value: null,
+			Success: true,
+			Error: null,
+			error_id: null,
+		})
+		expect(await shelf('5186')).not.toContain(inventionId)
+		// The creator and the other buyers still have it, and the count follows the rows.
+		expect(await shelf('5187')).toContain(inventionId)
+		expect(await shelf('5185')).toContain(inventionId)
+		const read = async () =>
+			exports.default.fetch(`${ORIGIN}/api/inventions/v1?inventionId=${inventionId}`)
+		expect(((await (await read()).json()) as SavedInvention).NumDownloads).toBe(2)
+		// Nothing left of theirs to remove.
+		expect(await remove(await bearer('5186'))).toMatchObject({
+			Success: false,
+			Error: 'Not your invention',
+		})
+
+		// Staff in the game drop their own copy; on the website (platform 4) it is a takedown,
+		// even for staff who own one.
+		expect(
+			await remove(await bearer('5187', ['moderator'], undefined, undefined, 0))
+		).toMatchObject({ Success: true })
+		expect(await shelf('5187')).not.toContain(inventionId)
+		expect((await read()).status).toBe(200)
+		expect(
+			await remove(await bearer('5188', ['moderator'], undefined, undefined, 4))
+		).toMatchObject({ Success: true })
+		expect((await read()).status).toBe(404)
+		// The takedown reaches 5188's shelf too, though the row is kept.
+		expect(await shelf('5188')).not.toContain(inventionId)
+	})
+
 	test('POST /api/inventions/v2/delete lets staff take down anyone’s invention, audited', async () => {
 		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
 			method: 'POST',
@@ -3459,38 +4453,65 @@ describe('public endpoints', () => {
 		})
 	})
 
-	test('POST /api/inventions/v2/delete leaves a buyer’s ownership row behind', async () => {
-		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
-			method: 'POST',
-			headers: { ...(await bearer('5183')), 'Content-Type': 'application/json' },
-			body: JSON.stringify({ name: 'Sold Then Binned', inventionDataFilename: 'sold.inv' }),
+	test('POST /api/inventions/v2/delete by the creator leaves it with its buyers', async () => {
+		const post = async (path: string, auth: Record<string, string>, body: unknown) => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/inventions/${path}`, {
+				method: 'POST',
+				headers: { ...auth, 'Content-Type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+			return (await res.json()) as InventionSaveV9Result
+		}
+		const get = async (path: string, auth: Record<string, string>) =>
+			exports.default.fetch(`${ORIGIN}/api/inventions/${path}`, { headers: auth })
+		const ids = async (path: string, sub: string) =>
+			((await (await get(path, await bearer(sub))).json()) as SavedInvention[]).map(
+				(i) => i.InventionId
+			)
+		const creator = await bearer('5183')
+		const saved = await post('v9/save', creator, {
+			name: 'Sold Then Binned',
+			inventionDataFilename: 'sold.inv',
 		})
-		const inventionId = ((await save.json()) as InventionSaveV9Result).Value?.Invention
-			.InventionId as number
-		await grantInvention(env.DB, 5184, inventionId)
+		const id = saved.Value!.Invention.InventionId
+		await post('v4/publish', creator, { InventionId: id, Accessibility: 1 })
+		await grantInvention(env.DB, 5184, id)
+		await grantInvention(env.DB, 5189, id)
 
-		const res = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
-			method: 'POST',
-			headers: { ...(await bearer('5183')), 'Content-Type': 'application/json' },
-			body: JSON.stringify({ InventionId: inventionId }),
-		})
-		expect((await res.json()) as { Success: boolean }).toMatchObject({ Success: true })
+		expect(await post('v2/delete', creator, { InventionId: id })).toMatchObject({ Success: true })
 
-		// The purchase record is not rewritten by someone else's delete...
-		const owned = await env.DB.prepare(
-			'SELECT COUNT(*) AS n FROM inventory_invention WHERE invention_id = ?1'
-		)
-			.bind(inventionId)
-			.first<{ n: number }>()
-		expect(owned?.n).toBe(1)
+		// Gone for the creator, who can neither edit it, put it back on sale nor delete it again.
+		expect(await ids('v2/mine', '5183')).not.toContain(id)
+		for (const path of ['v4/publish', 'v2/unpublish', 'v2/delete']) {
+			expect(await post(path, creator, { InventionId: id, Accessibility: 1 })).toMatchObject({
+				Success: false,
+				Error: 'No such invention',
+			})
+		}
+		expect(await editInvention(env.DB, id, (i) => ({ ...i, IsPublished: true }))).toBeNull()
 
-		// ...but with no invention row behind it, it drops out of the buyer's shelf anyway.
-		const mine = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/mine`, {
-			headers: await bearer('5184'),
-		})
-		expect(((await mine.json()) as SavedInvention[]).map((i) => i.InventionId)).not.toContain(
-			inventionId
-		)
+		// Out of the store and the creator's portfolio, and not visible to a stranger.
+		expect(await ids('v2/search?value=Sold+Then+Binned', '5190')).not.toContain(id)
+		expect(await ids('v1/fromcreators?id=5183', '5190')).not.toContain(id)
+		expect(await ids(`v2/batch?id=${id}`, '5190')).toEqual([])
+
+		// The buyer still has it, and can load and build with it.
+		const buyer = await bearer('5184')
+		expect(await ids('v2/mine', '5184')).toContain(id)
+		expect(await ids(`v2/batch?id=${id}`, '5184')).toEqual([id])
+		expect((await get(`v1/version?inventionId=${id}&version=1`, buyer)).status).toBe(200)
+		expect(await (await get(`v1/fulllineageowner?id=${id}`, buyer)).json()).toBe(true)
+
+		// They can still drop their own copy, without touching the other buyer's.
+		expect(await post('v2/delete', buyer, { InventionId: id })).toMatchObject({ Success: true })
+		expect(await ids('v2/mine', '5184')).not.toContain(id)
+		expect(await ids('v2/mine', '5189')).toContain(id)
+
+		// Staff can still take it down after that, from everyone.
+		const staff = await bearer('5192', ['moderator'])
+		expect(await post('v2/delete', staff, { InventionId: id })).toMatchObject({ Success: true })
+		expect(await ids('v2/mine', '5189')).not.toContain(id)
+		expect((await get(`v1?inventionId=${id}`, staff)).status).toBe(404)
 	})
 
 	test('GET /api/inventions/v2/mine lists bought inventions alongside the caller’s own', async () => {
@@ -4224,7 +5245,7 @@ describe('public endpoints', () => {
 		const commaSeparated = await batch(`id=${first.InventionId},999999`)
 		expect(commaSeparated.map((i) => i.InventionId)).toEqual([first.InventionId])
 
-		// The draft is hidden from everyone but its creator.
+		// The draft is hidden from ordinary visitors; its creator can still read it.
 		expect((await batch(`id=${draft.InventionId}`)).map((i) => i.InventionId)).toEqual([])
 		expect((await batch(`id=${draft.InventionId}`, '9999')).map((i) => i.InventionId)).toEqual([])
 		expect((await batch(`id=${draft.InventionId}`, '5566')).map((i) => i.InventionId)).toEqual([
@@ -4233,6 +5254,80 @@ describe('public endpoints', () => {
 
 		// No ids at all → an empty list, not an error.
 		expect(await batch('')).toEqual([])
+	})
+
+	test('invention batches let staff inspect unpublished inventions for moderation', async () => {
+		const save = await exports.default.fetch(`${ORIGIN}/api/inventions/v6/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('5568')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'Reported Invention', inventionDataFilename: 'reported.inv' }),
+		})
+		const { Invention } = (await save.json()) as InventionSaveResult
+		const id = Invention.InventionId
+		await exports.default.fetch(`${ORIGIN}/api/inventions/v3/publish?inventionId=${id}`, {
+			headers: await bearer('5568'),
+		})
+		const report = await createReport(env.DB, {
+			reporterPlayerId: 5569,
+			reportedPlayerId: 5568,
+			inventionId: id,
+		})
+		const unpublished = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/unpublish`, {
+			method: 'POST',
+			headers: { ...(await bearer('5568')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id }),
+		})
+		expect(await unpublished.json()).toMatchObject({ Success: true })
+
+		// Both batch transports apply the same verified permission, including inherited roles.
+		for (const method of ['GET', 'POST'] as const) {
+			for (const role of [null, 'gameClient', 'artteam', 'moderator', 'developer', 'admin']) {
+				const headers = role === null ? {} : await bearer('5569', [role])
+				const res = await exports.default.fetch(
+					`${ORIGIN}/api/inventions/v2/batch${method === 'GET' ? `?id=${id}&id=999999` : ''}`,
+					{
+						method,
+						headers,
+						...(method === 'POST' && { body: new URLSearchParams({ id: `${id},999999` }) }),
+					}
+				)
+				expect(res.status).toBe(200)
+				const found = (await res.json()) as SavedInvention[]
+				const staff = ['moderator', 'developer', 'admin'].includes(role ?? '')
+				expect(found.map((i) => i.InventionId)).toEqual(staff ? [id] : [])
+				if (staff) expect(found[0]?.IsPublished).toBe(false)
+			}
+			// An unverified staff claim grants no visibility.
+			const forged = await bearer('5569', ['admin'])
+			forged.Authorization += 'invalid'
+			const denied = await exports.default.fetch(
+				`${ORIGIN}/api/inventions/v2/batch${method === 'GET' ? `?id=${id}` : ''}`,
+				{
+					method,
+					headers: forged,
+					...(method === 'POST' && { body: new URLSearchParams({ id: String(id) }) }),
+				}
+			)
+			expect(await denied.json()).toEqual([])
+		}
+
+		// Viewing it leads to the existing audited takedown even after unpublication.
+		const deleted = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/delete`, {
+			method: 'POST',
+			headers: { ...(await bearer('5569', ['moderator'])), 'Content-Type': 'application/json' },
+			body: JSON.stringify({ InventionId: id }),
+		})
+		expect(await deleted.json()).toMatchObject({ Success: true })
+		const gone = await exports.default.fetch(`${ORIGIN}/api/inventions/v2/batch?id=${id}`, {
+			headers: await bearer('5569', ['moderator']),
+		})
+		expect(await gone.json()).toEqual([])
+		expect((await getReportById(env.DB, report.id))?.invention_id).toBe(id)
+		const audit = await env.DB.prepare(
+			"SELECT player_id, data FROM audit_log WHERE action = 'delete_invention' ORDER BY audit_log_id DESC"
+		).first<{ player_id: number; data: string }>()
+		expect(audit?.player_id).toBe(5569)
+		expect(JSON.parse(audit!.data)).toMatchObject({ inventionId: id, creatorPlayerId: 5568 })
 	})
 
 	test('POST /api/inventions/v2/batch reads the ids from a form body', async () => {
@@ -4476,6 +5571,36 @@ describe('public endpoints', () => {
 		expect(malformed.status).toBe(400)
 	})
 
+	test('invention version loads Studio dependencies without revisiting the source room', async () => {
+		const assetId = '55555555-3333-4444-8555-666666666666'
+		const response = await exports.default.fetch(`${ORIGIN}/api/inventions/v9/save`, {
+			method: 'POST',
+			headers: { ...(await bearer('7373')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				name: 'Studio Dependency',
+				inventionDataFilename: 'studio-dependency.inv',
+				referencedUnityAssetIds: [assetId],
+				referencedInventions: [39],
+			}),
+		})
+		const saved = (await response.json()) as {
+			Value: { Invention: { InventionId: number } }
+		}
+		const id = saved.Value.Invention.InventionId
+		// A fresh request has no cached save response or source-room context.
+		for (const version of [0, 1]) {
+			const result = await exports.default.fetch(
+				`${ORIGIN}/api/inventions/v1/version?inventionId=${id}&version=${version}`
+			)
+			expect(result.status).toBe(200)
+			expect(await result.json()).toMatchObject({
+				InventionId: id,
+				ReferencedUnityAssetIds: [assetId],
+				ReferencedInventions: [39],
+			})
+		}
+	})
+
 	test('GET /api/inventions/v1/version serves the version; unknown versions 404', async () => {
 		// The data file is uploaded (via the storage worker) before the metadata save,
 		// so the version carries its hash from the start. No sha256 recorded on this
@@ -4528,7 +5653,7 @@ describe('public endpoints', () => {
 		)
 		expect(zeroUnknown.status).toBe(404)
 
-		// Only the current version exists; any other NUMBER still 404s, as does an unknown id.
+		// This invention was never updated, so any other NUMBER 404s, as does an unknown id.
 		const v2 = await exports.default.fetch(
 			`${ORIGIN}/api/inventions/v1/version?inventionId=${Invention.InventionId}&version=2`
 		)
@@ -5724,8 +6849,8 @@ describe('custom avatar items', () => {
 	})
 
 	test('POST rejects either oversized file before writing anything to R2', async () => {
-		const previous = env.RECFLARE_MAX_API_UPLOAD_BYTES
-		env.RECFLARE_MAX_API_UPLOAD_BYTES = '3'
+		const previous = env.MAX_API_UPLOAD_BYTES
+		env.MAX_API_UPLOAD_BYTES = '3'
 		try {
 			const objectsBefore = (await env.IMAGES.list({ prefix: 'avatar-item/' })).objects.length
 			const upload = async (thumbnail: Uint8Array, design: Uint8Array) => {
@@ -5766,7 +6891,7 @@ describe('custom avatar items', () => {
 				objectsBefore
 			)
 		} finally {
-			env.RECFLARE_MAX_API_UPLOAD_BYTES = previous
+			env.MAX_API_UPLOAD_BYTES = previous
 		}
 	})
 
@@ -6691,10 +7816,13 @@ describe('player reports', () => {
 			await bearer()
 		)
 		expect(res.status).toBe(200)
-		// `error` is an empty string, not null — the real service's envelope.
-		expect(await res.json()).toEqual({ success: true, error: '' })
+		// `error` is an empty string, not null — the real service's envelope. `value` is the
+		// stored row, which the website's moderation panel opens the ban dialog on.
+		const body = (await res.json()) as { success: boolean; error: string; value: { id: number } }
+		expect(body).toMatchObject({ success: true, error: '' })
 
 		const [row] = await getReportsAgainst(env.DB, 205)
+		expect(body.value).toEqual(row)
 		expect(row).toMatchObject({
 			// The reporter is the token's subject, not a body field.
 			reporter_player_id: 42,
@@ -7306,6 +8434,54 @@ describe('player warnings', () => {
 })
 
 describe('rooms', () => {
+	test('POST /api/rooms/v3/report files a report row against the room', async () => {
+		const url = `${ORIGIN}/api/rooms/v3/report`
+		const post = async (fields: Record<string, string>, sub: string | null = '42') =>
+			exports.default.fetch(url, {
+				method: 'POST',
+				headers: {
+					...(sub === null ? {} : await bearer(sub)),
+					'Content-Type': 'application/x-www-form-urlencoded',
+				},
+				body: new URLSearchParams(fields).toString(),
+			})
+
+		// The body the client sends. Room 3 is owned by account 1; 42 reports it.
+		const res = await post({ RoomId: '3', Details: 'test', ReportCategory: '103' })
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({ success: true, error: '' })
+
+		// One row in the shared report table, marked as a room report by `reported_room_id`,
+		// with the reported player filled in FROM the room. `room_id` stays null: it is where
+		// a player report was filed from, and would make this row read as a player report.
+		const row = await env.DB.prepare('SELECT * FROM report WHERE reported_room_id = ?1')
+			.bind(3)
+			.first<Record<string, unknown>>()
+		expect(row).toMatchObject({
+			reporter_player_id: 42,
+			reported_player_id: 1, // the room's creator
+			report_category: 103,
+			details: 'test',
+			reported_room_id: 3,
+			room_id: null,
+			event_id: null,
+			invention_id: null,
+			image_id: null,
+			banned: 0,
+		})
+
+		const noId = await post({ Details: 'x' })
+		expect(noId.status).toBe(400)
+		expect(await noId.json()).toEqual({ success: false, error: 'RoomId is required' })
+
+		const unknown = await post({ RoomId: '999999' })
+		expect(unknown.status).toBe(404)
+		expect(await unknown.json()).toEqual({ success: false, error: 'No such room' })
+
+		// Auth-gated: the reporter comes from the token.
+		expect((await post({ RoomId: '3' }, null)).status).toBe(401)
+	})
+
 	test('POST /api/rooms/v1/verifyRole checks creator + room roles', async () => {
 		const verify = async (fields: Record<string, string>, sub?: string): Promise<boolean> => {
 			const res = await exports.default.fetch(`${ORIGIN}/api/rooms/v1/verifyRole`, {
@@ -7370,6 +8546,236 @@ describe('images', () => {
 		expect(meta.CheerCount).toBe(0)
 	})
 
+	// Uploads are meant to be fresh captures: the same bytes a second time is a re-post.
+	test('POST /api/images/v4/uploadsaved refuses a file that is already stored', async () => {
+		const upload = async (bytes: Uint8Array<ArrayBuffer>, accountId = '42') => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
+			fd.append('image', new File([bytes], 'photo.png', { type: 'image/png' }))
+			return exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer(accountId),
+				body: fd,
+			})
+		}
+		const bytes = new Uint8Array([...PNG_BYTES, 0xd0, 0x0b, 0x1e, 0x01])
+		const first = await upload(bytes)
+		expect(first.status).toBe(200)
+		const { ImageName } = (await first.json()) as { ImageName: string }
+		const count = async () =>
+			(await env.DB.prepare('SELECT COUNT(*) AS n FROM image').first<{ n: number }>())!.n
+		const before = await count()
+		const objects = (await env.IMAGES.list()).objects.length
+
+		// The same account again, and somebody else: both refused, nothing recorded or stored.
+		for (const accountId of ['42', '43']) {
+			const again = await upload(bytes, accountId)
+			expect(again.status).toBe(409)
+			expect(await again.json()).toEqual({ error: 'This image has already been uploaded' })
+		}
+		expect(await count()).toBe(before)
+		expect((await env.IMAGES.list()).objects.length).toBe(objects)
+
+		// One byte different is a different image.
+		expect((await upload(new Uint8Array([...bytes, 1]))).status).toBe(200)
+
+		// The hash never reaches a client: it is a column beside the blob, not a key in it.
+		const row = await env.DB.prepare('SELECT data, hash FROM image WHERE image_name = ?1')
+			.bind(ImageName)
+			.first<{ data: string; hash: string }>()
+		expect(row!.hash).toMatch(/^[0-9a-f]{64}$/)
+		expect(row!.data).not.toContain(row!.hash)
+
+		// Really deleting the image frees its bytes to be uploaded again.
+		const del = await exports.default.fetch(`${ORIGIN}/api/images/v1/deletesaved`, {
+			method: 'POST',
+			headers: { ...(await bearer()), 'content-type': 'application/json' },
+			body: JSON.stringify({ ImageName }),
+		})
+		expect(del.status).toBe(200)
+		expect((await upload(bytes)).status).toBe(200)
+	})
+
+	// A banned account still holds a token, so the upload route has to refuse it itself.
+	test('POST /api/images/v4/uploadsaved refuses a banned account, and lets it back in after', async () => {
+		const upload = async () => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
+			return exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7741'),
+				body: fd,
+			})
+		}
+		const ban = await env.DB.prepare(
+			`INSERT INTO report (reporter_player_id, reported_player_id, created_at, banned)
+			 VALUES (1, 7741, ?1, 1) RETURNING id`
+		)
+			.bind(new Date().toISOString())
+			.first<{ id: number }>()
+		const objectsBefore = (await env.IMAGES.list()).objects.length
+
+		const refused = await upload()
+		expect(refused.status).toBe(403)
+		expect(await refused.json()).toEqual({ error: 'Account is banned' })
+		// Nothing stored, nothing recorded.
+		expect((await env.IMAGES.list()).objects.length).toBe(objectsBefore)
+		const rows = await env.DB.prepare(
+			'SELECT COUNT(*) AS n FROM image WHERE player_id = 7741'
+		).first<{
+			n: number
+		}>()
+		expect(rows?.n).toBe(0)
+
+		// A ban that has served its time no longer blocks.
+		await env.DB.prepare('UPDATE report SET ban_expires = ?2 WHERE id = ?1')
+			.bind(ban!.id, '2020-01-01T00:00:00.000Z')
+			.run()
+		expect((await upload()).status).toBe(200)
+	})
+
+	// The same reach matchmake gives a ban: an account sharing an address with a banned one
+	// is refused too, unless the operator has turned that arm off.
+	test('POST /api/images/v4/uploadsaved refuses an account evasion matching links to a ban', async () => {
+		const seed = (accountId: number) =>
+			env.DB.prepare('INSERT INTO account (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({ accountId, username: `Evader${accountId}`, signupIp: '203.0.113.77' })
+				)
+				.run()
+		await seed(7742) // banned
+		await seed(7743) // same network, not banned itself
+		await env.DB.prepare(
+			`INSERT INTO report (reporter_player_id, reported_player_id, created_at, banned)
+			 VALUES (1, 7742, ?1, 1)`
+		)
+			.bind(new Date().toISOString())
+			.run()
+		const upload = async () => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
+			return exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7743'),
+				body: fd,
+			})
+		}
+
+		expect((await upload()).status).toBe(403)
+
+		const original = env.BAN_EVASION_MATCH
+		try {
+			env.BAN_EVASION_MATCH = 'off'
+			expect((await upload()).status).toBe(200)
+		} finally {
+			env.BAN_EVASION_MATCH = original
+		}
+	})
+
+	// The room in imgMeta is the uploader's claim, and it is what lands a photo in that room's
+	// feed — so it only sticks when presence agrees.
+	test('POST /api/images/v4/uploadsaved drops a room the caller is not standing in', async () => {
+		const stand = (roomInstance: unknown, expiresIn = 600) =>
+			env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({
+						accountId: 7750,
+						roomInstance,
+						expiresAt: Math.floor(Date.now() / 1000) + expiresIn,
+					})
+				)
+				.run()
+		const uploadedRoom = async (roomId: number) => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1, roomId }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
+			const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7750'),
+				body: fd,
+			})
+			// Never refused: the photo is stored either way, with or without the room.
+			expect(res.status).toBe(200)
+			const { ImageName } = (await res.json()) as { ImageName: string }
+			const row = await env.DB.prepare('SELECT room_id, player_id FROM image WHERE image_name = ?1')
+				.bind(ImageName)
+				.first<{ room_id: number | null; player_id: number }>()
+			expect(row?.player_id).toBe(7750)
+			return row!.room_id
+		}
+
+		// No presence at all (a scripted upload).
+		expect(await uploadedRoom(7801)).toBeNull()
+		// Standing in a different room.
+		await stand({ roomInstanceId: 8801, roomId: 7802 })
+		expect(await uploadedRoom(7801)).toBeNull()
+		// Signed in but in no room.
+		await stand(null)
+		expect(await uploadedRoom(7801)).toBeNull()
+		// In the room, but the presence has lapsed.
+		await stand({ roomInstanceId: 8802, roomId: 7801 }, -1)
+		expect(await uploadedRoom(7801)).toBeNull()
+		// Actually there.
+		await stand({ roomInstanceId: 8802, roomId: 7801 })
+		expect(await uploadedRoom(7801)).toBe(7801)
+	})
+
+	// A tag attaches another player to the photo, so it only sticks for someone presence
+	// puts in the uploader's room instance at upload time.
+	test('POST /api/images/v4/uploadsaved drops tagged players who are not in the instance', async () => {
+		const stand = (accountId: number, roomInstance: unknown, expiresIn = 600) =>
+			env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({
+						accountId,
+						roomInstance,
+						expiresAt: Math.floor(Date.now() / 1000) + expiresIn,
+					})
+				)
+				.run()
+		const uploadedTags = async (playerIds: unknown, roomId = 7811) => {
+			const fd = new FormData()
+			fd.append('imgMeta', JSON.stringify({ savedImageType: 1, roomId, playerIds }))
+			fd.append('image', new File([freshPng()], 'photo.png', { type: 'image/png' }))
+			const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
+				method: 'POST',
+				headers: await bearer('7760'),
+				body: fd,
+			})
+			// Never refused: the photo is stored either way, with whichever tags hold up.
+			expect(res.status).toBe(200)
+			const { ImageName } = (await res.json()) as { ImageName: string }
+			const row = await env.DB.prepare('SELECT data FROM image WHERE image_name = ?1')
+				.bind(ImageName)
+				.first<{ data: string }>()
+			return (JSON.parse(row!.data) as { TaggedPlayerIds?: number[] }).TaggedPlayerIds ?? []
+		}
+		const here = { roomInstanceId: 8811, roomId: 7811 }
+
+		// 7761 shares the instance; 7762 is in another instance of the same room; 7763 is
+		// in the instance but lapsed; 7764 is signed in but in no room; 7765 has no presence.
+		await stand(7761, here)
+		await stand(7762, { roomInstanceId: 8812, roomId: 7811 })
+		await stand(7763, here, -1)
+		await stand(7764, null)
+		const claimed = [7761, 7762, 7763, 7764, 7765]
+
+		// The uploader has no presence at all (a scripted upload): nobody is tagged.
+		expect(await uploadedTags(claimed)).toEqual([])
+		// The uploader is signed in but in no room.
+		await stand(7760, null)
+		expect(await uploadedTags(claimed)).toEqual([])
+		// The uploader is in the instance: only the player actually there with them sticks,
+		// themself included, repeats and non-numbers aside.
+		await stand(7760, here)
+		expect(await uploadedTags(claimed)).toEqual([7761])
+		expect(await uploadedTags([7761, 7760, 7761, '7762', null])).toEqual([7761, 7760])
+		// The tags are judged by the instance, not by the room the upload claims.
+		expect(await uploadedTags(claimed, 0)).toEqual([7761])
+	})
+
 	// The part's filename and content-type are the uploader's claims, and the `img`
 	// worker serves the object under whatever type is stored — so an HTML body under an
 	// image name would be a page on the image origin. The bytes decide, and only images
@@ -7393,7 +8799,7 @@ describe('images', () => {
 		const fd = new FormData()
 		fd.append('imgMeta', JSON.stringify({ savedImageType: 1 }))
 		// A real PNG posted as a JPEG under an HTML name.
-		fd.append('image', new File([PNG_BYTES], 'photo.html', { type: 'text/html' }))
+		fd.append('image', new File([freshPng()], 'photo.html', { type: 'text/html' }))
 		const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
 			method: 'POST',
 			headers: await bearer(),
@@ -7530,10 +8936,10 @@ describe('images', () => {
 		expect(await feed('?take=lots')).toBe(10)
 	})
 
-	// The last 7 days' most-cheered photos lead; older ones (newest first) follow so a
+	// The last 3 days' most-cheered photos lead; older ones (newest first) follow so a
 	// quiet stretch still fills the stage — for the game's slideshow and the website's hero
 	// alike.
-	test('GET /api/images/v1/slideshow ranks 7 days by cheers, then tops up', async () => {
+	test('GET /api/images/v1/slideshow ranks 3 days by cheers, then tops up', async () => {
 		// Other tests' photos share this table; start from an empty one so the order is ours.
 		await env.DB.prepare('DELETE FROM image').run()
 		const day = 24 * 60 * 60 * 1000
@@ -7547,11 +8953,11 @@ describe('images', () => {
 			return img.Id
 		}
 		const oldest = await seed('cheeroldest.jpg', 40, 5)
-		const old = await seed('cheerold.jpg', 10, 99) // outside the window, however cheered
-		const mid = await seed('cheermid.jpg', 6, 3) // older than the top photo, inside 7 days
-		const low = await seed('cheerlow.jpg', 2, 1)
-		const top = await seed('cheertop.jpg', 5, 8)
-		const none = await seed('cheernone.jpg', 1, 0)
+		const old = await seed('cheerold.jpg', 5, 99) // outside the window, however cheered
+		const mid = await seed('cheermid.jpg', 2.5, 3) // older than the top photo, inside 3 days
+		const low = await seed('cheerlow.jpg', 1, 1)
+		const top = await seed('cheertop.jpg', 2, 8)
+		const none = await seed('cheernone.jpg', 0.5, 0)
 
 		const res = await exports.default.fetch(`${ORIGIN}/api/images/v1/slideshow`)
 		expect(res.status).toBe(200)
@@ -7929,6 +9335,20 @@ describe('images', () => {
 	})
 
 	test('POST /api/images/v4/uploadsaved records metadata from imgMeta', async () => {
+		// The room is only recorded for a caller standing in it, and a tag only for a player
+		// in that instance with them (presence is `match`'s; seeded straight into the table
+		// here).
+		for (const accountId of [42, 5, 6]) {
+			await env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({
+						accountId,
+						roomInstance: { roomInstanceId: 8877, roomId: 777 },
+						expiresAt: Math.floor(Date.now() / 1000) + 600,
+					})
+				)
+				.run()
+		}
 		const fd = new FormData()
 		// The client's real imgMeta shape (tagged players are `playerIds`).
 		fd.append(
@@ -7941,7 +9361,7 @@ describe('images', () => {
 				accessibility: 2,
 			})
 		)
-		fd.append('image', new File([PNG_BYTES], 'pic.png', { type: 'image/png' }))
+		fd.append('image', new File([freshPng()], 'pic.png', { type: 'image/png' }))
 		const res = await exports.default.fetch(`${ORIGIN}/api/images/v4/uploadsaved`, {
 			method: 'POST',
 			headers: await bearer('42'),
@@ -8171,6 +9591,105 @@ describe('images', () => {
 		expect((await getImageByName(env.DB, locked))!.Accessibility).toBe(0)
 	})
 
+	// www's "Delete images": every image of the account flagged deleted, private and
+	// locked. Nothing here serves one afterwards — not even to its owner — and nobody else's
+	// image is touched.
+	test('an account’s images marked deleted leave every image read, the owner’s included', async () => {
+		const mine = [
+			await createImage(env.DB, { imageName: 'grief/a.jpg', playerId: 7770, roomId: 7771 }),
+			await createImage(env.DB, { imageName: 'grief/b.jpg', playerId: 7770, accessibility: 0 }),
+			await createImage(env.DB, { imageName: 'grief/thumb.jpg', playerId: 7770, type: 4 }),
+		]
+		const theirs = await createImage(env.DB, {
+			imageName: 'grief/bystander.jpg',
+			playerId: 7772,
+			roomId: 7771,
+			taggedPlayerIds: [7770],
+		})
+		await env.IMAGES.put('grief/a.jpg', new Uint8Array([1, 2, 3]))
+
+		const owner = await bearer('7770')
+		const names = async (path: string, headers: Record<string, string> = owner) =>
+			(
+				(await (await exports.default.fetch(`${ORIGIN}${path}`, { headers })).json()) as Array<{
+					ImageName: string
+				}>
+			).map((i) => i.ImageName)
+		const reads = [
+			'/api/images/v4/player/7770?skip=0&take=50',
+			'/api/images/v3/feed/player/7770?skip=0&take=50',
+			'/api/images/v4/room/7771?skip=0&take=50',
+			`/api/images/v5/bulk?ids=${[...mine, theirs].map((i) => i.Id).join(',')}`,
+		]
+		// Before: the owner sees their own two photos (the private one too) wherever a list
+		// is theirs, and the bystander's wherever it is public.
+		expect((await names(reads[0])).sort()).toEqual(['grief/a.jpg', 'grief/b.jpg'])
+
+		expect(await markPlayerImagesDeleted(env.DB, 7770)).toBe(3)
+		// Again marks nothing: they are already deleted.
+		expect(await markPlayerImagesDeleted(env.DB, 7770)).toBe(0)
+
+		// Stored: deleted, private and locked, every one — and the bystander's as it was.
+		for (const image of mine) {
+			const stored = await getImageByName(env.DB, image.ImageName, { includeDeleted: true })
+			expect(stored).toMatchObject({ Deleted: true, Accessibility: 0, AccessibilityLocked: true })
+		}
+		expect(await getImageByName(env.DB, theirs.ImageName)).toMatchObject({
+			Accessibility: 1,
+			AccessibilityLocked: false,
+		})
+		expect(await getImageByName(env.DB, theirs.ImageName)).not.toHaveProperty('Deleted')
+
+		// Every list: none of the account's images, to the owner or anyone; the bystander's
+		// photo is still in the ones it belongs to (the room, the owner's tagged-in feed).
+		expect(await names(reads[0])).toEqual([])
+		expect(await names(reads[1])).toEqual(['grief/bystander.jpg'])
+		expect(await names(reads[2])).toEqual(['grief/bystander.jpg'])
+		expect(await names(reads[3])).toEqual(['grief/bystander.jpg'])
+		expect(await names(reads[0], await bearer('7772'))).toEqual([])
+
+		// The single lookups are a 404, for the owner and for staff alike.
+		for (const headers of [owner, await bearer('7773', ['moderator'])]) {
+			for (const path of ['/api/images/v6?name=grief/a.jpg', `/api/images/v6/${mine[0].Id}`]) {
+				expect((await exports.default.fetch(`${ORIGIN}${path}`, { headers })).status).toBe(404)
+			}
+		}
+
+		// The owner cannot make one public again, or caption it.
+		expect(
+			(
+				await postImageJson('/api/images/v2/modifyaccessibility', owner, {
+					ImageName: 'grief/a.jpg',
+					Accessibility: 1,
+				})
+			).status
+		).toBe(404)
+		expect(
+			(
+				await postImageJson('/api/images/v1/modifydescription', owner, {
+					ImageName: 'grief/a.jpg',
+					Description: 'still here',
+				})
+			).status
+		).toBe(404)
+		expect(
+			(await getImageByName(env.DB, 'grief/a.jpg', { includeDeleted: true }))!.Accessibility
+		).toBe(0)
+
+		// `img`'s check: answered for the deleted names only, from the partial index.
+		expect(await isImageNameDeleted(env.DB, 'grief/a.jpg')).toBe(true)
+		expect(await isImageNameDeleted(env.DB, 'grief/bystander.jpg')).toBe(false)
+		expect(await isImageNameDeleted(env.DB, 'grief/never-uploaded.jpg')).toBe(false)
+
+		// It can still be deleted for real.
+		expect(
+			(await postImageJson('/api/images/v1/deletesaved', owner, { ImageName: 'grief/a.jpg' }))
+				.status
+		).toBe(200)
+		expect(await getImageByName(env.DB, 'grief/a.jpg', { includeDeleted: true })).toBeNull()
+		expect(await env.IMAGES.get('grief/a.jpg')).toBeNull()
+	})
+
 	test('POST /api/images/v1/modifydescription sets the owner’s caption and gates on the owner', async () => {
 		const ImageName = 'sharecamera/2026-09-13/caption-me.jpg'
 		await seedOwnedImage(8103, ImageName)
@@ -8204,6 +9723,15 @@ describe('images', () => {
 		// An empty description clears the caption back to null.
 		expect((await postImageJson(path, owner, { ImageName, Description: '' })).status).toBe(200)
 		expect((await getImageByName(env.DB, ImageName))!.Description).toBeNull()
+
+		// 280 characters is the client's cap: exactly 280 is stored, 281 is refused untouched.
+		const max = 'a'.repeat(280)
+		expect((await postImageJson(path, owner, { ImageName, Description: max })).status).toBe(200)
+		expect((await getImageByName(env.DB, ImageName))!.Description).toBe(max)
+		expect((await postImageJson(path, owner, { ImageName, Description: `${max}b` })).status).toBe(
+			400
+		)
+		expect((await getImageByName(env.DB, ImageName))!.Description).toBe(max)
 	})
 
 	test('POST /api/images/v4/uploadsaved 401s without a bearer token', async () => {
@@ -8226,8 +9754,8 @@ describe('images', () => {
 	})
 
 	test('POST /api/images/v4/uploadsaved rejects an oversized image before storing it', async () => {
-		const previous = env.RECFLARE_MAX_API_UPLOAD_BYTES
-		env.RECFLARE_MAX_API_UPLOAD_BYTES = '3'
+		const previous = env.MAX_API_UPLOAD_BYTES
+		env.MAX_API_UPLOAD_BYTES = '3'
 		try {
 			const objectsBefore = (await env.IMAGES.list()).objects.length
 			const fd = new FormData()
@@ -8241,7 +9769,7 @@ describe('images', () => {
 			expect(await res.json()).toEqual({ error: 'image exceeds the 3-byte upload limit' })
 			expect((await env.IMAGES.list()).objects).toHaveLength(objectsBefore)
 		} finally {
-			env.RECFLARE_MAX_API_UPLOAD_BYTES = previous
+			env.MAX_API_UPLOAD_BYTES = previous
 		}
 	})
 
@@ -8535,10 +10063,10 @@ describe('relationships', () => {
 
 		// 500 sees it as Sent (1); 501 sees the mirror as Received (2).
 		expect(await relationships('500')).toEqual([
-			{ PlayerID: 501, RelationshipType: 1, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 501, RelationshipType: 1, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 		expect(await relationships('501')).toEqual([
-			{ PlayerID: 500, RelationshipType: 2, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 500, RelationshipType: 2, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 
 		// 501 accepts → both are Friends (3).
@@ -8547,20 +10075,20 @@ describe('relationships', () => {
 		).json()) as Rel
 		expect(accepted).toMatchObject({ PlayerID: 500, RelationshipType: 3 })
 		expect(await relationships('500')).toEqual([
-			{ PlayerID: 501, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 501, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 		expect(await relationships('501')).toEqual([
-			{ PlayerID: 500, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 500, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 
 		// 500 removes → both sides drop to None. The row is kept (that's where the
 		// per-side flags live), so v2/get still reports the pair, now as None (0).
 		expect((await mutate('/api/relationships/v2/removefriend', '500', 501)).status).toBe(200)
 		expect(await relationships('500')).toEqual([
-			{ PlayerID: 501, RelationshipType: 0, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 501, RelationshipType: 0, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 		expect(await relationships('501')).toEqual([
-			{ PlayerID: 500, RelationshipType: 0, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 500, RelationshipType: 0, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 	})
 
@@ -8572,7 +10100,7 @@ describe('relationships', () => {
 		await mutate('/api/relationships/v2/removefriend', '760', 761)
 		expect(await ownFlags(760, 761)).toMatchObject({ Ignored: 1 })
 		expect(await relationships('760')).toEqual([
-			{ PlayerID: 761, RelationshipType: 0, Favorited: 0, Ignored: 1, Muted: 0 },
+			{ PlayerID: 761, RelationshipType: 0, Favorited: 0, Ignored: 1, Muted: 0, VoiceVolume: 100 },
 		])
 	})
 
@@ -8580,7 +10108,7 @@ describe('relationships', () => {
 		const res = (await (await mutate('/api/relationships/v2/addfriend', '510', 511)).json()) as Rel
 		expect(res).toMatchObject({ PlayerID: 511, RelationshipType: 3 })
 		expect(await relationships('511')).toEqual([
-			{ PlayerID: 510, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 510, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 	})
 
@@ -8592,7 +10120,7 @@ describe('relationships', () => {
 		).json()) as Rel
 		expect(crossed).toMatchObject({ PlayerID: 520, RelationshipType: 3 })
 		expect(await relationships('520')).toEqual([
-			{ PlayerID: 521, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 521, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 	})
 
@@ -8644,17 +10172,17 @@ describe('relationships', () => {
 		expect(await (await mutate('/api/relationships/v1/favorite', '720', 721)).json()).toEqual(ACK)
 		// 720's own side is favorited; the friendship is intact.
 		expect(await relationships('720')).toEqual([
-			{ PlayerID: 721, RelationshipType: 3, Favorited: 1, Ignored: 0, Muted: 0 },
+			{ PlayerID: 721, RelationshipType: 3, Favorited: 1, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 		// Favoriting is one-sided: 721 does not see themselves as having favorited 720.
 		expect(await relationships('721')).toEqual([
-			{ PlayerID: 720, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 720, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 
 		// Unfavorite clears the flag but keeps the friendship.
 		expect(await (await mutate('/api/relationships/v1/unfavorite', '720', 721)).json()).toEqual(ACK)
 		expect(await relationships('720')).toEqual([
-			{ PlayerID: 721, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0 },
+			{ PlayerID: 721, RelationshipType: 3, Favorited: 0, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
 	})
 
@@ -8664,8 +10192,62 @@ describe('relationships', () => {
 		expect(await ownFlags(730, 731)).toMatchObject({ Favorited: 1 })
 		// The bare None row is reported by v2/get — it carries the flag.
 		expect(await relationships('730')).toEqual([
-			{ PlayerID: 731, RelationshipType: 0, Favorited: 1, Ignored: 0, Muted: 0 },
+			{ PlayerID: 731, RelationshipType: 0, Favorited: 1, Ignored: 0, Muted: 0, VoiceVolume: 100 },
 		])
+	})
+
+	test('updateVoiceVolume sets the caller’s own side and survives friend-graph changes', async () => {
+		const setVolume = async (sub: string, body: unknown) =>
+			exports.default.fetch(`${ORIGIN}/api/relationships/v2/updateVoiceVolume`, {
+				method: 'POST',
+				headers: { ...(await bearer(sub)), 'Content-Type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+		const flags = { Favorited: 0, Ignored: 0, Muted: 0 }
+
+		// No prior relationship → a bare None row; only the caller's side changes.
+		const res = await setVolume('830', { PlayerId: 831, VoiceVolume: 150 })
+		expect(res.status).toBe(200)
+		const expected = { PlayerID: 831, RelationshipType: 0, ...flags, VoiceVolume: 150 }
+		expect(await res.json()).toEqual(expected)
+		expect(await relationships('830')).toEqual([expected])
+		expect(await relationships('831')).toEqual([
+			{ PlayerID: 830, RelationshipType: 0, ...flags, VoiceVolume: 100 },
+		])
+
+		// The other side sets its own, clamped; a request from 831 swaps the row's
+		// requester, and each volume stays with its player.
+		expect(await (await setVolume('831', { PlayerId: 830, VoiceVolume: 255 })).json()).toEqual({
+			PlayerID: 830,
+			RelationshipType: 0,
+			...flags,
+			VoiceVolume: 200,
+		})
+		await mutate('/api/relationships/v2/sendfriendrequest', '831', 830)
+		expect(await relationships('830')).toEqual([{ ...expected, RelationshipType: 2 }])
+		expect(await relationships('831')).toEqual([
+			{ PlayerID: 830, RelationshipType: 1, ...flags, VoiceVolume: 200 },
+		])
+
+		// 0 is a real volume, not a missing one.
+		expect(await (await setVolume('830', { PlayerId: 831, VoiceVolume: 0 })).json()).toMatchObject({
+			VoiceVolume: 0,
+		})
+
+		for (const bad of [
+			{ PlayerId: 830, VoiceVolume: 50 },
+			{ VoiceVolume: 50 },
+			{ PlayerId: 831 },
+			{ PlayerId: 831, VoiceVolume: 'loud' },
+			null,
+		]) {
+			expect((await setVolume('830', bad)).status).toBe(400)
+		}
+		const anon = await exports.default.fetch(`${ORIGIN}/api/relationships/v2/updateVoiceVolume`, {
+			method: 'POST',
+			body: '{}',
+		})
+		expect(anon.status).toBe(401)
 	})
 
 	test('a self-targeted favorite is rejected', async () => {
@@ -8700,12 +10282,26 @@ describe('relationships', () => {
 			{
 				playerId: 770,
 				notificationType: 1,
-				data: { PlayerID: 771, RelationshipType: 1, Favorited: 0, Ignored: 0, Muted: 0 },
+				data: {
+					PlayerID: 771,
+					RelationshipType: 1,
+					Favorited: 0,
+					Ignored: 0,
+					Muted: 0,
+					VoiceVolume: 100,
+				},
 			},
 			{
 				playerId: 771,
 				notificationType: 1,
-				data: { PlayerID: 770, RelationshipType: 2, Favorited: 0, Ignored: 0, Muted: 0 },
+				data: {
+					PlayerID: 770,
+					RelationshipType: 2,
+					Favorited: 0,
+					Ignored: 0,
+					Muted: 0,
+					VoiceVolume: 100,
+				},
 			},
 		])
 		expect(sent[2]?.playerId).toBe(771)
@@ -8975,6 +10571,52 @@ describe('messages', () => {
 		expect(inbox[0]).toMatchObject({ Id: frameId, FromPlayerId: 42, Type: 10, Data: '' })
 	})
 
+	test('POST /api/messages/v2/send strips astral characters and the escapes that spell them', async () => {
+		const clover = '\\U0001F340'
+		const res = await send(
+			{
+				ToPlayerId: '2',
+				Type: '30',
+				Data: `hi ${clover.repeat(8)}\u{1F340}\\uD83C\\uDF40 caf\\u00e9`,
+			},
+			await bearer('9703')
+		)
+		expect(res.status).toBe(200)
+		// The accented-letter escape is not one of them and survives.
+		expect((await pushed())[0]?.data).toMatchObject({ Type: 30, Data: 'hi  caf\\u00e9' })
+		expect((await inboxOf('2'))[0]?.Data).toBe('hi  caf\\u00e9')
+	})
+
+	test('GET /api/messages/v2/get scrubs a message stored before the send did', async () => {
+		await env.DB.prepare(
+			`INSERT INTO notification (from_player_id, to_player_id, type, data, sent_time)
+			 VALUES (42, 2, 30, ?1, ?2)`
+		)
+			.bind('\\U0001F340\\U0001F340 ok', new Date().toISOString())
+			.run()
+		expect((await inboxOf('2'))[0]?.Data).toBe(' ok')
+	})
+
+	test('POST /api/messages/v2/send refuses an eleventh message inside ten seconds', async () => {
+		// Senders of their own: the budget is per sender and the tests here share a database.
+		const auth = await bearer('9701')
+		for (let i = 0; i < 10; i++) {
+			expect((await send({ ToPlayerId: '2', Type: '30', Data: 'hi' }, auth)).status).toBe(200)
+		}
+		const res = await send({ ToPlayerId: '2', Type: '30', Data: 'hi' }, auth)
+		expect(res.status).toBe(429)
+		expect(await res.json()).toEqual({
+			success: false,
+			error: 'You are sending messages too quickly!',
+		})
+		expect(await pushed()).toHaveLength(0)
+		// The bulk form shares the budget; another sender is unaffected.
+		expect((await sendMultiple({ ToPlayerIds: [2], Type: 30, Data: '' }, auth)).status).toBe(429)
+		expect(
+			(await send({ ToPlayerId: '2', Type: '30', Data: 'hi' }, await bearer('9702'))).status
+		).toBe(200)
+	})
+
 	test('POST /api/messages/v2/send defaults Data when omitted', async () => {
 		const res = await send({ ToPlayerId: '2', Type: '11' }, await bearer('42'))
 		expect(res.status).toBe(200)
@@ -9107,10 +10749,12 @@ describe('messages', () => {
 		expect(res.status).toBe(401)
 	})
 
+	// These send as 9630 rather than 42: the send's burst limit is per sender, the tests in
+	// this file share a database, and 42 has spent its ten by here.
 	test('POST /api/messages/v3/delete removes only the caller’s messages', async () => {
-		await send({ ToPlayerId: '9610', Type: '30', Data: 'keep' }, await bearer('42'))
-		await send({ ToPlayerId: '9610', Type: '30', Data: 'drop' }, await bearer('42'))
-		await send({ ToPlayerId: '9611', Type: '30', Data: 'someone else' }, await bearer('42'))
+		await send({ ToPlayerId: '9610', Type: '30', Data: 'keep' }, await bearer('9630'))
+		await send({ ToPlayerId: '9610', Type: '30', Data: 'drop' }, await bearer('9630'))
+		await send({ ToPlayerId: '9611', Type: '30', Data: 'someone else' }, await bearer('9630'))
 
 		const before = await inboxOf('9610')
 		const drop = before.find((m) => m.Data === 'drop')!
@@ -9127,7 +10771,7 @@ describe('messages', () => {
 	})
 
 	test('POST /api/messages/v3/delete takes a bare array, and shrugs off the rest', async () => {
-		await send({ ToPlayerId: '9620', Type: '30', Data: 'bare' }, await bearer('42'))
+		await send({ ToPlayerId: '9620', Type: '30', Data: 'bare' }, await bearer('9630'))
 		const message = (await inboxOf('9620'))[0]
 
 		// The client posts a bare array; the documented `{ MessageIds }` object works too.
@@ -9274,15 +10918,15 @@ describe('player events', () => {
 		exports.default.fetch(`${ORIGIN}${path}`, sub ? { headers: await bearer(sub) } : undefined)
 
 	/**
-	 * The stored RECORD behind an envelope's event — what the v1 reads serve. The envelope
-	 * drops `State`, adds `Tags`/`BroadcastingRoomInstanceId`, and turns a null `ImageName`
-	 * into `""`, so going back the other way undoes exactly those.
+	 * The RECORD behind an envelope's event — what the v1 reads serve. The envelope drops
+	 * `State`, adds `Tags`, and turns a null `ImageName` into `""`, so going back the other
+	 * way undoes exactly those. Both carry the live `BroadcastingRoomInstanceId`.
 	 */
 	const asRecord = (
 		event: PlayerEventEnvelope,
 		imageName: string | null = event.ImageName
 	): PlayerEvent => {
-		const { Tags: _tags, BroadcastingRoomInstanceId: _broadcast, ...rest } = event
+		const { Tags: _tags, ...rest } = event
 		return { ...rest, ImageName: imageName, State: 0 }
 	}
 
@@ -9626,7 +11270,7 @@ describe('player events', () => {
 			clubId: null,
 			name: 'Open Mic',
 			description: 'come hang',
-			imageName: '', // empty string, not the record's null
+			imageName: FALLBACK_EVENT_IMAGE, // no picture, no room picture: the default
 			startTime: `${event.StartTime.slice(0, -1)}.0000000Z`,
 			endTime: `${event.EndTime.slice(0, -1)}.0000000Z`,
 			attendeeCount: 1,
@@ -9655,7 +11299,7 @@ describe('player events', () => {
 			SubRoomId: null,
 			ClubId: null,
 			// The envelope's ImageName is a string: the record's null reads as "" here.
-			ImageName: '',
+			ImageName: FALLBACK_EVENT_IMAGE,
 			AttendeeCount: 1,
 			Accessibility: 1,
 			IsMultiInstance: false,
@@ -9671,7 +11315,8 @@ describe('player events', () => {
 		const res = await get(`/api/playerevents/v1/${upcoming.PlayerEventId}`)
 		expect(res.status).toBe(200)
 		// No envelope here — unlike the writes — and the bare RECORD, which carries `State`
-		// and neither `Tags` nor `BroadcastingRoomInstanceId`.
+		// and not `Tags`. It does carry `BroadcastingRoomInstanceId` (null: nothing is
+		// broadcasting), read live like everywhere else.
 		const body = await res.json()
 		expect(body).toEqual(asRecord(upcoming))
 		expect(Object.hasOwn(body as object, 'Tags')).toBe(false)
@@ -9897,7 +11542,7 @@ describe('player events', () => {
 				ImageName: string
 			}>
 		).find((e) => e.PlayerEventId === imageless.PlayerEventId)!
-		expect(withoutImage.ImageName).toBe('')
+		expect(withoutImage.ImageName).toBe(FALLBACK_EVENT_IMAGE)
 		expect(Object.hasOwn(entry, 'State')).toBe(false)
 
 		// Paged like the other feeds.
@@ -10013,7 +11658,7 @@ describe('player events', () => {
 			Created: PlayerEvent[]
 		}
 		expect(ids(mine.Created)).toEqual(made.slice(5).map((e) => e.PlayerEventId))
-	})
+	}, 60_000)
 
 	test('the browse feed, search and searchlive serve Public events only', async () => {
 		const hidden = await Promise.all(
@@ -10092,8 +11737,8 @@ describe('player events', () => {
 		expect(events[0]).toEqual(asBase(running))
 		expect(Object.keys(events[0]!)).toHaveLength(17)
 		expect(Object.hasOwn(events[0]!, 'State')).toBe(false)
-		// An event created with no banner reads `""` here, never the record's null.
-		expect(events[0]!.ImageName).toBe('')
+		// An event created with no banner is served its room's picture, else the default.
+		expect(events[0]!.ImageName).toBe(FALLBACK_EVENT_IMAGE)
 
 		// A room with nothing scheduled, and a room id nothing knows about, are both empty.
 		expect(await (await get('/api/playerevents/v1/room/999999')).json()).toEqual([])
@@ -10166,7 +11811,7 @@ describe('player events', () => {
 			[upcoming.PlayerEventId, 0],
 		])
 		const first = answered.Responses[0]!
-		expect(first.PlayerEvent).toEqual(asRecord(liveEvent, null))
+		expect(first.PlayerEvent).toEqual(asRecord(liveEvent))
 		expect(Object.keys(first.PlayerEventResponse).sort()).toEqual([
 			'CreatedAt',
 			'PlayerEventId',
@@ -10236,7 +11881,7 @@ describe('player events', () => {
 			Name: 'Profile Open',
 			AttendeeCount: 2,
 			Accessibility: 1,
-			ImageName: '',
+			ImageName: FALLBACK_EVENT_IMAGE,
 			BroadcastingRoomInstanceId: null,
 		})
 		expect(entry.PlayerEvent).not.toHaveProperty('State')
@@ -10335,6 +11980,85 @@ describe('player events', () => {
 		const unknown = await get('/api/playerevents/v1/999999/responses')
 		expect(unknown.status).toBe(200)
 		expect(await unknown.json()).toEqual([])
+	})
+
+	test('POST /api/playerevents/v1/broadcast answers the room server’s broadcast state', async () => {
+		const event = await create({
+			RoomId: 3,
+			Name: 'Broadcast Night',
+			StartTime: at(-HOUR),
+			EndTime: at(HOUR),
+			IsMultiInstance: true,
+		})
+		const id = event.PlayerEventId
+		expect(event.BroadcastingRoomInstanceId).toBeNull()
+		const broadcast = (body: unknown, sub = '42') =>
+			post('/api/playerevents/v1/broadcast', body, sub)
+
+		// Tachyon's report (`match` POST /tachyon/broadcast) is what writes this row; with it
+		// in place a start answers at once, in the v2 write envelope, with the instance set.
+		await env.DB.prepare(
+			`INSERT INTO event_broadcast (event_id, room_instance_id, broadcaster_id, started_at)
+			 VALUES (?1, 1000777, 42, ?2)`
+		)
+			.bind(id, at(0))
+			.run()
+		let res = await broadcast({ PlayerEventId: id, BroadcastRoomInstanceId: 1000777 })
+		expect(res.status).toBe(200)
+		const started = (await res.json()) as PlayerEventResult
+		expect(started.Result).toBe(0)
+		expect(started.TagModifyResult).toEqual({ Result: 0, Tags: [] })
+		expect(started.PlayerEvent.PlayerEventId).toBe(id)
+		expect(started.PlayerEvent.BroadcastingRoomInstanceId).toBe(1000777)
+
+		// Every read carries it while it runs: the record, the feed, the bulk read, the envelope.
+		const record = (await (await get(`/api/playerevents/v1/${id}`)).json()) as PlayerEvent
+		expect(record.BroadcastingRoomInstanceId).toBe(1000777)
+		const feed = (await (await get('/api/playerevents/v1')).json()) as PlayerEvent[]
+		expect(feed.find((e) => e.PlayerEventId === id)?.BroadcastingRoomInstanceId).toBe(1000777)
+		const bulk = (await (await get(`/api/playerevents/v1/bulk?id=${id}`)).json()) as PlayerEvent[]
+		expect(bulk[0]?.BroadcastingRoomInstanceId).toBe(1000777)
+		const v2 = (await (await get(`/api/playerevents/v2/${id}`)).json()) as PlayerEventResult
+		expect(v2.PlayerEvent.BroadcastingRoomInstanceId).toBe(1000777)
+
+		// An edit rewrites the blob, but the broadcast is not on it: neither lost nor stored.
+		await post(`/api/playerevents/v2/${id}`, { Name: 'Broadcast Night (renamed)' })
+		const blob = await env.DB.prepare('SELECT data FROM event WHERE id = ?1')
+			.bind(id)
+			.first<{ data: string }>()
+		expect(Object.hasOwn(JSON.parse(blob!.data) as object, 'BroadcastingRoomInstanceId')).toBe(
+			false
+		)
+		expect(
+			((await (await get(`/api/playerevents/v1/${id}`)).json()) as PlayerEvent)
+				.BroadcastingRoomInstanceId
+		).toBe(1000777)
+
+		// Once the room server reports the stop, a stop answers with no instance.
+		await env.DB.prepare('DELETE FROM event_broadcast WHERE event_id = ?1').bind(id).run()
+		res = await broadcast({ PlayerEventId: id, BroadcastRoomInstanceId: null })
+		expect(
+			((await res.json()) as PlayerEventResult).PlayerEvent.BroadcastingRoomInstanceId
+		).toBeNull()
+		res = await broadcast({ PlayerEventId: id })
+		expect(
+			((await res.json()) as PlayerEventResult).PlayerEvent.BroadcastingRoomInstanceId
+		).toBeNull()
+
+		// Creator only; a bad body, an unknown event and no token are refused.
+		expect((await broadcast({ PlayerEventId: id }, '43')).status).toBe(403)
+		expect((await broadcast({ PlayerEventId: 999999 })).status).toBe(404)
+		expect((await broadcast({})).status).toBe(400)
+		expect((await broadcast({ PlayerEventId: id, BroadcastRoomInstanceId: 'x' })).status).toBe(400)
+		const anonymous = await exports.default.fetch(`${ORIGIN}/api/playerevents/v1/broadcast`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ PlayerEventId: id }),
+		})
+		expect(anonymous.status).toBe(401)
+
+		// A live public event would skew the feed and profile tests that count events.
+		expect((await post(`/api/playerevents/v2/delete/${id}`, undefined)).status).toBe(200)
 	})
 
 	test('POST /api/playerevents/v1/respond rejects a bad body, an unknown event and no token', async () => {
@@ -10619,6 +12343,69 @@ describe('player events', () => {
 		expect(again[0]!.data).toMatchObject({ name: 'Renamed' })
 	})
 
+	test('the multi-instance edit stores the four settings and pushes PlayerEventUpdated', async () => {
+		const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+		const event = await create({ RoomId: 3, Name: 'Multi', StartTime: at(HOUR) })
+		const id = event.PlayerEventId
+		await post('/api/playerevents/v1/respond', { PlayerEventId: id, Type: 0 }, '2')
+
+		const put = async (fields: Record<string, string>, as = '42') =>
+			exports.default.fetch(`${ORIGIN}/api/playerevents/v2/${id}/multiinstance`, {
+				method: 'PUT',
+				headers: { ...(await bearer(as)), 'content-type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams(fields),
+			})
+
+		// The client's own body: .NET booleans, enum NAMES for the permissions, and
+		// `supportsMultiInstanceRoomChat` with the `s` the record's key lacks.
+		await hub.fetch('http://do/all', { method: 'DELETE' })
+		const res = await put({
+			isMultiInstance: 'True',
+			supportsMultiInstanceRoomChat: 'True',
+			defaultBroadcastPermissions: 'RoomOwners',
+			canRequestBroadcastPermissions: 'All',
+		})
+		expect(res.status).toBe(200)
+		const body = (await res.json()) as { Result: number; PlayerEvent: Record<string, unknown> }
+		expect(body.Result).toBe(0)
+		expect(body.PlayerEvent).toMatchObject({
+			PlayerEventId: id,
+			Name: 'Multi',
+			IsMultiInstance: true,
+			SupportMultiInstanceRoomChat: true,
+			DefaultBroadcastPermissions: 256,
+			CanRequestBroadcastPermissions: 2147483647,
+		})
+		const sent = (await (await hub.fetch('http://do/all')).json()) as Array<{
+			playerId: number
+			notificationType: number
+			data: Record<string, unknown>
+		}>
+		expect(sent.map((s) => [s.playerId, s.notificationType])).toEqual([
+			[2, 81], // PlayerEventUpdated
+			[42, 81],
+		])
+		expect(sent[0]!.data).toMatchObject({
+			playerEventId: id,
+			isMultiInstance: true,
+			defaultBroadcastPermissions: 256,
+		})
+
+		// An absent field keeps its stored value.
+		const partial = await put({ isMultiInstance: 'False', defaultBroadcastPermissions: 'None' })
+		expect(((await partial.json()) as typeof body).PlayerEvent).toMatchObject({
+			IsMultiInstance: false,
+			SupportMultiInstanceRoomChat: true,
+			DefaultBroadcastPermissions: 0,
+			CanRequestBroadcastPermissions: 2147483647,
+		})
+
+		// Unreadable values are refused, and only the creator may edit.
+		expect((await put({ defaultBroadcastPermissions: 'Everyone' })).status).toBe(400)
+		expect((await put({ isMultiInstance: 'yes' })).status).toBe(400)
+		expect((await put({ isMultiInstance: 'True' }, '2')).status).toBe(403)
+	})
+
 	test('deleting an event pushes PlayerEventDeleted to everyone who was Going, and only them', async () => {
 		const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
 		const event = await create({ RoomId: 3, Name: 'Doomed', StartTime: at(HOUR) })
@@ -10698,7 +12485,7 @@ describe('player events', () => {
 
 		// And it stuck — read back as the bare record, which the envelope's event is not.
 		expect(await (await get(`/api/playerevents/v1/${event.PlayerEventId}`)).json()).toEqual(
-			asRecord(body.PlayerEvent, null)
+			asRecord(body.PlayerEvent)
 		)
 	})
 
@@ -10711,13 +12498,55 @@ describe('player events', () => {
 		})
 		const updated = ((await res.json()) as PlayerEventResult).PlayerEvent
 		expect(updated.ClubId).toBeNull()
-		// Cleared on the record, which the envelope reports as "" — its ImageName is a string.
-		expect(updated.ImageName).toBe('')
+		// Cleared on the record; with no room picture it is served the default.
+		expect(updated.ImageName).toBe(FALLBACK_EVENT_IMAGE)
 		expect(
 			((await (await get(`/api/playerevents/v1/${event.PlayerEventId}`)).json()) as PlayerEvent)
 				.ImageName
-		).toBeNull()
+		).toBe(FALLBACK_EVENT_IMAGE)
+		// The fallback is served, never stored: the record itself still holds null.
+		const raw = await env.DB.prepare(
+			"SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1"
+		)
+			.bind(event.PlayerEventId)
+			.first<{ img: string | null }>()
+		expect(raw!.img).toBeNull()
 		expect(updated.SubRoomId).toBe(6)
+	})
+
+	test('an event without a picture is served its room picture, which is never stored', async () => {
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(JSON.stringify({ RoomId: 97_501, Name: 'Pictured', ImageName: 'room-pic.png' }))
+			.run()
+		const event = await create({ RoomId: 97_501, Name: 'No Banner' })
+		expect(event.ImageName).toBe('room-pic.png')
+		const read = async () =>
+			((await (await get(`/api/playerevents/v1/${event.PlayerEventId}`)).json()) as PlayerEvent)
+				.ImageName
+		expect(await read()).toBe('room-pic.png')
+		const stored = async () =>
+			(await env.DB.prepare(
+				"SELECT json_extract(data, '$.ImageName') AS img FROM event WHERE id = ?1"
+			)
+				.bind(event.PlayerEventId)
+				.first<{ img: string | null }>())!.img
+		expect(await stored()).toBeNull()
+
+		// An RSVP rewrites the event (its attendee count) and must not save the fallback.
+		await post(
+			'/api/playerevents/v1/respond',
+			{ PlayerEventId: event.PlayerEventId, Type: 0 },
+			'43'
+		)
+		expect(await stored()).toBeNull()
+
+		// A picture of its own wins.
+		await env.DB.prepare(
+			"UPDATE event SET data = json_set(data, '$.ImageName', 'own.png') WHERE id = ?1"
+		)
+			.bind(event.PlayerEventId)
+			.run()
+		expect(await read()).toBe('own.png')
 	})
 
 	test('POST /api/playerevents/v2/delete/:eventId removes the event, its RSVPs and its tags', async () => {
@@ -10986,7 +12815,7 @@ describe('player events', () => {
 		expect((await putJson('/api/playerevents/v2/999999/tags', ['nope'])).status).toBe(404)
 
 		// Nothing moved.
-		expect(await (await get(`/api/playerevents/v1/${id}`)).json()).toEqual(asRecord(event, null))
+		expect(await (await get(`/api/playerevents/v1/${id}`)).json()).toEqual(asRecord(event))
 	}, 20_000)
 })
 
@@ -11049,16 +12878,19 @@ describe('openapi', () => {
 			'GET /api/images/v6/{id}',
 			'GET /api/inventions/v1',
 			'GET /api/inventions/v1/details',
+			'GET /api/inventions/v1/dormskinsfromids',
 			'GET /api/inventions/v1/featured',
 			'GET /api/inventions/v1/featureddormskins',
 			'GET /api/inventions/v1/fromcreators',
 			'GET /api/inventions/v1/fulllineageowner',
 			'GET /api/inventions/v1/personaldetails/{inventionId}',
 			'GET /api/inventions/v1/room',
+			'GET /api/inventions/v1/specialTags',
 			'GET /api/inventions/v1/tagfilters',
 			'GET /api/inventions/v1/toptoday',
 			'GET /api/inventions/v1/update',
 			'GET /api/inventions/v1/version',
+			'GET /api/inventions/v1/versions',
 			'GET /api/inventions/v2/batch',
 			'GET /api/inventions/v2/mine',
 			'GET /api/inventions/v2/search',
@@ -11140,17 +12972,21 @@ describe('openapi', () => {
 			'POST /api/images/v4/uploadsaved',
 			'POST /api/images/v5/cheered/bulk',
 			'POST /api/inventions/v1/cheer',
+			'POST /api/inventions/v1/dormskinsfromids',
 			'POST /api/inventions/v1/report',
 			'POST /api/inventions/v1/settags',
 			'POST /api/inventions/v1/update',
 			'POST /api/inventions/v1/updateprice',
+			'POST /api/inventions/v2/accessibility',
 			'POST /api/inventions/v2/batch',
 			'POST /api/inventions/v2/cheer',
 			'POST /api/inventions/v2/delete',
 			'POST /api/inventions/v2/unpublish',
 			'POST /api/inventions/v2/update',
+			'POST /api/inventions/v2/updateprice',
 			'POST /api/inventions/v4/publish',
 			'POST /api/inventions/v6/save',
+			'POST /api/inventions/v8/addversion',
 			'POST /api/inventions/v9/save',
 			'POST /api/messages/v1/friendOnlineStatus',
 			'POST /api/messages/v1/sendMultiple',
@@ -11158,6 +12994,7 @@ describe('openapi', () => {
 			'POST /api/messages/v3/delete',
 			'POST /api/playerReputation/v1/bulk',
 			'POST /api/playerReputation/v2/bulk',
+			'POST /api/playerevents/v1/broadcast',
 			'POST /api/playerevents/v1/bulk',
 			'POST /api/playerevents/v1/bulkInvite',
 			'POST /api/playerevents/v1/report',
@@ -11178,7 +13015,9 @@ describe('openapi', () => {
 			'POST /api/relationships/v2/addfriend',
 			'POST /api/relationships/v2/removefriend',
 			'POST /api/relationships/v2/sendfriendrequest',
+			'POST /api/relationships/v2/updateVoiceVolume',
 			'POST /api/rooms/v1/verifyRole',
+			'POST /api/rooms/v3/report',
 			'POST /api/sanitize/v1',
 			'POST /api/sanitize/v1/isPure',
 			'POST /api/sanitize/v2/isAllowed/bulk',
@@ -11189,6 +13028,7 @@ describe('openapi', () => {
 			'PUT /api/inventions/v2/metadata',
 			'PUT /api/playerevents/v2/{eventId}/accessibility',
 			'PUT /api/playerevents/v2/{eventId}/description',
+			'PUT /api/playerevents/v2/{eventId}/multiinstance',
 			'PUT /api/playerevents/v2/{eventId}/name',
 			'PUT /api/playerevents/v2/{eventId}/tags',
 			'PUT /api/playerevents/v2/{eventId}/time',
@@ -11284,6 +13124,41 @@ describe('ban evasion', () => {
 		await account(7013, { signupIp: '198.51.100.1', lastLoginIp: '203.0.113.20' })
 
 		expect(await resolveBan(env.DB, 7013)).toMatchObject({ via: 'ip', bannedAccountId: 7012 })
+	})
+
+	// The blob remembers two addresses; the `account_ip` history remembers every one. The
+	// arm reads both on both sides, so an address neither blob carries any more — a network
+	// the banned player used once, and the new account refreshed its token from once — still
+	// links them.
+	test('an IP in either account’s history is matched', async () => {
+		await account(7014, { signupIp: '203.0.113.14', lastLoginIp: '203.0.113.15' })
+		await recordAccountIp(env.DB, 7014, '203.0.113.16')
+		await ban(7014)
+		// Shares nothing with the banned blob; shares the history address, in its own history.
+		await account(7015, { signupIp: '198.51.100.15', lastLoginIp: '198.51.100.16' })
+		await recordAccountIp(env.DB, 7015, '203.0.113.16')
+		// Shares the banned account's history address as its own signup IP.
+		await account(7016, { signupIp: '203.0.113.16' })
+		// Shares the banned BLOB's address, through its own history only.
+		await account(7017, { signupIp: '198.51.100.17' })
+		await recordAccountIp(env.DB, 7017, '203.0.113.15')
+		// Same networks as none of them.
+		await account(7018, { signupIp: '198.51.100.18' })
+		await recordAccountIp(env.DB, 7018, '198.51.100.19')
+
+		for (const id of [7015, 7016, 7017]) {
+			expect(await resolveBan(env.DB, id), String(id)).toMatchObject({
+				via: 'ip',
+				bannedAccountId: 7014,
+			})
+		}
+		expect(await resolveBan(env.DB, 7018)).toBeNull()
+		// The preview reads the same sources, naming the address each match was made on.
+		expect(await linkedAccounts(env.DB, 7014)).toEqual([
+			{ accountId: 7015, username: 'Evader7015', via: 'ip', value: '203.0.113.16' },
+			{ accountId: 7016, username: 'Evader7016', via: 'ip', value: '203.0.113.16' },
+			{ accountId: 7017, username: 'Evader7017', via: 'ip', value: '203.0.113.15' },
+		])
 	})
 
 	test('an account sharing a platform identity with a banned account is matched', async () => {

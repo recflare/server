@@ -180,11 +180,9 @@ export async function createRoomInstance(
 	db: D1Database,
 	input: NewRoomInstance
 ): Promise<RoomInstanceDto> {
-	const idRow = await db
-		.prepare(`SELECT COALESCE(MAX(id), ${ID_BASE}) + 1 AS next FROM room_instance`)
-		.first<{ next: number }>()
 	const stored: StoredRoomInstance = {
-		roomInstanceId: idRow?.next ?? ID_BASE + 1,
+		// Assigned by the INSERT below; a placeholder until it answers.
+		roomInstanceId: 0,
 		ownerAccountId: input.ownerAccountId,
 		roomId: input.roomId,
 		subRoomId: input.subRoomId ?? 0,
@@ -208,10 +206,22 @@ export async function createRoomInstance(
 		gameVersion: gameBuild(input.gameVersion) ?? '',
 		createdAt: new Date().toISOString(),
 	}
-	await db
-		.prepare('INSERT INTO room_instance (data) VALUES (?1)')
+	// The id is allocated INSIDE the insert, as one statement. Reading `MAX(id) + 1` first
+	// and inserting second let two matchmakes that overlapped read the same number, and the
+	// slower one failed the unique index (`UNIQUE constraint failed: room_instance.id`) —
+	// a 500 on a matchmake. D1 runs one statement at a time, so allocate-and-insert in a
+	// single statement cannot interleave.
+	const row = await db
+		.prepare(
+			`INSERT INTO room_instance (data)
+			 SELECT json_set(?1, '$.roomInstanceId',
+			   (SELECT COALESCE(MAX(id), ${ID_BASE}) + 1 FROM room_instance))
+			 RETURNING json_extract(data, '$.roomInstanceId') AS id`
+		)
 		.bind(JSON.stringify(stored))
-		.run()
+		.first<{ id: number }>()
+	if (!row) throw new Error('room_instance insert returned no id')
+	stored.roomInstanceId = row.id
 	return toDto(stored)
 }
 
@@ -496,11 +506,67 @@ export async function deleteRoomInstancesByRoom(db: D1Database, roomId: number):
 }
 
 /**
- * The oldest joinable public instance of a room (not private, not full, joins
+ * Take every instance of a room out of matchmaking, ahead of deleting it — set to `Ignore`,
+ * which both instance searches skip — and return their ids. The instance clear does this
+ * BEFORE re-matchmaking the players out of them: deleted first, their ids could be handed
+ * straight back out ({@link createRoomInstance} allocates `MAX(id) + 1`), and a player
+ * "moved" to an instance with the id they were already in looks to the client like no move.
+ */
+export async function retireRoomInstances(db: D1Database, roomId: number): Promise<number[]> {
+	const { results } = await db
+		.prepare(
+			`UPDATE room_instance SET data = json_set(data, '$.matchmakingPolicy', ?2)
+			 WHERE room_id = ?1
+			 RETURNING json_extract(data, '$.roomInstanceId') AS id`
+		)
+		.bind(roomId, MatchmakingPolicy.Ignore)
+		.all<{ id: number }>()
+	return results.map((r) => r.id)
+}
+
+/** Delete the named instances; returns the ids actually deleted. */
+export async function deleteRoomInstances(db: D1Database, ids: number[]): Promise<number[]> {
+	if (ids.length === 0) return []
+	const { results } = await db
+		.prepare(
+			`DELETE FROM room_instance WHERE id IN (SELECT value FROM json_each(?1))
+			 RETURNING json_extract(data, '$.roomInstanceId') AS id`
+		)
+		.bind(JSON.stringify(ids))
+		.all<{ id: number }>()
+	return results.map((r) => r.id)
+}
+
+/**
+ * The SQL filter that keeps an instance only when it has `seats` free slots — its
+ * `max_capacity` less the players LIVE in it (unexpired presence, `nowParam` naming the
+ * bind holding now) — or nothing at all for a single seat, which `is_full` already
+ * answers. This is how a party matchmake (`ShouldKeepPlayerWithParty`) that found no
+ * party member to join is put where the whole party fits, rather than where only the
+ * first of them does.
+ */
+function seatsFilter(binds: Array<number | string>, seats: number, nowParam: string): string {
+	if (seats <= 1) return ''
+	binds.push(seats)
+	return `AND COALESCE(max_capacity, 0) - (
+	   SELECT COUNT(*) FROM presence
+	    WHERE presence.room_instance_id = room_instance.id AND presence.expires_at > ${nowParam}
+	 ) >= ?${binds.length}`
+}
+
+/**
+ * The most popular joinable public instance of a room (not private, not full, joins
  * enabled, not already in progress unless `joinInProgress`, not set to `Ignore`) that is running `gameVersion`,
  * or null when there's none to join. Used by matchmaking to reuse an existing instance
  * before creating a new one. An instance set to `Avoid` is a candidate, but ranks behind
- * every `Default` one however old it is (see {@link MatchmakingPolicy}).
+ * every `Default` one however busy it is (see {@link MatchmakingPolicy}).
+ *
+ * Within a policy (and the not-started-before-in-progress tier below), the instance with
+ * the most LIVE players — unexpired `presence` rows — wins, and the oldest breaks a tie.
+ * Players are gathered where the people are rather than spread across whichever instance
+ * happens to be oldest; `is_full` caps it, so the busiest fills and the next busiest takes
+ * the overflow. A player who wants a quieter one changes instance, which re-matchmakes
+ * with their current instance excluded and so lands them in the next one down.
  *
  * The build is part of the search, not a detail of it — which is why it's a required
  * argument rather than an optional filter a caller can forget. Two builds in one Photon
@@ -543,10 +609,13 @@ export async function getJoinableInstance(
 	subRoomId?: number,
 	excludeInstanceId?: number,
 	eventId = 0,
-	joinInProgress = false
+	joinInProgress = false,
+	/** Free slots the instance must have: the size of a party matchmaking together. */
+	seats = 1,
+	now = Math.floor(Date.now() / 1000)
 ): Promise<RoomInstanceDto | null> {
-	const binds: Array<number | string> = [roomId, gameBuild(gameVersion) ?? '', eventId]
-	const filters: string[] = []
+	const binds: Array<number | string> = [roomId, gameBuild(gameVersion) ?? '', eventId, now]
+	const filters: string[] = [seatsFilter(binds, seats, '?4')]
 	if (subRoomId !== undefined) {
 		binds.push(subRoomId)
 		filters.push(`AND sub_room_id = ?${binds.length}`)
@@ -562,7 +631,134 @@ export async function getJoinableInstance(
 			   AND is_private = 0 AND is_full = 0 AND join_disabled = 0
 			   ${joinInProgress ? '' : 'AND is_in_progress = 0'}
 			   AND matchmaking_policy != ${MatchmakingPolicy.Ignore} ${filters.join(' ')}
-			 ORDER BY matchmaking_policy, is_in_progress, id LIMIT 1`
+			 ORDER BY matchmaking_policy, is_in_progress, (
+			   SELECT COUNT(*) FROM presence
+			    WHERE presence.room_instance_id = room_instance.id AND presence.expires_at > ?4
+			 ) DESC, id
+			 LIMIT 1`
+		)
+		.bind(...binds)
+		.first<{ data: string }>()
+	return row ? toDto(parse(row.data)) : null
+}
+
+/**
+ * The busiest joinable public instance across SEVERAL of a room's subrooms, or null when
+ * none of them has one. {@link getJoinableInstance} answers for one subroom; this is for
+ * a room whose subrooms are interchangeable lobbies of the same game (`^Paintball`'s and
+ * `^LaserTag`'s arenas), where a matchmake that names no subroom should land wherever
+ * the players already are rather than always in the first arena.
+ *
+ * Every rule of {@link getJoinableInstance} applies — same build, a room matchmake's
+ * sessions only (no event's), public, not full, joins enabled, `Ignore` excluded, `Avoid`
+ * ranked behind every `Default`, `excludeInstanceId` skipped — with join-in-progress
+ * decided per subroom, since each arena says for itself whether it supports it. Within a
+ * policy, LIVE player count decides first, then a not-started instance beats a running
+ * one, then the oldest.
+ */
+export async function getMostFilledJoinableInstance(
+	db: D1Database,
+	roomId: number,
+	gameVersion: string,
+	subRooms: ReadonlyArray<{ subRoomId: number; joinInProgress: boolean }>,
+	excludeInstanceId?: number,
+	/** Free slots the instance must have, as {@link getJoinableInstance}. */
+	seats = 1,
+	now = Math.floor(Date.now() / 1000)
+): Promise<RoomInstanceDto | null> {
+	if (subRooms.length === 0) return null
+	const binds: Array<number | string> = [roomId, gameBuild(gameVersion) ?? '', now]
+	const placeholders = (ids: number[]) =>
+		ids
+			.map((id) => {
+				binds.push(id)
+				return `?${binds.length}`
+			})
+			.join(', ')
+	const subRoomIn = placeholders(subRooms.map((s) => s.subRoomId))
+	const jipIds = subRooms.filter((s) => s.joinInProgress).map((s) => s.subRoomId)
+	const inProgress =
+		jipIds.length === 0
+			? 'AND is_in_progress = 0'
+			: `AND (is_in_progress = 0 OR sub_room_id IN (${placeholders(jipIds)}))`
+	let exclude = seatsFilter(binds, seats, '?3')
+	if (excludeInstanceId !== undefined) {
+		binds.push(excludeInstanceId)
+		exclude += ` AND id != ?${binds.length}`
+	}
+	const row = await db
+		.prepare(
+			`SELECT data FROM room_instance
+			 WHERE room_id = ?1 AND game_version = ?2 AND COALESCE(event_id, 0) = 0
+			   AND is_private = 0 AND is_full = 0 AND join_disabled = 0
+			   AND sub_room_id IN (${subRoomIn}) ${inProgress}
+			   AND matchmaking_policy != ${MatchmakingPolicy.Ignore} ${exclude}
+			 ORDER BY matchmaking_policy, (
+			   SELECT COUNT(*) FROM presence
+			    WHERE presence.room_instance_id = room_instance.id AND presence.expires_at > ?3
+			 ) DESC, is_in_progress, id
+			 LIMIT 1`
+		)
+		.bind(...binds)
+		.first<{ data: string }>()
+	return row ? toDto(parse(row.data)) : null
+}
+
+/**
+ * The instance of a room that the most of `memberIds` are standing in right now (live
+ * presence), or null when none of them is in one. Matchmaking's `ShouldKeepPlayerWithParty`
+ * path: a player whose party is already in the room joins them rather than whatever
+ * instance the ordinary search would pick.
+ *
+ * Deliberately looser than {@link getJoinableInstance}: the party member's instance is
+ * joined even when it is PRIVATE, already in progress, or set to `Avoid`/`Ignore` — those
+ * keep strangers out, and a party member is not one. What still refuses it is what makes
+ * it physically unjoinable or wrong to share: a FULL instance, one with joins disabled,
+ * another client build, another event's session (`eventId`, 0 for the room's own). A
+ * `subRoomId` keeps it to that subroom; omitted, any of the room's subrooms will do.
+ * `excludeInstanceId` is the caller's own instance, which a matchmake never hands back.
+ * Ties go to the busier instance, then the oldest.
+ */
+export async function getPartyMemberInstance(
+	db: D1Database,
+	roomId: number,
+	gameVersion: string,
+	memberIds: readonly number[],
+	eventId = 0,
+	subRoomId?: number,
+	excludeInstanceId?: number,
+	now = Math.floor(Date.now() / 1000)
+): Promise<RoomInstanceDto | null> {
+	if (memberIds.length === 0) return null
+	const binds: Array<number | string> = [roomId, gameBuild(gameVersion) ?? '', now, eventId]
+	const members = memberIds
+		.map((id) => {
+			binds.push(id)
+			return `?${binds.length}`
+		})
+		.join(', ')
+	const filters: string[] = []
+	if (subRoomId !== undefined) {
+		binds.push(subRoomId)
+		filters.push(`AND ri.sub_room_id = ?${binds.length}`)
+	}
+	if (excludeInstanceId !== undefined) {
+		binds.push(excludeInstanceId)
+		filters.push(`AND ri.id != ?${binds.length}`)
+	}
+	const row = await db
+		.prepare(
+			`SELECT ri.data FROM room_instance ri
+			   JOIN presence p ON p.room_instance_id = ri.id AND p.expires_at > ?3
+			  WHERE ri.room_id = ?1 AND ri.game_version = ?2 AND COALESCE(ri.event_id, 0) = ?4
+			    AND ri.is_full = 0 AND ri.join_disabled = 0
+			    AND p.account_id IN (${members}) ${filters.join(' ')}
+			  GROUP BY ri.id
+			  ORDER BY COUNT(*) DESC, (
+			    SELECT COUNT(*) FROM presence
+			     WHERE presence.room_instance_id = ri.id AND presence.expires_at > ?3
+			  ) DESC, ri.id
+			  LIMIT 1`
 		)
 		.bind(...binds)
 		.first<{ data: string }>()
@@ -598,18 +794,30 @@ export async function getSharedPrivateInstance(
 	gameVersion: string,
 	subRoomId: number,
 	excludeInstanceId?: number,
+	eventId = 0,
+	/** Free slots the instance must have, as {@link getJoinableInstance}. */
+	seats = 1,
 	now = Math.floor(Date.now() / 1000)
 ): Promise<RoomInstanceDto | null> {
-	const binds: Array<number | string> = [roomId, gameBuild(gameVersion) ?? '', subRoomId, now]
-	let exclude = ''
+	// An event's session and the room's own private session are never the same instance:
+	// joining the room must not land in its event, nor an event in the plain session.
+	const binds: Array<number | string> = [
+		roomId,
+		gameBuild(gameVersion) ?? '',
+		subRoomId,
+		now,
+		eventId,
+	]
+	let exclude = seatsFilter(binds, seats, '?4')
 	if (excludeInstanceId !== undefined) {
 		binds.push(excludeInstanceId)
-		exclude = `AND id != ?${binds.length}`
+		exclude += ` AND id != ?${binds.length}`
 	}
 	const row = await db
 		.prepare(
 			`SELECT data FROM room_instance
 			 WHERE room_id = ?1 AND game_version = ?2 AND sub_room_id = ?3
+			   AND COALESCE(event_id, 0) = ?5
 			   AND is_private = 1 AND is_full = 0
 			   AND matchmaking_policy != ${MatchmakingPolicy.Ignore} ${exclude}
 			 ORDER BY (

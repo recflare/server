@@ -21,7 +21,7 @@
     "sectionSubType": "Rooms_MostPopular",
     "source": "Hot",
     "sourceMetadata": null,
-    "displayMetadata": "{\"DisplayTitle\":\"Trending\",\"supportsDedupe\":\"true\",\"numRows\":\"1\"}"
+    "displayMetadata": "{\"DisplayTitle\":\"Popular\",\"supportsDedupe\":\"true\",\"numRows\":\"1\"}"
   },
   {
     "id": "Rooms_FeaturedThisWeek",
@@ -45,7 +45,7 @@
     "sectionSubType": "Rooms_RRO",
     "source": "Hot",
     "sourceMetadata": "rro",
-    "displayMetadata": "{\"DisplayTitle\":\"Rec Room Originals\",\"supportsDedupe\":\"false\",\"numRows\":\"1\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
+    "displayMetadata": "{\"DisplayTitle\":\"Originals\",\"supportsDedupe\":\"false\",\"numRows\":\"1\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
   },
   {
     "id": "Rooms_WeLove",
@@ -53,7 +53,7 @@
     "sectionSubType": "Rooms_WeLove",
     "source": "CarouselEndpoint",
     "sourceMetadata": "inkshowcase",
-    "displayMetadata": "{\"DisplayTitle\":\"Rooms We Love\",\"supportsDedupe\":\"false\",\"numRows\":\"1\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
+    "displayMetadata": "{\"DisplayTitle\":\"Ink Showcase\",\"supportsDedupe\":\"false\",\"numRows\":\"1\",\"sizePerPlatform\":\"\",\"backgroundColor\":\"\",\"horizontalScrollEnabled\":\"false\"}"
   },
   {
     "id": "Rooms_ContinuePlaying_PlayHighlight",

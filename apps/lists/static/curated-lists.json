@@ -38,6 +38,28 @@
 		"CreatedAt": "2025-04-23T18:25:31.5308539Z"
 	},
 	{
+		"ListId": "4000000000000000002",
+		"CreatorAccountId": 1,
+		"Name": "Discovery.PageSource.PlayShowcase",
+		"Description": null,
+		"ImageName": "DefaultRoomImage.jpg",
+		"Type": 7,
+		"ItemIds": ["Rooms_SupporterShowcase_PlayShowcase", "Rooms_InkShowcase_PlayShowcase"],
+		"Accessibility": 1,
+		"CreatedAt": "2026-12-01T00:00:00Z"
+	},
+	{
+		"ListId": "4000000000000000001",
+		"CreatorAccountId": 1,
+		"Name": "Discovery.PageSource.PlayOriginals",
+		"Description": null,
+		"ImageName": "DefaultRoomImage.jpg",
+		"Type": 7,
+		"ItemIds": ["Rooms_RRO_PlayOriginals"],
+		"Accessibility": 1,
+		"CreatedAt": "2026-12-01T00:00:00Z"
+	},
+	{
 		"ListId": "8578579969342570774",
 		"CreatorAccountId": 1,
 		"Name": "RoomCategories.MoodPlaylists.AlgoEndpoint.FeelingLucky",

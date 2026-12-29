@@ -1,0 +1,18 @@
+[
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_Hairstyles_StoreStyling",
+		"sectionType": 4,
+		"sectionSubType": "Items_Hairstyles",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "hairitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Hairstyles\",\"numRows\":1,\"itemCount\":12,\"minItemsToShowSection\":1,\"horizontalScrollEnabled\":true}"
+	},
+	{
+		"id": "StoreItemCarousel_UnifiedAlgorithmicList_FacialHair_StoreStyling",
+		"sectionType": 4,
+		"sectionSubType": "Items_FacialHair",
+		"source": "UnifiedAlgorithmicList",
+		"sourceMetadata": "facialhairitems",
+		"displayMetadata": "{\"DisplayTitle\":\"Facial Hair\",\"numRows\":1,\"itemCount\":12,\"minItemsToShowSection\":1,\"horizontalScrollEnabled\":true}"
+	}
+]

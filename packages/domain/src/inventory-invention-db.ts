@@ -14,8 +14,9 @@
  * way `CheerCount` is re-derived from `invention_interaction` on every cheer.
  *
  * The `econ` worker owns the schema/migration (apps/econ/migrations/
- * 0008_inventory_invention.sql) and is the only writer; `api` only reads, to fold bought
- * inventions into `GET /api/inventions/v2/mine`. Both import these helpers so the table
+ * 0008_inventory_invention.sql) and writes the grants; `api` reads them, to fold bought
+ * inventions into `GET /api/inventions/v2/mine`, and removes one when its owner deletes the
+ * invention from their inventory (`v2/delete`). Both import these helpers so the table
  * name and row shape live in one place — the same split as gifts-db.ts.
  */
 
@@ -30,6 +31,9 @@ export const INVENTORY_INVENTION_SCHEMA_DDL: string[] = [
 	// Backs the per-invention count `grantInvention` re-derives (migrations/0026).
 	`CREATE INDEX IF NOT EXISTS idx_inventory_invention_invention
 		ON inventory_invention (invention_id)`,
+	// Backs the "top today" window (migrations/0033) — see getInventionAcquisitionCounts.
+	`CREATE INDEX IF NOT EXISTS idx_inventory_invention_acquired
+		ON inventory_invention (acquired_at, invention_id)`,
 ]
 
 /**
@@ -54,7 +58,30 @@ export async function grantInvention(
 		)
 		.bind(accountId, inventionId, new Date().toISOString())
 		.run()
+	return syncInventionDownloads(db, inventionId)
+}
 
+/**
+ * Take a bought invention out of one player's inventory, leaving the invention itself and
+ * everyone else's ownership alone. Returns whether they had it. Resyncs `NumDownloads`,
+ * as a grant does. Getting it back means buying it again.
+ */
+export async function removeOwnedInvention(
+	db: D1Database,
+	accountId: number,
+	inventionId: number
+): Promise<boolean> {
+	const { meta } = await db
+		.prepare('DELETE FROM inventory_invention WHERE account_id = ?1 AND invention_id = ?2')
+		.bind(accountId, inventionId)
+		.run()
+	if (meta.changes === 0) return false
+	await syncInventionDownloads(db, inventionId)
+	return true
+}
+
+/** Re-derive an invention's `NumDownloads` from the rows here, and return it. */
+async function syncInventionDownloads(db: D1Database, inventionId: number): Promise<number> {
 	const row = await db
 		.prepare('SELECT COUNT(*) AS n FROM inventory_invention WHERE invention_id = ?1')
 		.bind(inventionId)
@@ -101,6 +128,12 @@ export async function ownsInvention(
  * table's primary key), so a popular invention can't be inflated by one buyer. Creators
  * are absent by design — they own theirs through `CreatorPlayerId` and never buy it —
  * which is what makes this a measure of what other people picked up.
+ *
+ * `INDEXED BY idx_inventory_invention_acquired` is load-bearing. That index answers the
+ * window as a range seek and carries `invention_id`, so the day's rows are read from it
+ * alone. Left to itself the planner walks `idx_inventory_invention_invention` instead, to
+ * skip sorting for the GROUP BY, which reads EVERY acquisition ever made to keep a day's
+ * worth: ~100k rows for ~1.7k on production, 30 ms to 0.65 ms in a local benchmark.
  */
 export async function getInventionAcquisitionCounts(
 	db: D1Database,
@@ -108,7 +141,8 @@ export async function getInventionAcquisitionCounts(
 ): Promise<Array<{ inventionId: number; count: number }>> {
 	const { results } = await db
 		.prepare(
-			`SELECT invention_id, COUNT(*) AS count FROM inventory_invention
+			`SELECT invention_id, COUNT(*) AS count
+			 FROM inventory_invention INDEXED BY idx_inventory_invention_acquired
 			 WHERE acquired_at >= ?1
 			 GROUP BY invention_id
 			 ORDER BY count DESC, invention_id DESC`

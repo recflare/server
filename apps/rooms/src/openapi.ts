@@ -86,6 +86,27 @@ export const subRoomIdParam = idParam('subRoomId', 'Subroom id (globally unique,
 /** The `:saveId` path parameter — a `subroom_save` id (globally unique, not per-subroom). */
 export const saveIdParam = idParam('saveId', 'The save’s id, as `…/saves` lists it')
 
+/** The `:unityAssetId` path parameter, a GUID. */
+export const unityAssetIdParam: OpenAPIV3_1.ParameterObject = {
+	name: 'unityAssetId',
+	in: 'path',
+	required: true,
+	description: 'The unity asset GUID (matched case-insensitively)',
+	schema: { type: 'string', format: 'uuid' },
+}
+
+/** The `:target` path parameter of the single baked-bundle lookup. */
+export const unityAssetTargetParam = idParam(
+	'target',
+	'The build target wanted: 0 Windows, 2 Android/Quest'
+)
+
+/** The `:version` path parameter of the single baked-bundle lookup. */
+export const unityAssetVersionParam = idParam(
+	'version',
+	'The asset version wanted — preferred when an asset has several builds'
+)
+
 /** The `:playerId` path parameter (an account id). */
 export const playerIdParam = idParam('playerId', 'The account whose list to read')
 
@@ -185,6 +206,7 @@ export const SubRoomDataSaveResponseDto = z.object({
 	subRoomDataSaveId: z.int(),
 	subRoomId: z.int(),
 	unityAssetId: z.string().nullable().describe('Null unless the save carried one'),
+	referencedUnityAssetIds: z.array(z.string()),
 	unityAsset: z
 		.string()
 		.nullable()
@@ -215,7 +237,7 @@ export const SubRoomDataSaveResponseDto = z.object({
  * subroom whose `CurrentSave` is missing loads no saved content at all.
  *
  * `UnitySubAssets` is empty for a maker-pen save. A Rec Room Studio build fills it
- * with one main bundle per platform. Referenced assets stay empty. The arrays are
+ * with one main bundle per platform. Spawned Studio inventions populate referenced assets. The arrays are
  * always emitted because the client's parser expects them present.
  */
 export const UnitySubAssetDto = z.object({
@@ -230,11 +252,13 @@ export const SubRoomDataSaveDto = z.object({
 	UnitySubAssets: z
 		.array(UnitySubAssetDto)
 		.describe('Subasset dependencies, excluding the main bundle; empty when none'),
-	ReferencedUnityAssets: z.array(z.unknown()).describe('Always empty'),
+	ReferencedUnityAssets: z
+		.array(z.unknown())
+		.describe('Baked bundles for referenced Studio assets'),
 	SubRoomDataSaveId: z.int().describe('Numbered from 1, incremented on every save'),
 	SubRoomId: z.int().describe('The owning subroom — re-pointed when a subroom is cloned'),
 	DataBlob: z.string().nullable().describe('Scene-data key; null uses the built-in empty template'),
-	ReferencedUnityAssetIds: z.array(z.string()).describe('Always empty'),
+	ReferencedUnityAssetIds: z.array(z.string()).describe('Studio asset ids used by this save'),
 	PersistenceVersion: z.int(),
 	OMVersion: z.int(),
 	UgcSubVersion: z.int(),
@@ -335,7 +359,7 @@ export const RoomDto = z.object({
 	DataBlobHash: z.string().nullable().optional().describe('`RoomData.Hash` from that save'),
 	BoostCount: z
 		.int()
-		.describe('Boosts on the room. Nothing grants boosts here, so always 0 — but present'),
+		.describe('The room’s active boost units (Room Boosts spent on it in the last 30 days)'),
 	CurrentSnapshotId: z
 		.int()
 		.nullable()
@@ -350,10 +374,15 @@ export const RoomDto = z.object({
 	MaxPlayerCalculationMode: z
 		.int()
 		.describe(
-			'0 AllSubrooms, 1 OnlyEntrySubrooms — set by `PUT …/max_player_calculation_mode`. A ' +
-				'stored setting; `MaxPlayers` is not derived from it here'
+			'0 AllSubrooms, 1 OnlyEntrySubrooms — set by `PUT …/max_player_calculation_mode`. ' +
+				'Decides how `MaxPlayers` is derived'
 		),
-	MaxPlayers: z.int(),
+	MaxPlayers: z
+		.int()
+		.describe(
+			'Derived on every read: the smallest subroom cap of all subrooms (mode 0) or of the ' +
+				'public entry subrooms (mode 1, all when none is public)'
+		),
 	CloningAllowed: z.boolean().describe('False blocks `POST /rooms/{roomId}/clone`'),
 	DisableMicAutoMute: z.boolean(),
 	DisableRoomComments: z.boolean(),
@@ -380,6 +409,16 @@ export const RoomDto = z.object({
 		.string()
 		.optional()
 		.describe('Legacy: room saves used to write this here; it now lives on the SUBROOM'),
+	PublishStateAvailability: z
+		.object({
+			CanSaveAsBeta: z.boolean(),
+			CanSaveAsUpdate: z.boolean(),
+			AvailableUpdateTokenCount: z.int(),
+			NextAvailableUpdateDateTimeUtc: z.string().describe('ISO-8601 UTC; fixed, in the past'),
+		})
+		.describe(
+			'Fixed on every served room: republishing is always available, 99 tokens, next update already due'
+		),
 })
 
 /** A paged room list (`PagedResultsDTO<RoomDTO>`) — search, hot, similar. */
@@ -451,10 +490,23 @@ export const DormRoomRequest = z.object({
 	roomId: z.string().describe('A dorm (`IsDorm`) the caller created or co-owns, as an integer'),
 })
 
-/** `GET /rooms/{roomId}/boosts/{playerId}/count` — a bare integer, no envelope. */
+/** `GET /rooms/{roomId}/boosts/count` and `…/boosts/{playerId}/count` — a bare integer, no envelope. */
 export const RoomBoostCount = z
 	.int()
-	.describe('Boosts the player has put on the room. Nothing grants boosts here, so always 0')
+	.describe('Active boost units (Room Boosts spent in the last 30 days); 0 for none or unknown')
+
+/**
+ * `POST /rooms/{roomId}/boosts/counts` — each asked account id (a decimal string key) to its
+ * active boost units in the room, 0 included. A bare object, no envelope.
+ */
+export const RoomBoostCounts = z
+	.record(z.string(), z.int())
+	.describe('Account id → that player’s active boost units in the room')
+
+/** `POST /rooms/{roomId}/boosts/counts` form body — `id` repeated once per account. */
+export const RoomBoostCountsRequest = z.object({
+	id: z.array(z.string()).describe('Account ids, the key repeated once per account'),
+})
 
 /**
  * A room lookup result: the room, or `{}` when nothing matched. The by-id/by-name
@@ -825,7 +877,10 @@ export const BulkRoomsRequest = z.object({
  * the fields actually posted are changed, and the names are matched case-insensitively.
  */
 export const RestrictionsRequest = z.object({
-	ageRating: z.string().optional().describe('0 unset, 1 all ages, 2 ages 13 and up'),
+	ageRating: z
+		.string()
+		.optional()
+		.describe('None/0 unset, AllAges/1 all ages, Age13Plus/2 ages 13 and up'),
 	supportsScreens: z.string().optional().describe('`True` / `False`'),
 	supportsWalkVR: z.string().optional().describe('`True` / `False`'),
 	supportsTeleportVR: z.string().optional().describe('`True` / `False`'),
@@ -845,6 +900,14 @@ export const LoadScreenRequest = z.object({
 /** `PUT /rooms/{roomId}/accessibility`. */
 export const AccessibilityRequest = z.object({
 	accessibility: z.string().describe('0 = Private, 1 = Public, 2 = Unlisted'),
+})
+
+/**
+ * `PUT /rooms/{roomId}/anticheat` — the room's anticheat switch. recflare's own, called
+ * from the website's room page; stored as `hasAnticheat` on the room.
+ */
+export const AnticheatRequest = z.object({
+	enabled: z.string().describe('`true` switches the room’s anticheat on; `false` switches it off'),
 })
 
 /**
@@ -983,6 +1046,7 @@ export const SaveSubRoomDataRequest = z.object({
 	UgcSubVersion: z.int().optional().describe('UGC format revision; retained when omitted'),
 	InventionUsage: z.string().optional().describe('Recorded on the subroom'),
 	UnityAssetId: z.string().nullable().optional().describe('Recorded on the save when set'),
+	ReferencedUnityAssetIds: z.array(z.string()).optional(),
 	AutoPublish: z
 		.boolean()
 		.optional()
@@ -1047,7 +1111,9 @@ export const SubRoomDataSaveDetailDto = z.object({
 			})
 		)
 		.describe('Main Studio bundles for this save; empty for a maker-pen save'),
-	ReferencedUnityAssets: z.array(z.unknown()).describe('Always empty'),
+	ReferencedUnityAssets: z
+		.array(z.unknown())
+		.describe('Referenced Studio bundles for the requested target'),
 	UnityAsset: z
 		.string()
 		.nullable()
@@ -1209,13 +1275,17 @@ export const RoomExperiencePlayerEnvelope = z.object({
 	error_id: z.string().nullable().describe('Null. Lowercase, unlike its siblings'),
 })
 
+export const VisitedRoomCount = z
+	.int()
+	.describe('How many distinct rooms the caller has visited — a bare number, not an envelope')
+
 /**
- * `GET /showcase/{playerId}` — the rooms a player showcases on their profile. Stubbed
- * empty; nothing stores a showcase, so the element shape is unknown until something does.
+ * `GET /showcase/{playerId}` — the rooms a player showcases on their profile: a bare array
+ * of room ids, in the player's order, at most five.
  */
 export const ShowcasedRooms = z
-	.array(z.unknown())
-	.describe('Always empty — no room showcase is stored')
+	.array(z.int())
+	.describe('The showcased rooms’ ids, in the order the player picked them')
 
 /**
  * `GET /rooms/curated_playlists` — the curated room playlists the discovery pages'

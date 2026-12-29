@@ -188,10 +188,22 @@ export const UNLISTED_SKIN_ID_BASE = 1_000_000
 export const UNLISTED_SKIN_RARITY = 50
 
 /**
- * What a GOLD skin costs — any skin whose name carries `(Gold)`, thirteen of them, all from the
+ * What a GOLD skin costs — any skin whose name carries `(Gold)`, sixteen of them, all from the
  * capture. A prestige price, and the same for a subscriber: no discount, no sale.
  */
-export const GOLD_SKIN_PRICE = 5_000_000
+export const GOLD_SKIN_PRICE = 87_000_000
+
+/**
+ * What the room boost bundles cost, in RecCenterTokens, by `PurchasableItemId` — the game's
+ * announced prices (3 for 1,500, 10 for 4,500). The dump lists every boost with `Prices: []`
+ * (the live game sold them outside the token store), and a listing with no price is one the
+ * client hides and the bag refuses. The single "Room Boost" (32046) was not announced for sale
+ * and stays unpriced. The subscriber price is the usual {@link SUBSCRIBER_DISCOUNT_PERCENT} off.
+ */
+export const ROOM_BOOST_PRICES: Readonly<Record<number, number>> = {
+	32322: 1_500, // Three Room Boost Bundle
+	32323: 4_500, // Ten Room Boost Bundle
+}
 
 /** Whether a listing is a gold skin — a skin whose name says `(Gold)`. */
 export const isGoldSkin = (listing: StoreListing): boolean =>

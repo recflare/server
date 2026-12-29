@@ -6,14 +6,17 @@ import {
 	SELF,
 	waitOnExecutionContext,
 } from 'cloudflare:test'
-import { beforeAll, describe, expect, it } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import {
 	answerRoomRoleInvite,
 	AUDIT_LOG_SCHEMA_DDL,
 	countRoomsUsingInvention,
 	createRoomInstance,
+	createSubRoom,
+	CURATED_LIST_SCHEMA_DDL,
 	decodeInventionUsage,
+	deleteSubRoom,
 	getRoomById,
 	getRoomInstance,
 	MessageType,
@@ -22,6 +25,8 @@ import {
 	publicStudioBundleFilename,
 	putUnityAsset,
 	recordRoomVisit,
+	RELATIONSHIP_SCHEMA_DDL,
+	RelationshipType,
 	removeRoomRole,
 	ROOM_INSTANCE_SCHEMA_DDL,
 	ROOM_INVITE_SCHEMA_DDL,
@@ -29,16 +34,22 @@ import {
 	ROOM_XP_SCHEMA_DDL,
 	roomRoleWrites,
 	seedRoomWithSubRooms,
+	setListItems,
 	setRoomRole,
+	showcaseListKey,
 	STUDIO_CLOUD_BUILD_SCHEMA_DDL,
 	SUBROOM_SCHEMA_DDL,
 	UNITY_ASSET_SCHEMA_DDL,
+	unityAssetBuildsCache,
 } from '@repo/domain'
 
 import { SCHEMA_DDL as CUSTOM_AVATAR_ITEM_SCHEMA_DDL } from '../../../../api/src/custom-avatar-items-db'
 import { SCHEMA_DDL as INVENTION_SCHEMA_DDL } from '../../../../api/src/inventions-db'
 import { SCHEMA_DDL as ROOM_VOTE_SCHEMA_DDL } from '../../../../api/src/votes-db'
 import { NotificationType } from '../../../../notify/src/notification-types'
+import makerTemplates from '../../../migrations/0035_maker_templates.sql?raw'
+import templateImages from '../../../migrations/0036_maker_template_images.sql?raw'
+import templateDescriptions from '../../../migrations/0037_maker_template_descriptions.sql?raw'
 import importRooms from '../../../static/ImportRooms.json'
 import { scheduled } from '../../rooms.app'
 
@@ -67,7 +78,9 @@ async function bearer(
 	// The client build the token was minted for (`rn.ver`), which is what
 	// `/featuredrooms/current` gates on. Omitted by default, like a token from a grant that
 	// posted no `ver`.
-	version?: string
+	version?: string,
+	// The `rn.plus` claim auth stamps for a Rec Room Plus subscriber.
+	plus?: boolean
 ): Promise<Record<string, string>> {
 	const now = Math.floor(Date.now() / 1000)
 	const signingInput = `${b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))}.${b64url(
@@ -76,6 +89,7 @@ async function bearer(
 			exp: now + 3600,
 			...(roles && { role: roles }),
 			...(version && { 'rn.ver': version }),
+			...(plus && { 'rn.plus': true }),
 		})
 	)}`
 	const key = await crypto.subtle.importKey(
@@ -122,9 +136,13 @@ beforeAll(async () => {
 	await adminSecretsStore(env.JWT_SECRET).create('test-signing-key')
 	for (const stmt of ROOM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of SUBROOM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// Player lists (owned by `lists`) — a showcase is one.
+	for (const stmt of CURATED_LIST_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of ROOM_INSTANCE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Presence table (read by the photon access-token handler).
 	for (const stmt of PRESENCE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// Friend graph — a friend in an unpublished room lets the caller read that room.
+	for (const stmt of RELATIONSHIP_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Message store (owned by the api worker) — a room-role invite is written there before
 	// it is pushed, so the invited player can read it back from their inbox.
 	for (const stmt of NOTIFICATION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -145,6 +163,14 @@ beforeAll(async () => {
 	// Seed each room and split its subrooms into the subroom table (mirrors 0007's backfill).
 	for (const r of importRooms) await seedRoomWithSubRooms(env.DB, r as Record<string, unknown>)
 
+	for (let pass = 0; pass < 2; pass++) {
+		for (const sql of [makerTemplates, templateImages, templateDescriptions]) {
+			for (const stmt of sql.replace(/--[^\n]*/g, '').split(';')) {
+				if (stmt.trim()) await env.DB.prepare(stmt).run()
+			}
+		}
+	}
+
 	// Accounts table (owned by the auth worker) — provisioning a dorm reads the username
 	// to name the room. Seed the player `dormroom/me` provisions a fresh dorm for.
 	await env.DB.prepare(
@@ -158,6 +184,13 @@ beforeAll(async () => {
 		.run()
 })
 
+// The room read caches Studio bundle lookups per id set (listUnityAssetBuildsCached). Tests
+// reuse fixed asset GUIDs with different rows, which production never does, so each test
+// starts from an empty cache (workerd has no caches.delete, so it names a fresh one).
+beforeEach(() => {
+	unityAssetBuildsCache.name = `unity-asset-builds-${crypto.randomUUID()}`
+})
+
 describe('rooms endpoints', () => {
 	it('GET / reports service status', async () => {
 		const res = await SELF.fetch(`${ORIGIN}/`)
@@ -166,7 +199,9 @@ describe('rooms endpoints', () => {
 	})
 
 	it('GET /rooms/1 returns the seeded dorm with its SubRoom scene', async () => {
-		const res = await SELF.fetch(`${ORIGIN}/rooms/1?include=1325`)
+		const res = await SELF.fetch(`${ORIGIN}/rooms/1?include=1325`, {
+			headers: await bearer('1', ['developer']),
+		})
 		expect(res.status).toBe(200)
 		const body = (await res.json()) as {
 			RoomId: number
@@ -183,13 +218,85 @@ describe('rooms endpoints', () => {
 	// zero/null one to its parser. `FriendlyName` is deliberately NOT among them: this server
 	// does not serve a display name apart from `Name`, and migration 0017 strips any stored one.
 	it('GET /rooms/:id carries BoostCount, CurrentSnapshotId and CCU, and no FriendlyName', async () => {
-		const res = await SELF.fetch(`${ORIGIN}/rooms/1`)
+		const res = await SELF.fetch(`${ORIGIN}/rooms/1`, { headers: await bearer('1', ['developer']) })
 		expect(res.status).toBe(200)
 		const body = (await res.json()) as Record<string, unknown>
 		expect(body).toHaveProperty('BoostCount', 0)
 		expect(body).toHaveProperty('CurrentSnapshotId', null)
 		expect(body).toHaveProperty('CCU', null)
 		expect(body).not.toHaveProperty('FriendlyName')
+	})
+
+	// Every served room carries the same fixed republish availability — alone and in a list.
+	// The room's MaxPlayers is derived from its subrooms on every read, never the stored
+	// figure (which a clone copies and nothing updates): the SMALLEST cap of all subrooms in
+	// mode 0, of the public (entry) subrooms in mode 1 — all of them when none is public.
+	it('served rooms derive MaxPlayers from their subrooms by MaxPlayerCalculationMode', async () => {
+		const sub = (SubRoomId: number, MaxPlayers: number, Accessibility: number) => ({
+			SubRoomId,
+			Name: `Sub${SubRoomId}`,
+			UnitySceneId: '76d98498-60a1-430c-ab76-b54a29b7a163',
+			MaxPlayers,
+			Accessibility,
+		})
+		const cases: Array<[number, Record<string, unknown>, number]> = [
+			// Room 21536's shape: stored 20, its only subroom 10.
+			[97_001, { MaxPlayers: 20, SubRooms: [sub(970_011, 10, 2)] }, 10],
+			[97_002, { MaxPlayers: 20, SubRooms: [sub(970_021, 12, 1), sub(970_022, 4, 2)] }, 4],
+			[
+				97_003,
+				{
+					MaxPlayers: 20,
+					MaxPlayerCalculationMode: 1,
+					SubRooms: [sub(970_031, 12, 1), sub(970_032, 4, 2), sub(970_033, 16, 1)],
+				},
+				12,
+			],
+			[
+				97_004,
+				{
+					MaxPlayers: 20,
+					MaxPlayerCalculationMode: 1,
+					SubRooms: [sub(970_041, 8, 2), sub(970_042, 6, 0)],
+				},
+				6,
+			],
+		]
+		for (const [RoomId, room, expected] of cases) {
+			await seedRoomWithSubRooms(env.DB, {
+				Name: `CapRoom${RoomId}`,
+				CreatorAccountId: 2,
+				Accessibility: 2,
+				MaxPlayerCalculationMode: 0,
+				RoomId,
+				...room,
+			})
+			const served = (await (
+				await SELF.fetch(`${ORIGIN}/rooms/${RoomId}`, { headers: await bearer('2') })
+			).json()) as { MaxPlayers: number }
+			expect(served.MaxPlayers, String(RoomId)).toBe(expected)
+		}
+		await env.DB.prepare('DELETE FROM subroom WHERE room_id BETWEEN 97001 AND 97004').run()
+		await env.DB.prepare('DELETE FROM room WHERE room_id BETWEEN 97001 AND 97004').run()
+	})
+
+	it('served rooms carry a fixed PublishStateAvailability', async () => {
+		const availability = {
+			CanSaveAsBeta: true,
+			CanSaveAsUpdate: true,
+			AvailableUpdateTokenCount: 99,
+			NextAvailableUpdateDateTimeUtc: '2026-10-22T00:00:00Z',
+		}
+		const one = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/1`, { headers: await bearer('1', ['developer']) })
+		).json()) as Record<string, unknown>
+		expect(one.PublishStateAvailability).toEqual(availability)
+
+		const hot = (await (await SELF.fetch(`${ORIGIN}/rooms/hot`)).json()) as {
+			Results: Array<Record<string, unknown>>
+		}
+		expect(hot.Results.length).toBeGreaterThan(0)
+		for (const room of hot.Results) expect(room.PublishStateAvailability).toEqual(availability)
 	})
 
 	// A stub: boosts aren't implemented, so the count is a bare 0 for any room and player.
@@ -218,10 +325,9 @@ describe('rooms endpoints', () => {
 		})
 	})
 
-	// Stub, same reasoning: the profile asks for a showcase for any player, and an
-	// unregistered path leaves the profile half-drawn. No auth, and no such player is
-	// still [] rather than a 404.
-	it('GET /showcase/:playerId returns [] for any player', async () => {
+	// A player who picked nothing (or doesn't exist) has an empty rail, not a 404 — an
+	// unregistered path left the profile half-drawn. No auth.
+	it('GET /showcase/:playerId returns [] when nothing is showcased', async () => {
 		const res = await SELF.fetch(`${ORIGIN}/showcase/205`)
 		expect(res.status).toBe(200)
 		expect(await res.json()).toEqual([])
@@ -231,12 +337,78 @@ describe('rooms endpoints', () => {
 		expect(await unknown.json()).toEqual([])
 	})
 
+	// A bare array of room ids, in the player's order. A room that stopped being public, or
+	// isn't the player's own, is left off.
+	it('GET /showcase/:playerId serves the showcased room ids, in order, public and own only', async () => {
+		for (const room of [
+			{ RoomId: 96_101, Name: 'ShowA', CreatorAccountId: 9610, Accessibility: 1 },
+			{ RoomId: 96_102, Name: 'ShowB', CreatorAccountId: 9610, Accessibility: 1 },
+			{ RoomId: 96_103, Name: 'ShowPrivate', CreatorAccountId: 9610, Accessibility: 0 },
+			{ RoomId: 96_104, Name: 'NotMine', CreatorAccountId: 9611, Accessibility: 1 },
+		]) {
+			await env.DB.prepare('INSERT INTO room (data) VALUES (?1)').bind(JSON.stringify(room)).run()
+		}
+		await setListItems(env.DB, showcaseListKey(9610), ['96102', '96103', '96104', '96101', '96199'])
+
+		const res = await SELF.fetch(`${ORIGIN}/showcase/9610`)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual([96_102, 96_101])
+
+		// Public player rooms would otherwise surface in the feed tests that expect none.
+		await env.DB.prepare('DELETE FROM room WHERE room_id BETWEEN 96101 AND 96104').run()
+	})
+
 	it('GET /showcase/:playerId 404s on a non-numeric id', async () => {
 		expect((await SELF.fetch(`${ORIGIN}/showcase/abc`)).status).toBe(404)
 	})
 
+	// The friends list resolves each friend's room through GET /rooms/:id, and a friend is
+	// usually in their dorm, which is Private. A 404 there blanked the whole list.
+	it('GET /rooms/:id serves an unpublished room to a friend of someone in it, and nobody else', async () => {
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: 30951,
+					Name: 'FriendsDorm',
+					CreatorAccountId: 901,
+					Accessibility: 0,
+					IsDorm: true,
+					SubRooms: [],
+				})
+			)
+			.run()
+		// 902 is friends with the owner (the row runs either way); 903 has only a pending request.
+		await env.DB.prepare(
+			`INSERT INTO relationship (requester_id, target_id, relationship_type)
+			 VALUES (902, 901, ?1), (901, 903, ?2)`
+		)
+			.bind(RelationshipType.Friend, RelationshipType.FriendRequestSent)
+			.run()
+		const read = async (player: string) =>
+			(await SELF.fetch(`${ORIGIN}/rooms/30951?include=767277`, { headers: await bearer(player) }))
+				.status
+
+		// Owner not online: nobody but the owner sees it.
+		expect(await read('901')).toBe(200)
+		expect(await read('902')).toBe(404)
+		expect(await read('904')).toBe(404)
+
+		// Owner in their dorm: their friend sees it; a pending request and a stranger don't.
+		await putInRoom(901, 30951)
+		expect(await read('902')).toBe(200)
+		expect(await read('903')).toBe(404)
+		expect(await read('904')).toBe(404)
+
+		// A lapsed presence row grants nothing.
+		await putInRoom(901, 30951, { expired: true })
+		expect(await read('902')).toBe(404)
+		await clearPresence(901)
+	})
+
 	it('GET /rooms/:id 404s for a room not in D1', async () => {
-		const res = await SELF.fetch(`${ORIGIN}/rooms/99999`)
+		const res = await SELF.fetch(`${ORIGIN}/rooms/99999`, {
+			headers: await bearer('1', ['developer']),
+		})
 		expect(res.status).toBe(404)
 	})
 
@@ -343,8 +515,11 @@ describe('rooms endpoints', () => {
 		// Account 1 owns all the seeded rooms, but the dorm is excluded here.
 		const mine = (await (
 			await SELF.fetch(`${ORIGIN}/rooms/ownedby/me`, { headers: await bearer('1') })
-		).json()) as Array<{ RoomId: number; IsDorm?: boolean }>
-		expect(mine.length).toBe(importRooms.filter((r) => r.IsDorm !== true).length)
+		).json()) as Array<{ RoomId: number; Name: string; IsDorm?: boolean }>
+		// Beyond the imports it owns the two Maker templates migration 0035 adds.
+		const templates = ['DefaultMakerRoom', 'AdvancedMakerRoom']
+		expect(mine.map((r) => r.Name)).toEqual(expect.arrayContaining(templates))
+		expect(mine.length).toBe(importRooms.filter((r) => r.IsDorm !== true).length + templates.length)
 		// The dorm (RoomId 1) is auto-provisioned, so it never appears.
 		expect(mine.some((r) => r.RoomId === 1 || r.IsDorm === true)).toBe(false)
 		// A different account owns none of them.
@@ -368,7 +543,9 @@ describe('rooms endpoints', () => {
 
 		// It is the id of a room that really is the caller's dorm — the caller fetches the
 		// room itself from /rooms/{id}.
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/1`)).json()) as {
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/1`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			RoomId: number
 			IsDorm: boolean
 			CreatorAccountId: number
@@ -384,11 +561,19 @@ describe('rooms endpoints', () => {
 		expect(typeof fresh).toBe('number')
 		expect(fresh).not.toBe(1)
 
-		const provisioned = (await (await SELF.fetch(`${ORIGIN}/rooms/${fresh}`)).json()) as {
+		const provisioned = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/${fresh}`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			IsDorm: boolean
 			CreatorAccountId: number
+			IsDeveloperOwned: boolean
 		}
-		expect(provisioned).toMatchObject({ IsDorm: true, CreatorAccountId: 999 })
+		// The template dorm is developer-owned; the player's copy must not inherit that.
+		expect(provisioned).toMatchObject({
+			IsDorm: true,
+			CreatorAccountId: 999,
+			IsDeveloperOwned: false,
+		})
 
 		// Idempotent: the second call is the same dorm, not a second one.
 		const again = (await (
@@ -690,7 +875,11 @@ describe('rooms endpoints', () => {
 		// from it — and the stored room keeps the entry for the accept.
 		type Served = { Roles: Array<{ AccountId: number; Role: number; InvitedRole: number }> }
 		const servedRoles = async () =>
-			((await (await SELF.fetch(`${ORIGIN}/rooms/30408`)).json()) as Served).Roles
+			(
+				(await (
+					await SELF.fetch(`${ORIGIN}/rooms/30408`, { headers: await bearer('1', ['developer']) })
+				).json()) as Served
+			).Roles
 		expect(await servedRoles()).toEqual([
 			{ AccountId: 821, Role: 255, LastChangedByAccountId: null, InvitedRole: 0 },
 		])
@@ -898,6 +1087,51 @@ describe('rooms endpoints', () => {
 		expect(aliased.TotalResults).toBeGreaterThan(0)
 	})
 
+	// Search scans ids and names, narrowing ASCII terms in SQL on `name_lower` — which SQLite
+	// lowercases in ASCII only — and reads full rooms just for the page it serves.
+	it('GET /rooms/search matches every term, pages in creation order, and finds non-ASCII names', async () => {
+		for (const [RoomId, Name] of [
+			[97_201, 'ZZQSEARCH Alpha'],
+			[97_202, 'CAFÉ Zzqsearch'],
+			[97_203, 'Zzqsearch Gamma'],
+			[97_204, 'Zzqother Alpha'],
+		] as const) {
+			await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+				.bind(JSON.stringify({ RoomId, Name, CreatorAccountId: 1, Accessibility: 1 }))
+				.run()
+		}
+		const search = async (query: string, page = '') => {
+			const res = await SELF.fetch(
+				`${ORIGIN}/rooms/search?query=${encodeURIComponent(query)}${page}`
+			)
+			const body = (await res.json()) as {
+				Results: Array<{ RoomId: number; Name: string; SubRooms: unknown[] }>
+				TotalResults: number
+			}
+			return { ids: body.Results.map((r) => r.RoomId), total: body.TotalResults, body }
+		}
+
+		// Case-insensitive substring, in the order the rooms were created.
+		const all = await search('zzqsearch')
+		expect(all.ids).toEqual([97_201, 97_202, 97_203])
+		expect(all.total).toBe(3)
+		// What comes back is the whole hydrated room, not the scan's id-and-name row.
+		expect(all.body.Results[0]).toMatchObject({ Name: 'ZZQSEARCH Alpha', SubRooms: [] })
+		// Every term has to match.
+		expect((await search('zzqsearch alpha')).ids).toEqual([97_201])
+		// A page is cut from the matches; the total still counts them all.
+		expect(await search('zzqsearch', '&skip=1&take=1')).toMatchObject({ ids: [97_202], total: 3 })
+		// A non-ASCII term can't be matched by SQLite's `lower()`; it still finds the room.
+		expect((await search('café')).ids).toEqual([97_202])
+		expect((await search('café zzqsearch')).ids).toEqual([97_202])
+		// The total is the count of matches even past the last page, and with nothing to serve.
+		expect(await search('zzqsearch', '&skip=50&take=10')).toMatchObject({ ids: [], total: 3 })
+		expect(await search('zzqnothing')).toMatchObject({ ids: [], total: 0 })
+
+		// The feed tests below count the public rooms; leave them as they were.
+		await env.DB.prepare('DELETE FROM room WHERE room_id BETWEEN 97201 AND 97204').run()
+	})
+
 	it('GET /rooms/search?query=#community serves rooms the Coach account did not create', async () => {
 		// The browse chip's word reaches search as a tag term, but no room CARRIES a
 		// `community` tag — it is the same pseudo-tag `/rooms/hot?tag=community` applies, so it
@@ -1025,6 +1259,29 @@ describe('rooms endpoints', () => {
 		expect(other).toEqual([])
 	})
 
+	it('GET /rooms/visitedby/me/count answers the number of distinct rooms visited, as a bare int', async () => {
+		const headers = await bearer('785')
+		const count = async (h: HeadersInit) =>
+			(await (
+				await SELF.fetch(`${ORIGIN}/rooms/visitedby/me/count`, { headers: h })
+			).json()) as unknown
+
+		expect(await count(headers)).toBe(0)
+
+		// A favorite alone is not a visit.
+		await SELF.fetch(`${ORIGIN}/rooms/12/interactionby/me/favorite`, { method: 'PUT', headers })
+		expect(await count(headers)).toBe(0)
+
+		// Revisiting a room doesn't count it twice.
+		await recordRoomVisit(env.DB, 2, 785)
+		await recordRoomVisit(env.DB, 2, 785)
+		await recordRoomVisit(env.DB, 12, 785)
+		expect(await count(headers)).toBe(2)
+
+		expect(await count(await bearer('786'))).toBe(0)
+		expect((await SELF.fetch(`${ORIGIN}/rooms/visitedby/me/count`)).status).toBe(401)
+	})
+
 	it('GET /rooms/visitedby/:playerId serves any player’s visited rooms to any authed caller', async () => {
 		// Give 790 a visit history.
 		const subject = await bearer('790')
@@ -1110,11 +1367,13 @@ describe('rooms endpoints', () => {
 			expect(sorted(await ids(viewer))).toEqual([2, 12])
 			expect(sorted(await ids(viewer, '?skip=0&take=2'))).toEqual([2, 12])
 
-			// The player's own history, by id or as `me`, is the whole of it, newest first.
+			// The player's own history, by id or as `me`, keeps their own unpublished room and
+			// the public one that opted out of lists, newest first — but not the unlisted room,
+			// which is somebody else's.
 			const subject = await bearer('790')
 			const own = await ids(subject)
-			expect(own.slice(0, 3)).toEqual([30501, 30502, 30503])
-			expect(sorted(own)).toEqual([2, 12, 30501, 30502, 30503])
+			expect(own.slice(0, 2)).toEqual([30501, 30503])
+			expect(sorted(own)).toEqual([2, 12, 30501, 30503])
 			expect(
 				(
 					(await (
@@ -1125,6 +1384,81 @@ describe('rooms endpoints', () => {
 		} finally {
 			await env.DB.prepare('DELETE FROM room WHERE room_id BETWEEN 30501 AND 30503').run()
 			await env.DB.prepare('DELETE FROM interaction WHERE room_id BETWEEN 30501 AND 30503').run()
+		}
+	})
+
+	it('GET /rooms/visitedby/me drops an unpublished room for all but its owner and co-owners', async () => {
+		// 795 owns the room, 796 co-owns it, 797 is a moderator, 798 has only been invited to
+		// co-own it, and 799 is a plain visitor.
+		const roles = [
+			{ AccountId: 796, Role: 30, InvitedRole: 0 },
+			{ AccountId: 797, Role: 20, InvitedRole: 0 },
+			{ AccountId: 798, Role: 0, InvitedRole: 30 },
+		]
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: 30510,
+					Name: 'VisitedThenUnpublished',
+					CreatorAccountId: 795,
+					Accessibility: 1,
+					Roles: roles,
+					SubRooms: [],
+				})
+			)
+			.run()
+		for (const r of roles) {
+			await env.DB.prepare(
+				'INSERT INTO room_role (account_id, room_id, role, invited_role) VALUES (?1, 30510, ?2, ?3)'
+			)
+				.bind(r.AccountId, r.Role, r.InvitedRole)
+				.run()
+		}
+		const players = [795, 796, 797, 798, 799]
+		// Room 2 is the older visit, so a hidden room must not leave a hole in a page of one.
+		for (const id of players) {
+			await env.DB.prepare(
+				`INSERT INTO interaction (player_id, room_id, last_visited_at)
+				 VALUES (?1, 2, '2030-01-01T00:00:00.000Z'), (?1, 30510, '2030-01-02T00:00:00.000Z')`
+			)
+				.bind(id)
+				.run()
+		}
+		const setAccessibility = (value: number) =>
+			env.DB.prepare(
+				"UPDATE room SET data = json_set(data, '$.Accessibility', ?1) WHERE room_id = 30510"
+			)
+				.bind(value)
+				.run()
+		const history = async (id: number) => {
+			const headers = await bearer(String(id))
+			const get = async (path: string) =>
+				(await SELF.fetch(`${ORIGIN}/rooms/visitedby/me${path}`, { headers })).json()
+			const list = async (query: string) =>
+				((await get(query)) as Array<{ RoomId: number }>).map((r) => r.RoomId)
+			return { all: await list(''), first: await list('?take=1'), count: await get('/count') }
+		}
+		const shown = { all: [30510, 2], first: [30510], count: 2 }
+		const hidden = { all: [2], first: [2], count: 1 }
+		try {
+			for (const id of players) expect(await history(id), `public, ${id}`).toEqual(shown)
+
+			// Private, then unlisted: neither is public, so only those who run it keep it.
+			for (const accessibility of [0, 2]) {
+				await setAccessibility(accessibility)
+				for (const id of [795, 796]) expect(await history(id), `manager ${id}`).toEqual(shown)
+				for (const id of [797, 798, 799]) {
+					expect(await history(id), `visitor ${id}`).toEqual(hidden)
+				}
+			}
+
+			// The visit was only hidden: publishing the room again brings it back.
+			await setAccessibility(1)
+			expect(await history(799)).toEqual(shown)
+		} finally {
+			await env.DB.prepare('DELETE FROM room WHERE room_id = 30510').run()
+			await env.DB.prepare('DELETE FROM room_role WHERE room_id = 30510').run()
+			await env.DB.prepare('DELETE FROM interaction WHERE player_id BETWEEN 795 AND 799').run()
 		}
 	})
 
@@ -1152,6 +1486,29 @@ describe('rooms endpoints', () => {
 		// Every result carries the rro tag, and a known rro room is present.
 		expect(body.Results.every((r) => (r.Tags ?? []).some((t) => t.Tag === 'rro'))).toBe(true)
 		expect(body.Results.some((r) => r.Name === 'RecCenter')).toBe(true)
+	})
+
+	it('GET /rooms/hot?tag=rro ignores a user-added rro tag (only Type 2 counts)', async () => {
+		const hot = async () => {
+			const res = await SELF.fetch(`${ORIGIN}/rooms/hot?tag=rro&skip=0&take=100`)
+			expect(res.status).toBe(200)
+			return ((await res.json()) as { Results: Array<{ Name: string }> }).Results
+		}
+		expect((await hot()).some((r) => r.Name === 'RecCenter')).toBe(true)
+		// Downgrade RecCenter's rro to a user tag: anyone can add one of those to their room.
+		const demote = (type: number) =>
+			env.DB.prepare(
+				`UPDATE room_tag SET type = ?1 WHERE tag = 'rro'
+				 AND room_id = (SELECT room_id FROM room WHERE name_lower = 'reccenter')`
+			)
+				.bind(type)
+				.run()
+		await demote(0)
+		try {
+			expect((await hot()).some((r) => r.Name === 'RecCenter')).toBe(false)
+		} finally {
+			await demote(2)
+		}
 	})
 
 	it('GET /rooms/hot respects take pagination (TotalResults is the full count)', async () => {
@@ -1402,6 +1759,49 @@ describe('rooms endpoints', () => {
 		expect(body.some((r) => r.Accessibility !== 1)).toBe(true)
 	})
 
+	it('modern maker templates clone into independent R1 and R2 rooms', async () => {
+		const templates = await (await SELF.fetch(`${ORIGIN}/rooms/base`)).json<Room[]>()
+		for (const [name, version, scene] of [
+			['DefaultMakerRoom', 1, 'a75f7547-79eb-47c6-8986-6767abcb4f92'],
+			['AdvancedMakerRoom', 2, '5d4e40d8-f289-4295-a6e1-4f907835007d'],
+		] as const) {
+			const matches = templates.filter((r) => r.Name === name)
+			expect(matches).toHaveLength(1)
+			const template = matches[0]!
+			expect(template.ImageName).toBe(
+				version === 1 ? '3ss6lkjmuddib0maid1bay1jp.png' : '1d2nvft6te5npx362qx9f098s.png'
+			)
+			expect(template.Description).toContain(
+				version === 1 ? 'Previously called: MakerRoom (R1)' : 'Previously called: MakerRoom2 (R2)'
+			)
+			const response = await SELF.fetch(`${ORIGIN}/rooms/${template.RoomId}/clone`, {
+				method: 'POST',
+				headers: { ...(await bearer('893')), 'Content-Type': 'application/x-www-form-urlencoded' },
+				body: new URLSearchParams({ name: `Clone${name}` }),
+			})
+			const result = await response.json<{ success: boolean; value: Room }>()
+			expect(result.success).toBe(true)
+			expect(result.value).toMatchObject({
+				UgcVersion: version,
+				CreatorAccountId: 893,
+				Accessibility: 0,
+			})
+			const room = await getRoomById(env.DB, Number(result.value.RoomId))
+			const sub = (room!.SubRooms as Array<Record<string, unknown>>)[0]!
+			expect(sub.UnitySceneId).toBe(scene)
+			expect(sub.SubRoomId).not.toBe(
+				(template.SubRooms as Array<Record<string, unknown>>)[0]!.SubRoomId
+			)
+			if (version === 2) {
+				expect(sub.CurrentSave).toMatchObject({
+					OMVersion: 198,
+					DataBlob: null,
+					SubRoomId: sub.SubRoomId,
+				})
+			}
+		}
+	})
+
 	it('GET /rooms/base respects take pagination', async () => {
 		const res = await SELF.fetch(`${ORIGIN}/rooms/base?skip=0&take=5`)
 		const body = (await res.json()) as unknown[]
@@ -1598,6 +1998,41 @@ describe('rooms endpoints', () => {
 		expect(body.TotalResults).toBeGreaterThan(body.Results.length)
 	})
 
+	// The client stamps `limitsv2`/`beta` (Type 1) on thousands of rooms; sharing one says
+	// nothing about what a room is like, so they neither find nor rank similar rooms.
+	it('GET /rooms/:id/similar ignores system tags on both sides', async () => {
+		for (const RoomId of [97_101, 97_102, 97_103, 97_104, 97_105]) {
+			await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+				.bind(
+					JSON.stringify({ RoomId, Name: `Sim${RoomId}`, CreatorAccountId: 9710, Accessibility: 1 })
+				)
+				.run()
+		}
+		await env.DB.prepare(
+			`INSERT INTO room_tag (room_id, tag, type) VALUES
+			 (97101, 'limitsv2', 1),
+			 (97102, 'limitsv2', 1), (97102, 'zzsimilar', 0),
+			 (97103, 'limitsv2', 1), (97103, 'zzsimilar', 0),
+			 (97104, 'beta', 0),
+			 (97105, 'beta', 1)`
+		).run()
+		const similar = async (id: number) => {
+			const res = await SELF.fetch(`${ORIGIN}/rooms/${id}/similar`)
+			const body = (await res.json()) as {
+				Results: Array<{ RoomId: number }>
+				TotalResults: number
+			}
+			return { ids: body.Results.map((r) => r.RoomId), total: body.TotalResults }
+		}
+
+		// Only system tags: nothing is similar, though three rooms share `limitsv2`.
+		expect(await similar(97_101)).toEqual({ ids: [], total: 0 })
+		// The user tag still matches, and the shared system tag adds no one else.
+		expect(await similar(97_102)).toEqual({ ids: [97_103], total: 1 })
+		// A user tag NAMED like a system tag doesn't match the rooms carrying the system one.
+		expect((await similar(97_104)).ids).not.toContain(97_105)
+	})
+
 	it('GET /rooms/:id/similar returns an empty result for a room not in D1', async () => {
 		const res = await SELF.fetch(`${ORIGIN}/rooms/99999/similar`)
 		expect(res.status).toBe(200)
@@ -1682,7 +2117,11 @@ describe('rooms endpoints', () => {
 		])
 
 		// It persists and is fetchable by its new id.
-		const fetched = (await (await SELF.fetch(`${ORIGIN}/rooms/${ok.value!.RoomId}`)).json()) as {
+		const fetched = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/${ok.value!.RoomId}`, {
+				headers: await bearer('1', ['developer']),
+			})
+		).json()) as {
 			Name: string
 			Tags: unknown[]
 			IsDeveloperOwned: boolean
@@ -1839,6 +2278,47 @@ describe('rooms endpoints', () => {
 		}
 	})
 
+	it('POST /rooms/:id/clone gives a Plus subscriber the Plus room cap', async () => {
+		const clone = async (sub: string, name: string, plus: boolean) =>
+			(await (
+				await SELF.fetch(`${ORIGIN}/rooms/24/clone`, {
+					method: 'POST',
+					headers: {
+						...(await bearer(sub, undefined, undefined, plus)),
+						'Content-Type': 'application/x-www-form-urlencoded',
+					},
+					body: new URLSearchParams({ name }).toString(),
+				})
+			).json()) as { success: boolean; error: string; value: unknown }
+
+		const original = env.MAX_ROOMS_PER_ACCOUNT
+		const originalPlus = env.MAX_ROOMS_PER_ACCOUNT_PLUS
+		try {
+			env.MAX_ROOMS_PER_ACCOUNT = 1
+			env.MAX_ROOMS_PER_ACCOUNT_PLUS = 2
+			// A plain player stops at the base cap…
+			expect(await clone('811', 'PlainOne', false)).toMatchObject({ success: true })
+			expect((await clone('811', 'PlainTwo', false)).error).toMatch(/only have 1 rooms/i)
+			// …a subscriber at the Plus one.
+			expect(await clone('812', 'PlusOne', true)).toMatchObject({ success: true })
+			expect(await clone('812', 'PlusTwo', true)).toMatchObject({ success: true })
+			expect((await clone('812', 'PlusThree', true)).error).toMatch(/only have 2 rooms/i)
+
+			// Plus never lowers the cap below the base one.
+			env.MAX_ROOMS_PER_ACCOUNT = 3
+			expect(await clone('812', 'PlusThreeForReal', true)).toMatchObject({ success: true })
+
+			// 0 lifts the cap for subscribers only.
+			env.MAX_ROOMS_PER_ACCOUNT = 1
+			env.MAX_ROOMS_PER_ACCOUNT_PLUS = 0
+			expect(await clone('812', 'PlusUncapped', true)).toMatchObject({ success: true })
+			expect((await clone('811', 'PlainStillCapped', false)).success).toBe(false)
+		} finally {
+			env.MAX_ROOMS_PER_ACCOUNT = original
+			env.MAX_ROOMS_PER_ACCOUNT_PLUS = originalPlus
+		}
+	})
+
 	// The 2026 client makes custom dorms by cloning one, so the clone stays a dorm. The
 	// player's own dorm is still their OLDEST, and the custom one counts against the cap.
 	it('POST /rooms/:id/clone of a dorm keeps IsDorm without replacing the player’s dorm', async () => {
@@ -1948,13 +2428,15 @@ describe('rooms endpoints', () => {
 		roomId: number,
 		subRoomId: number
 	): Promise<Record<string, unknown> | undefined> => {
-		const res = await SELF.fetch(`${ORIGIN}/rooms/${roomId}`)
+		const res = await SELF.fetch(`${ORIGIN}/rooms/${roomId}`, {
+			headers: await bearer('1', ['developer']),
+		})
 		if (res.status !== 200) return undefined
 		const room = (await res.json()) as { SubRooms?: Array<Record<string, unknown>> }
 		return (room.SubRooms ?? []).find((s) => s.SubRoomId === subRoomId)
 	}
 
-	it('PUT /rooms/:id/description is auth-gated, owner-only, and persists', async () => {
+	it('PUT /rooms/:id/description is auth-gated, owner/co-owner-only, and persists', async () => {
 		// No token → 401 (auth gate).
 		expect((await putForm('/rooms/2/description', { description: 'x' })).status).toBe(401)
 		// Not the owner (RecCenter is owned by account 1) → 200 envelope, Success:false.
@@ -1979,7 +2461,9 @@ describe('rooms endpoints', () => {
 			ErrorId: null,
 			Error: null,
 		})
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as { Description: string }
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as { Description: string }
 		expect(room.Description).toBe('blah blah blah')
 	})
 
@@ -2007,7 +2491,9 @@ describe('rooms endpoints', () => {
 		const ok = await putForm('/rooms/2/image', { imageName }, '1')
 		expect(ok.status).toBe(200)
 		expect(await bodyOf(ok)).toMatchObject({ Success: true })
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as { ImageName: string }
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as { ImageName: string }
 		expect(room.ImageName).toBe(imageName)
 	})
 
@@ -2059,9 +2545,8 @@ describe('rooms endpoints', () => {
 		expect(interactions!.n).toBe(0)
 	})
 
-	it('DELETE /rooms/:id also lets developers through — the website’s takedown — but only there', async () => {
-		// Somebody else's room. A developer token may delete it (a moderator's may not); the
-		// same token may NOT rename it, which is what a misapplied check once allowed.
+	it('developers can rename and delete another owner room', async () => {
+		// A developer may rename or delete another owner's room.
 		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
 			.bind(
 				JSON.stringify({
@@ -2079,21 +2564,57 @@ describe('rooms endpoints', () => {
 		const roomExists = async () =>
 			(await env.DB.prepare('SELECT 1 FROM room WHERE room_id = 9501').first()) !== null
 
+		await env.RECFLARE_NOTIFICATIONS_HUB.getByName('global').fetch('http://do/all', {
+			method: 'DELETE',
+		})
 		const rename = await SELF.fetch(`${ORIGIN}/rooms/9501/name`, {
 			method: 'PUT',
 			headers: { ...staff, 'content-type': 'application/x-www-form-urlencoded' },
 			body: 'name=Renamed',
 		})
-		expect(await bodyOf(rename)).toMatchObject({ Success: false, ErrorId: 'Rooms.NotOwner' })
-
-		// A plain player and a moderator are refused; the developer gets through.
-		const del = async (headers: Record<string, string>) =>
-			bodyOf(await SELF.fetch(`${ORIGIN}/rooms/9501`, { method: 'DELETE', headers }))
-		expect(await del(await bearer('2', ['gameClient']))).toMatchObject({
-			Success: false,
-			ErrorId: 'Rooms.NotOwner',
+		expect(await bodyOf(rename)).toMatchObject({ Success: true })
+		const renameAudit = await env.DB.prepare(
+			"SELECT player_id, data FROM audit_log WHERE action = 'room_name' ORDER BY audit_log_id DESC LIMIT 1"
+		).first<{ player_id: number; data: string }>()
+		expect(renameAudit?.player_id).toBe(999)
+		expect(JSON.parse(renameAudit!.data)).toMatchObject({
+			roomId: 9501,
+			from: 'TakeMeDown',
+			to: 'Renamed',
 		})
-		expect(await del(await bearer('998', ['gameClient', 'moderator']))).toMatchObject({
+		const renamed = await env.DB.prepare('SELECT data FROM room WHERE room_id = 9501').first<{
+			data: string
+		}>()
+		expect(JSON.parse(renamed!.data).Name).toBe('Renamed')
+		const notice = await env.DB.prepare(
+			'SELECT notification_id, from_player_id, to_player_id, type, data, room_id FROM notification WHERE room_id = 9501 AND type = 64'
+		).first<{ notification_id: number; data: string }>()
+		expect(notice).toMatchObject({
+			from_player_id: 1,
+			to_player_id: 1,
+			type: 64,
+			room_id: 9501,
+			data: 'Staff changed your room name from ^TakeMeDown to ^Renamed.',
+		})
+		const frames = (await (
+			await env.RECFLARE_NOTIFICATIONS_HUB.getByName('global').fetch('http://do/all')
+		).json()) as unknown[]
+		expect(frames).toContainEqual(
+			expect.objectContaining({
+				playerId: 1,
+				notificationType: 2,
+				data: expect.objectContaining({
+					Id: notice!.notification_id,
+					Type: 64,
+					Data: notice!.data,
+				}),
+			})
+		)
+
+		// A plain player is refused; the developer gets through.
+		const del = async (headers: Record<string, string>, roomId = 9501) =>
+			bodyOf(await SELF.fetch(`${ORIGIN}/rooms/${roomId}`, { method: 'DELETE', headers }))
+		expect(await del(await bearer('2', ['gameClient']))).toMatchObject({
 			Success: false,
 			ErrorId: 'Rooms.NotOwner',
 		})
@@ -2101,11 +2622,32 @@ describe('rooms endpoints', () => {
 		expect(await del(staff)).toMatchObject({ Success: true })
 		expect(await roomExists()).toBe(false)
 
-		// The takedown is the one row in the audit log: the owner's own deletion in the test
-		// above wrote none, and the refused attempts wrote none. It names the actor and keeps
-		// enough of the room to say which one it was, now that the room itself is gone.
+		// A moderator is refused: deleting a room is developer-only.
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: 9502,
+					Name: 'ModCannotTakeMeDown',
+					CreatorAccountId: 1,
+					IsDorm: false,
+					Accessibility: 1,
+					ImageName: '',
+					SubRooms: [],
+				})
+			)
+			.run()
+		expect(await del(await bearer('998', ['gameClient', 'moderator']), 9502)).toMatchObject({
+			Success: false,
+			ErrorId: 'Rooms.NotOwner',
+		})
+		expect(await env.DB.prepare('SELECT 1 FROM room WHERE room_id = 9502').first()).not.toBeNull()
+		await env.DB.prepare('DELETE FROM room WHERE room_id = 9502').run()
+
+		// The takedown is the only row in the audit log: the owner's own deletion in the
+		// test above wrote none, and the refused attempts wrote none. Each names the actor and
+		// keeps enough of the room to say which one it was, now that the room itself is gone.
 		const { results: audit } = await env.DB.prepare(
-			'SELECT player_id, action, data FROM audit_log WHERE action = ?1'
+			'SELECT player_id, action, data FROM audit_log WHERE action = ?1 ORDER BY audit_log_id'
 		)
 			.bind('room_delete')
 			.all<{ player_id: number; action: string; data: string }>()
@@ -2113,10 +2655,65 @@ describe('rooms endpoints', () => {
 		expect(audit[0].player_id).toBe(999)
 		expect(JSON.parse(audit[0].data)).toEqual({
 			roomId: 9501,
-			name: 'TakeMeDown',
+			name: 'Renamed',
 			creatorAccountId: 1,
 			accessibility: 1,
 		})
+	})
+
+	it('PUT /rooms/:id/anticheat is the owner’s switch — managers and staff only', async () => {
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: 9503,
+					Name: 'Guarded',
+					CreatorAccountId: 1,
+					IsDorm: false,
+					Accessibility: 1,
+					ImageName: '',
+					SubRooms: [],
+				})
+			)
+			.run()
+		const put = async (enabled: string, headers: Record<string, string>) =>
+			SELF.fetch(`${ORIGIN}/rooms/9503/anticheat`, {
+				method: 'PUT',
+				headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
+				body: `enabled=${enabled}`,
+			})
+		const stored = async () => {
+			const row = await env.DB.prepare('SELECT data FROM room WHERE room_id = 9503').first<{
+				data: string
+			}>()
+			return (JSON.parse(row!.data) as Record<string, unknown>).hasAnticheat
+		}
+
+		expect((await put('true', {})).status).toBe(401)
+		expect((await put('true', await bearer('77', ['gameClient']))).status).toBe(403)
+		expect(await stored()).toBeUndefined()
+
+		const owner = await bearer('1', ['gameClient'])
+		const on = await put('true', owner)
+		expect(on.status).toBe(200)
+		expect(await on.json()).toMatchObject({
+			success: true,
+			error: '',
+			value: { RoomId: 9503, hasAnticheat: true },
+		})
+		// A proper JSON boolean: `match` reads it with json_extract.
+		expect(await stored()).toBe(true)
+
+		// Anything but true/false is a rejection in the envelope, and writes nothing.
+		expect(await (await put('maybe', owner)).json()).toMatchObject({ success: false })
+		expect(await stored()).toBe(true)
+
+		// Staff may switch it on a room they don't manage.
+		const staff = await bearer('999', ['gameClient', 'moderator'])
+		expect(await (await put('false', staff)).json()).toMatchObject({
+			success: true,
+			value: { hasAnticheat: false },
+		})
+		expect(await stored()).toBe(false)
 	})
 
 	it('PUT /rooms/:id/exclude is the staff listing toggle — both flags, together, staff only', async () => {
@@ -2424,7 +3021,9 @@ describe('rooms endpoints', () => {
 		expect((await putForm('/rooms/2/roles/850/invite', { role: '30' }, '1')).status).toBe(200)
 		expect(await storedRoleOf(2, 850)).toMatchObject({ Role: 0, InvitedRole: 30 })
 		expect(await roleOf(850)).toMatchObject({ Role: 0, InvitedRole: 30 })
-		const room2 = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as { Roles: Role[] }
+		const room2 = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as { Roles: Role[] }
 		expect(room2.Roles.some((r) => r.AccountId === 850)).toBe(false)
 
 		// No token → 401 (auth gate).
@@ -2527,6 +3126,26 @@ describe('rooms endpoints', () => {
 		expect(await roleOf(852)).toBeUndefined()
 	})
 
+	it('PUT /rooms/:id/roles/:accountId with role=0 lets a co-owner step down, but not the owner', async () => {
+		expect((await putForm('/rooms/2/roles/853/invite', { role: '30' }, '1')).status).toBe(200)
+		expect((await putForm('/rooms/2/roles/853', { role: '30' }, '853')).status).toBe(200)
+		expect(await storedRoleOf(2, 853)).toMatchObject({ Role: 30, InvitedRole: 0 })
+
+		// The invite is long spent, so this is giving the role up rather than declining one.
+		const left = await envOf(await putForm('/rooms/2/roles/853', { role: '0' }, '853'))
+		expect(left).toMatchObject({ success: true, error: '' })
+		expect(
+			(left.value?.Roles as Array<{ AccountId: number }>).some((r) => r.AccountId === 853)
+		).toBe(false)
+		expect(await storedRoleOf(2, 853)).toBeUndefined()
+
+		// The owner cannot abandon the room this way — ownership moves only by transfer.
+		expect(await envOf(await putForm('/rooms/2/roles/1', { role: '0' }, '1'))).toMatchObject({
+			success: false,
+		})
+		expect(await storedRoleOf(2, 1)).toMatchObject({ Role: 255 })
+	})
+
 	it('accepting an invite pushes a RoomUpdate to everyone in the room', async () => {
 		type Sent = {
 			playerId: number
@@ -2609,7 +3228,9 @@ describe('rooms endpoints', () => {
 	it('PUT /rooms/:id/creator hands the room over, and only the owner may', async () => {
 		type Role = { AccountId: number; Role: number; LastChangedByAccountId: number | null }
 		const roomOf = async (roomId: number) =>
-			(await (await SELF.fetch(`${ORIGIN}/rooms/${roomId}`)).json()) as {
+			(await (
+				await SELF.fetch(`${ORIGIN}/rooms/${roomId}`, { headers: await bearer('1', ['developer']) })
+			).json()) as {
 				CreatorAccountId: number
 				Roles: Role[]
 			}
@@ -2701,7 +3322,9 @@ describe('rooms endpoints', () => {
 		expect(
 			await envOf(await putForm('/rooms/30702/creator', { accountId: '891' }, '890'))
 		).toMatchObject({ success: false, error: 'A dorm cannot be given away!' })
-		const dorm = (await (await SELF.fetch(`${ORIGIN}/rooms/30702`)).json()) as {
+		const dorm = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/30702`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			CreatorAccountId: number
 		}
 		expect(dorm.CreatorAccountId).toBe(890)
@@ -2733,6 +3356,28 @@ describe('rooms endpoints', () => {
 		await clearPresence(894)
 	})
 
+	it('lets a co-owner invite a contributor who can accept the delivered offer', async () => {
+		const res = await putForm('/rooms/2/roles/188/invite', { role: '25' }, '2')
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual({ success: true })
+		expect(await storedRoleOf(2, 188)).toEqual({
+			Role: 0,
+			InvitedRole: 25,
+			LastChangedByAccountId: 2,
+		})
+		const message = await env.DB.prepare(
+			'SELECT from_player_id, type, data, room_id FROM notification WHERE to_player_id = 188'
+		).first()
+		expect(message).toMatchObject({
+			from_player_id: 2,
+			type: MessageType.RoomCoOwnerInvited,
+			data: '25',
+			room_id: 2,
+		})
+		expect((await putForm('/rooms/2/roles/188', { role: '25' }, '188')).status).toBe(200)
+		expect(await storedRoleOf(2, 188)).toMatchObject({ Role: 25, InvitedRole: 0 })
+	})
+
 	it('PUT /rooms/:id/roles/:accountId/invite records the offer and pushes the invite', async () => {
 		type Sent = {
 			playerId: number
@@ -2754,9 +3399,6 @@ describe('rooms endpoints', () => {
 		expect((await putForm('/rooms/2/roles/187/invite', { role: '30' })).status).toBe(401)
 		// A valid token with no standing on the room → 403...
 		expect((await putForm('/rooms/2/roles/187/invite', { role: '30' }, '999')).status).toBe(403)
-		// ...and so does the CO-OWNER (account 2, Role 30), who may set roles outright but
-		// may not hand out co-ownership. This is the gate that is narrower than the write.
-		expect((await putForm('/rooms/2/roles/187/invite', { role: '30' }, '2')).status).toBe(403)
 		// An unknown room answers the same 403 rather than leaking that it doesn't exist.
 		expect((await putForm('/rooms/99999/roles/187/invite', { role: '30' }, '1')).status).toBe(403)
 		// A non-numeric role is a bad request — there is no envelope here to carry a message.
@@ -2784,7 +3426,9 @@ describe('rooms endpoints', () => {
 			InvitedRole: 30,
 			LastChangedByAccountId: 1,
 		})
-		const room2 = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as {
+		const room2 = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			Roles: Array<{ AccountId: number }>
 		}
 		expect(room2.Roles.some((r) => r.AccountId === 187)).toBe(false)
@@ -3214,7 +3858,9 @@ describe('rooms endpoints', () => {
 			DailyLimit: 1000,
 		})
 		// It lands on the room blob under the names the room DTO carries.
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as Record<string, unknown>
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as Record<string, unknown>
 		expect(room).toMatchObject({ progressionEnabled: true, progressionDailyLimit: 1000 })
 
 		// The per-player read is auth-gated, 404 for no such room, and echoes the switch. A
@@ -3450,7 +4096,9 @@ describe('rooms endpoints', () => {
 			(await (await hub().fetch('http://do/all')).json()) as Sent[]
 
 		// The room's current name, read rather than hardcoded — earlier tests rename it.
-		const { Name } = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as { Name: string }
+		const { Name } = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as { Name: string }
 
 		await putInRoom(207, 2)
 		await hub().fetch('http://do/all', { method: 'DELETE' })
@@ -3865,7 +4513,9 @@ describe('rooms endpoints', () => {
 			.first<{ data: string }>()
 		expect(raw!.data).toContain('"WarningMask":2')
 		expect(raw!.data).not.toContain('"WarningMask":2.0')
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as { WarningMask: number }
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as { WarningMask: number }
 		expect(room.WarningMask).toBe(2)
 
 		// The mask can carry an optional free-text CustomWarning alongside it.
@@ -3874,7 +4524,9 @@ describe('rooms endpoints', () => {
 		)
 		expect(custom).toMatchObject({ success: true })
 		expect(custom.value).toMatchObject({ WarningMask: 63, CustomWarning: 'slfkjsdf' })
-		const withCustom = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as {
+		const withCustom = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			WarningMask: number
 			CustomWarning: string
 		}
@@ -3882,7 +4534,9 @@ describe('rooms endpoints', () => {
 
 		// Omitting customWarning leaves the existing text untouched (partial update).
 		await putForm('/rooms/2/warning', { warningMask: '7' }, '1')
-		const kept = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as { CustomWarning: string }
+		const kept = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as { CustomWarning: string }
 		expect(kept.CustomWarning).toBe('slfkjsdf')
 
 		// The co-owner (account 2, Role 30) may also set it.
@@ -3910,14 +4564,18 @@ describe('rooms endpoints', () => {
 			.bind(2)
 			.first<{ data: string }>()
 		expect(raw!.data).toContain('"CloningAllowed":false')
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as {
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			CloningAllowed: boolean
 		}
 		expect(room.CloningAllowed).toBe(false)
 
 		// The co-owner (account 2) may re-enable it.
 		await putForm('/rooms/2/cloning', { cloningAllowed: 'True' }, '2')
-		const reenabled = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as {
+		const reenabled = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			CloningAllowed: boolean
 		}
 		expect(reenabled.CloningAllowed).toBe(true)
@@ -3947,7 +4605,9 @@ describe('rooms endpoints', () => {
 			SupportsJuniors: true,
 		})
 
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as {
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			SupportsScreens: boolean
 			SupportsWalkVR: boolean
 			SupportsTeleportVR: boolean
@@ -3964,7 +4624,9 @@ describe('rooms endpoints', () => {
 
 	it('PUT /rooms/:id/loadscreen replaces the load screen (auth-gated, owner/co-owner-only)', async () => {
 		const screensOf = async (): Promise<Array<Record<string, unknown>>> => {
-			const room = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as {
+			const room = (await (
+				await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+			).json()) as {
 				LoadScreens?: Array<Record<string, unknown>>
 			}
 			return room.LoadScreens ?? []
@@ -4024,12 +4686,129 @@ describe('rooms endpoints', () => {
 		const priv = await envOf(await putForm('/rooms/2/accessibility', { accessibility: '0' }, '1'))
 		expect(priv).toMatchObject({ success: true, error: '' })
 		expect(priv.value?.Accessibility).toBe(0)
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as { Accessibility: number }
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as { Accessibility: number }
 		expect(room.Accessibility).toBe(0)
 
 		// The co-owner (account 2) may set it back to public (1).
 		const pub = await envOf(await putForm('/rooms/2/accessibility', { accessibility: '1' }, '2'))
 		expect(pub.value?.Accessibility).toBe(1)
+	})
+
+	it('PUT /rooms/:id/accessibility lets staff unpublish a room they hold no role on (audited)', async () => {
+		const staffPut = async (roles: string[], accessibility: string) =>
+			envOf(
+				await SELF.fetch(`${ORIGIN}/rooms/2/accessibility`, {
+					method: 'PUT',
+					headers: {
+						...(await bearer('997', ['gameClient', ...roles])),
+						'Content-Type': 'application/x-www-form-urlencoded',
+					},
+					body: new URLSearchParams({ accessibility }).toString(),
+				})
+			)
+		const before = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
+			Accessibility: number
+		}
+
+		expect((await staffPut(['moderator'], '0')).value?.Accessibility).toBe(0)
+		expect((await staffPut(['developer'], String(before.Accessibility))).value?.Accessibility).toBe(
+			before.Accessibility
+		)
+
+		const { results: audit } = await env.DB.prepare(
+			'SELECT player_id, data FROM audit_log WHERE action = ?1 ORDER BY audit_log_id'
+		)
+			.bind('room_accessibility')
+			.all<{ player_id: number; data: string }>()
+		expect(audit).toHaveLength(2)
+		expect(audit[0].player_id).toBe(997)
+		expect(JSON.parse(audit[0].data)).toMatchObject({
+			roomId: 2,
+			from: before.Accessibility,
+			to: 0,
+		})
+	})
+
+	it('PUT /rooms/:id/image lets staff set a room they hold no role on (audited)', async () => {
+		const imageName = 'staffset0000000000000000000000000.jpg'
+		const put = async (roles: string[]) =>
+			bodyOf(
+				await SELF.fetch(`${ORIGIN}/rooms/2/image`, {
+					method: 'PUT',
+					headers: {
+						...(await bearer('997', ['gameClient', ...roles])),
+						'Content-Type': 'application/x-www-form-urlencoded',
+					},
+					body: new URLSearchParams({ imageName }).toString(),
+				})
+			)
+		// A plain player is still refused; a moderator isn't.
+		expect(await put([])).toMatchObject({ Success: false, ErrorId: 'Rooms.NotOwner' })
+		expect(await put(['moderator'])).toMatchObject({ Success: true })
+
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as { ImageName: string }
+		expect(room.ImageName).toBe(imageName)
+
+		const { results: audit } = await env.DB.prepare(
+			'SELECT player_id, data FROM audit_log WHERE action = ?1'
+		)
+			.bind('room_image')
+			.all<{ player_id: number; data: string }>()
+		expect(audit).toHaveLength(1)
+		expect(audit[0].player_id).toBe(997)
+		expect(JSON.parse(audit[0].data)).toMatchObject({ roomId: 2, to: imageName })
+	})
+
+	it('POST /rooms/:id/subrooms/:sid/data lets staff save into a room they hold no role on (audited)', async () => {
+		const save = {
+			SubRoomData: { Filename: 'b84167b16796452ab70ee8a6a5b1dc5f', Hash: null },
+			Description: 'restored by staff',
+			AutoPublish: true,
+		}
+		const post = async (roles: string[]) =>
+			SELF.fetch(`${ORIGIN}/rooms/2/subrooms/2/data`, {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					...(await bearer('997', ['gameClient', ...roles])),
+				},
+				body: JSON.stringify(save),
+			})
+		expect((await post([])).status).toBe(403)
+
+		const res = await post(['developer'])
+		expect(res.status).toBe(200)
+		const body = (await res.json()) as {
+			success: boolean
+			value: { subRoomDataSave: { subRoomDataSaveId: number } }
+		}
+		expect(body.success).toBe(true)
+		const sub = (await subRoomOf(2, 2)) as {
+			CreatorAccountId: number | null
+			CurrentSave: { DataBlob: string } | null
+		}
+		expect(sub.CurrentSave?.DataBlob).toBe(save.SubRoomData.Filename)
+		// The save doesn't make the staff member the subroom's creator.
+		expect(sub.CreatorAccountId).not.toBe(997)
+
+		const { results: audit } = await env.DB.prepare(
+			'SELECT player_id, data FROM audit_log WHERE action = ?1'
+		)
+			.bind('room_save')
+			.all<{ player_id: number; data: string }>()
+		expect(audit).toHaveLength(1)
+		expect(audit[0].player_id).toBe(997)
+		expect(JSON.parse(audit[0].data)).toMatchObject({
+			roomId: 2,
+			subRoomId: 2,
+			saveId: body.value.subRoomDataSave.subRoomDataSaveId,
+		})
 	})
 
 	it('there is no GET for a single subroom — only the room carries them', async () => {
@@ -4083,7 +4862,9 @@ describe('rooms endpoints', () => {
 		// The room's own fields are read first: a save is a revision of a SUBROOM and must
 		// leave them alone. `Description` in the body is the save comment, not the room's
 		// description — that is `PUT /rooms/:id/description`'s to set.
-		const before = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as {
+		const before = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			Description: string
 			PersistenceVersion: number
 		}
@@ -4107,6 +4888,7 @@ describe('rooms endpoints', () => {
 
 		// The save is a camelCase projection, NOT the PascalCase CurrentSave shape.
 		expect(saved.value.subRoomDataSave).toEqual({
+			referencedUnityAssetIds: [],
 			persistenceVersion: 41,
 			omVersion: 0,
 			ugcSubVersion: 0,
@@ -4139,7 +4921,11 @@ describe('rooms endpoints', () => {
 			DataBlob: '5c618c920f6247efb8327e327d0b4417',
 			DataBlobHash: null,
 		})
-		expect(await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()).toMatchObject({
+		expect(
+			await (
+				await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+			).json()
+		).toMatchObject({
 			DataBlob: '5c618c920f6247efb8327e327d0b4417',
 			DataBlobHash: null,
 		})
@@ -4177,7 +4963,9 @@ describe('rooms endpoints', () => {
 		// room's own fields are untouched — a save must never rewrite the room.
 		expect(sub.CurrentSave.Description).toBe('mydescription here')
 		expect(sub).toMatchObject({ PersistenceVersion: 41, InventionUsage: 'CAE=' })
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as {
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			Description: string
 			PersistenceVersion: number
 			InventionUsage?: string
@@ -4207,7 +4995,9 @@ describe('rooms endpoints', () => {
 		// the key must be PRESENT — the seeded rooms predate it and have no such field in
 		// their stored blob. `in` rather than a value check: absent and null differ here.
 		// Room 3 is seeded and never saved by another test (room 2 is the save fixture).
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/3`)).json()) as {
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/3`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			SubRooms: Array<Record<string, unknown>>
 		}
 		expect(room.SubRooms.length).toBeGreaterThan(0)
@@ -4334,7 +5124,9 @@ describe('rooms endpoints', () => {
 		expect('UnityAssetId' in live.CurrentSave!).toBe(false)
 
 		// It's on the room read too — that's what the loader actually fetches.
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/5`)).json()) as {
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/5`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			SubRooms: Array<{ SubRoomId: number; CurrentSave: { SubRoomDataSaveId: number } | null }>
 		}
 		expect(room.SubRooms.find((s) => s.SubRoomId === 5)!.CurrentSave!.SubRoomDataSaveId).toBe(
@@ -4379,8 +5171,12 @@ describe('rooms endpoints', () => {
 		expect(foreign.success).toBe(false)
 		expect(foreign.error).toBe('That save does not exist!')
 
-		// Co-owners may save but not publish.
+		// Co-owners may publish too — whoever may save decides what goes live — and a
+		// stranger may not.
 		expect(((await (await publish(firstId, '2')).json()) as { success: boolean }).success).toBe(
+			true
+		)
+		expect(((await (await publish(firstId, '999')).json()) as { success: boolean }).success).toBe(
 			false
 		)
 	})
@@ -4590,7 +5386,9 @@ describe('rooms endpoints', () => {
 				'SELECT tag, is_primary_genre FROM room_tag WHERE room_id = 4 AND is_primary_genre = 1'
 			).all<{ tag: string; is_primary_genre: number }>()
 		).toMatchObject({ results: [{ tag: 'rro', is_primary_genre: 1 }] })
-		const read = (await (await SELF.fetch(`${ORIGIN}/rooms/4`)).json()) as {
+		const read = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/4`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			Tags: Array<{ Tag: string; IsPrimaryGenre?: boolean }>
 		}
 		expect(read.Tags.filter((t) => t.IsPrimaryGenre).map((t) => t.Tag)).toEqual(['rro'])
@@ -4742,7 +5540,9 @@ describe('rooms endpoints', () => {
 		expect(tagRow).toEqual({ tag: 'ghostly', type: 0 })
 
 		// And the read re-attaches it, so the client sees an unchanged DTO.
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as {
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			Tags: Array<{ Tag: string; Type: number }>
 		}
 		expect(room.Tags).toContainEqual({ Tag: 'ghostly', Type: 0 })
@@ -4840,7 +5640,7 @@ describe('rooms endpoints', () => {
 		expect(await count()).toBe(0)
 	})
 
-	it('PUT /rooms/:id/name is auth-gated, owner-only, unique, and persists', async () => {
+	it('PUT /rooms/:id/name is auth-gated, owner/co-owner-only, unique, and persists', async () => {
 		// No token → 401 (auth gate).
 		expect((await putForm('/rooms/2/name', { name: 'Whatever' })).status).toBe(401)
 		// Wrong owner / unknown room → Success:false envelopes.
@@ -5035,13 +5835,13 @@ describe('rooms endpoints', () => {
 		// A manager gets the WHOLE table — a row per permission for every role tier, grouped
 		// by role — because the permissions screen reads each cell from the row at exactly
 		// that role. Nothing is stored on subroom 2 here, so every row is a default
-		// (`Override: false`): co-owner and creator rows True, the rest False.
-		const roles = [0, 10, 20, 30, 255]
+		// (`Override: true` on the resolved wire table): manager rows True, the rest False.
+		const roles = [0, 10, 20, 25, 30, 255]
 		for (const table of [await tableFor(1), await tableFor(2)]) {
-			expect(table.length).toBe(30)
+			expect(table.length).toBe(36)
 			expect(table.map((p) => p.Role)).toEqual(roles.flatMap((r) => Array<number>(6).fill(r)))
 			for (const p of table) {
-				expect(p).toMatchObject({ Override: false, Value: p.Role >= 30 ? 'True' : 'False' })
+				expect(p).toMatchObject({ Override: true, Value: p.Role >= 30 ? 'True' : 'False' })
 			}
 		}
 		await env.DB.prepare('DELETE FROM presence WHERE account_id IN (1, 2)').run()
@@ -5116,7 +5916,11 @@ describe('rooms endpoints', () => {
 			return body.Results[0]!.Stats
 		}
 		const direct = async (): Promise<Stats> =>
-			((await (await SELF.fetch(`${ORIGIN}/rooms/15`)).json()) as { Stats: Stats }).Stats
+			(
+				(await (
+					await SELF.fetch(`${ORIGIN}/rooms/15`, { headers: await bearer('1', ['developer']) })
+				).json()) as { Stats: Stats }
+			).Stats
 		const interact = async (player: string, action: string, method: string) =>
 			SELF.fetch(`${ORIGIN}/rooms/15/interactionby/me/${action}`, {
 				method,
@@ -5264,7 +6068,7 @@ describe('rooms endpoints', () => {
 		expect(visited).toEqual([])
 	})
 
-	it('PUT /rooms/:id/subrooms/:sid/modify is auth-gated, owner-only, and persists subroom settings', async () => {
+	it('PUT /rooms/:id/subrooms/:sid/modify is auth-gated, owner/co-owner-only, and persists subroom settings', async () => {
 		const fields = { name: 'MyCoolSubroom', accessibility: '1', maxPlayers: '20' }
 		// No token → 401 (auth gate).
 		expect((await putForm('/rooms/2/subrooms/2/modify', fields)).status).toBe(401)
@@ -5428,6 +6232,200 @@ describe('rooms endpoints', () => {
 			return env.Error
 		}
 
+		it('pushes changed permissions without synthesizing edit restrictions', async () => {
+			await permissionsIn(2, 2)
+			await permissionsIn(747, 3)
+			const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+			await hub.fetch('http://do/all', { method: 'DELETE' })
+			await putPermissions(
+				'/rooms/2/subrooms/2/permissions',
+				[{ Permission: 'CAN_SAVE_INVENTIONS', Role: 30, Override: true, Type: 0, Value: 'False' }],
+				'2'
+			)
+			const frames = await (
+				await hub.fetch('http://do/all')
+			).json<
+				Array<{
+					playerId: number
+					notificationType: string
+					data: { Permissions: Permission[] }
+				}>
+			>()
+			const update = frames.find(
+				(f) => f.playerId === 2 && f.notificationType === NotificationType.PhotonAccessToken
+			)
+			expect(update).toBeDefined()
+			expect(cell(update!.data.Permissions, 'CAN_SAVE_INVENTIONS', 30)).toMatchObject({
+				Value: 'False',
+				Override: true,
+			})
+			expect(update!.data.Permissions.some((p) => p.Permission === 'CAN_EDIT_ROOM_ROLES')).toBe(
+				false
+			)
+			expect(frames.some((f) => f.playerId === 747)).toBe(false)
+			expect(valueOf(await permissionsIn(2, 2), 'CAN_SAVE_INVENTIONS', 30)).toBe('False')
+			await putPermissions(
+				'/rooms/2/subrooms/2/permissions',
+				[{ Permission: 'CAN_SAVE_INVENTIONS', Role: 30, Override: false, Type: 0, Value: 'True' }],
+				'2'
+			)
+			await clearPresence(2)
+			await clearPresence(747)
+		})
+
+		it('returns a saved Contributor permission at role 25 in the live push and reload', async () => {
+			await permissionsIn(2, 2)
+			const entry = {
+				Permission: 'CAN_EDIT_ROOM_ROLES',
+				Role: 25,
+				Override: true,
+				Type: 0,
+				Value: 'True',
+			}
+			const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+			await hub.fetch('http://do/all', { method: 'DELETE' })
+			await putPermissions('/rooms/2/subrooms/2/permissions', [entry], '2')
+			expect(cell(await permissionsIn(2, 2), 'CAN_EDIT_ROOM_ROLES', 25)).toEqual(entry)
+			const frames = await (
+				await hub.fetch('http://do/all')
+			).json<
+				Array<{
+					playerId: number
+					notificationType: string
+					data: { Permissions: Permission[] }
+				}>
+			>()
+			const frame = frames.find(
+				(f) => f.playerId === 2 && f.notificationType === NotificationType.PhotonAccessToken
+			)
+			expect(cell(frame!.data.Permissions, 'CAN_EDIT_ROOM_ROLES', 25)).toEqual(entry)
+			await putPermissions('/rooms/2/subrooms/2/permissions', [{ ...entry, Override: false }], '2')
+			expect((await permissionsIn(2, 2)).some((p) => p.Permission === 'CAN_EDIT_ROOM_ROLES')).toBe(
+				false
+			)
+			await clearPresence(2)
+		})
+
+		it('does not revoke co-owner editing when Contributor editing is toggled off', async () => {
+			await permissionsIn(2, 2)
+			const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+			const entry = {
+				Permission: 'CAN_EDIT_ROOM_ROLES',
+				Role: 25,
+				Override: true,
+				Type: 0,
+				Value: 'True',
+			}
+			for (const value of ['True', 'False', 'True', 'False']) {
+				await hub.fetch('http://do/all', { method: 'DELETE' })
+				await putPermissions('/rooms/2/subrooms/2/permissions', [{ ...entry, Value: value }], '2')
+				const reloaded = await permissionsIn(2, 2)
+				expect(cell(reloaded, entry.Permission, 25)).toMatchObject({ Value: value, Override: true })
+				for (const role of [30, 255]) {
+					expect(cell(reloaded, entry.Permission, role)).toMatchObject({
+						Value: 'True',
+						Override: true,
+					})
+				}
+				const frames = await (
+					await hub.fetch('http://do/all')
+				).json<
+					Array<{
+						playerId: number
+						notificationType: string
+						data: { Permissions: Permission[] }
+					}>
+				>()
+				const update = frames.find(
+					(f) => f.playerId === 2 && f.notificationType === NotificationType.PhotonAccessToken
+				)
+				expect(cell(update!.data.Permissions, entry.Permission, 30)).toMatchObject({
+					Value: 'True',
+					Override: true,
+				})
+				// Native reader uses the lower role when Override is false, even if
+				// the row carries Value=True. Assert the effective value, not just Value.
+				const contributor = cell(update!.data.Permissions, entry.Permission, 25)!
+				const coOwner = cell(update!.data.Permissions, entry.Permission, 30)!
+				expect(coOwner.Override ? coOwner.Value : contributor.Value).toBe('True')
+			}
+			await putPermissions('/rooms/2/subrooms/2/permissions', [{ ...entry, Override: false }], '2')
+			await clearPresence(2)
+		})
+
+		it('keeps every role independent when Contributor booleans, integers and lists change or clear', async () => {
+			await setRoles()
+			const subRoomId = Number(
+				(await createSubRoom(env.DB, 2, 1, 'PermissionIsolation'))!.subRoom.SubRoomId
+			)
+			const path = `/rooms/2/subrooms/${subRoomId}/permissions`
+			const tiers = [0, 10, 20, 25, 30, 255]
+			const specs = [
+				...[
+					'CAN_USE_MAKER_PEN',
+					'CAN_USE_ROOM_RESET_BUTTON',
+					'CAN_USE_DELETE_ALL_BUTTON',
+					'CAN_SAVE_INVENTIONS',
+					'CAN_SPAWN_INVENTIONS',
+					'CAN_USE_PLAY_GIZMOS_TOGGLE',
+					'CAN_EDIT_ROOM_ROLES',
+					'CAN_TALK',
+					'CAN_INVITE',
+				].map((Permission) => ({ Permission, Type: 0, values: ['False', 'True'] })),
+				{ Permission: 'VOTE_KICK_PERMISSION', Type: 1, values: ['0', '2'] },
+				{ Permission: 'AUTO_ASSIGNED_GAME_ROLES', Type: 2, values: ['[]', '["builder"]'] },
+			]
+			for (const spec of specs) {
+				const rows = tiers.map((Role, i) => ({
+					Permission: spec.Permission,
+					Type: spec.Type,
+					Role,
+					Override: true,
+					Value: spec.values[i % 2]!,
+				}))
+				await putPermissions(path, rows, '2')
+				expect(cell(await permissionsIn(748, subRoomId), spec.Permission, 10)).toMatchObject({
+					Type: spec.Type,
+					Value: spec.values[1],
+				})
+				const before = (await permissionsIn(749, subRoomId)).filter(
+					(p) => p.Permission === spec.Permission && p.Role !== 25
+				)
+				for (const Value of spec.values) {
+					await putPermissions(path, [{ ...rows[3]!, Value }], '2')
+					const after = await permissionsIn(749, subRoomId)
+					expect(after.filter((p) => p.Permission === spec.Permission && p.Role !== 25)).toEqual(
+						before
+					)
+					expect(cell(after, spec.Permission, 25)).toMatchObject({ Value, Override: true })
+				}
+				await putPermissions(path, [{ ...rows[3]!, Override: false }], '2')
+				const cleared = await permissionsIn(749, subRoomId)
+				expect(cleared.filter((p) => p.Permission === spec.Permission && p.Role !== 25)).toEqual(
+					before
+				)
+				expect(cell(cleared, spec.Permission, 25)).toMatchObject({
+					Override: true,
+					Value:
+						spec.Type === 1
+							? '0'
+							: spec.Type === 2
+								? '[]'
+								: spec.Permission === 'CAN_TALK'
+									? 'True'
+									: 'False',
+				})
+				await putPermissions(
+					path,
+					rows.map((r) => ({ ...r, Override: false })),
+					'2'
+				)
+			}
+			await clearPresence(749)
+			await clearPresence(748)
+			await deleteSubRoom(env.DB, 2, subRoomId)
+		}, 60_000)
+
 		it('is auth-gated and open to the room’s managers only', async () => {
 			const body = [
 				{ Permission: 'CAN_SAVE_INVENTIONS', Role: 30, Override: false, Type: 0, Value: 'True' },
@@ -5510,26 +6508,18 @@ describe('rooms endpoints', () => {
 				'1'
 			)
 			const after = await permissionsIn(743, 2)
-			expect(after.find((p) => p.Permission === 'CAN_INVITE')).toBeUndefined()
-			expect(after.length).toBe(6)
-			// The co-owner is a manager and reads the whole table: that entry at its own role
-			// with `Override: true`, inherited (`false`) by the creator above it, and absent
-			// below it where nothing reaches — a pair the defaults don't carry has no cell.
+			expect(after.find((p) => p.Permission === 'CAN_INVITE')).toMatchObject({ Value: 'False' })
+			expect(after.length).toBe(7)
 			await setRoles()
 			const coOwner = await permissionsIn(749, 2)
-			expect(cell(coOwner, 'CAN_INVITE', 30)).toMatchObject({ Override: true, Value: 'True' })
-			expect(cell(coOwner, 'CAN_INVITE', 255)).toMatchObject({ Override: false, Value: 'True' })
-			expect(coOwner.filter((p) => p.Permission === 'CAN_INVITE').map((p) => p.Role)).toEqual([
-				30, 255,
-			])
-			// And the Role 0 grant stored above: its own cell overridden, every tier above
-			// inheriting it — except Role 30, where the envelope test stored its own entry.
-			expect(cell(coOwner, 'CAN_SPAWN_INVENTIONS', 0)).toMatchObject({ Override: true })
-			expect(cell(coOwner, 'CAN_SPAWN_INVENTIONS', 30)).toMatchObject({ Override: true })
-			for (const at of [10, 20, 255]) {
+			for (const at of [0, 10, 20, 25, 30, 255]) {
+				expect(cell(coOwner, 'CAN_INVITE', at)).toMatchObject({
+					Override: true,
+					Value: at === 30 ? 'True' : 'False',
+				})
 				expect(cell(coOwner, 'CAN_SPAWN_INVENTIONS', at)).toMatchObject({
-					Override: false,
-					Value: 'True',
+					Override: true,
+					Value: [0, 30, 255].includes(at) ? 'True' : 'False',
 				})
 			}
 		})
@@ -5551,15 +6541,15 @@ describe('rooms endpoints', () => {
 				Type: 0,
 				Value: 'True',
 			})
-			// Nothing reaches "everyone", so there is no Role 0 cell; the tiers above inherit.
-			expect(cell(creator, 'CAN_SELF_REVIVE', 0)).toBeUndefined()
+			// Unrelated roles retain their own defaults.
+			expect(cell(creator, 'CAN_SELF_REVIVE', 0)).toMatchObject({ Value: 'False', Override: true })
 			expect(cell(creator, 'CAN_SELF_REVIVE', 255)).toMatchObject({
-				Override: false,
+				Override: true,
 				Value: 'True',
 			})
-			// A default cell is NOT an override — otherwise un-checking it could never stick.
+			// Wire defaults are active; clearing still deletes only the stored pair.
 			expect(cell(creator, 'CAN_USE_DELETE_ALL_BUTTON', 10)).toMatchObject({
-				Override: false,
+				Override: true,
 				Value: 'False',
 			})
 			// The host themself (not a manager) gets only their own rows, at 0 and 10.
@@ -5577,7 +6567,7 @@ describe('rooms endpoints', () => {
 			await env.DB.prepare('DELETE FROM presence WHERE account_id = 1').run()
 		})
 
-		it('a stored entry at the caller’s role beats one below it, and revokes a default', async () => {
+		it('an exact-role override revokes only the selected role default', async () => {
 			// Take the maker pen away from co-owners, while everyone may spawn inventions.
 			await putPermissions(
 				'/rooms/2/subrooms/2/permissions',
@@ -5590,18 +6580,16 @@ describe('rooms endpoints', () => {
 				Value: 'False',
 			})
 			expect(cell(coOwner, 'CAN_SPAWN_INVENTIONS', 30)).toMatchObject({ Value: 'True' })
-			// The revocation reaches the creator's cell too (the highest lower role with an
-			// entry) — but account 1 is a dev account, whose own-role maker pen nothing takes.
+			// The creator keeps its independent default and global maker pen.
 			expect(valueOf(await permissionsIn(1, 2), 'CAN_USE_MAKER_PEN', 255)).toBe('True')
 
-			// A Host (Role 10) sits between: the Role 0 grant reaches them, the Role 30
-			// revocation does not, and their own default is no maker pen either way.
+			// Host permissions are independent of visitor grants and co-owner revocations.
 			const host = await permissionsIn(748, 2)
-			expect(host.map((p) => p.Role).filter((r) => r === 10).length).toBe(6)
-			expect(valueOf(host, 'CAN_SPAWN_INVENTIONS')).toBe('True')
+			expect(host.map((p) => p.Role).filter((r) => r === 10).length).toBe(7)
+			expect(valueOf(host, 'CAN_SPAWN_INVENTIONS')).toBe('False')
 			expect(valueOf(host, 'CAN_USE_MAKER_PEN')).toBe('False')
 			expect(valueOf(host, 'CAN_USE_DELETE_ALL_BUTTON')).toBe('False')
-			// Now the creator opens the delete-all button to hosts and up.
+			// Now the creator opens the delete-all button to hosts only.
 			await putPermissions(
 				'/rooms/2/subrooms/2/permissions',
 				[
@@ -5616,7 +6604,7 @@ describe('rooms endpoints', () => {
 				'1'
 			)
 			expect(valueOf(await permissionsIn(748, 2), 'CAN_USE_DELETE_ALL_BUTTON')).toBe('True')
-			// Which reaches a co-owner (above 10) but not a visitor (below it).
+			// The co-owner retains its own True default; visitors retain False.
 			expect(valueOf(await permissionsIn(749, 2), 'CAN_USE_DELETE_ALL_BUTTON', 30)).toBe('True')
 			expect(valueOf(await permissionsIn(749, 2), 'CAN_USE_DELETE_ALL_BUTTON', 0)).toBe('False')
 			expect(valueOf(await permissionsIn(743, 2), 'CAN_USE_DELETE_ALL_BUTTON')).toBe('False')
@@ -5654,10 +6642,10 @@ describe('rooms endpoints', () => {
 			).toBe(200)
 
 			// The row is gone, and the co-owner has their default maker pen again — a default
-			// cell, no longer an override.
+			// cell, active on the wire but no longer stored.
 			expect(await stored()).toBe(0)
 			expect(cell(await permissionsIn(749, 2), 'CAN_USE_MAKER_PEN', 30)).toMatchObject({
-				Override: false,
+				Override: true,
 				Value: 'True',
 			})
 
@@ -5667,7 +6655,7 @@ describe('rooms endpoints', () => {
 				[{ Permission: 'CAN_INVITE', Role: 0, Override: false, Type: 0, Value: 'True' }],
 				'1'
 			)
-			expect((await permissionsIn(743, 2)).length).toBe(6)
+			expect((await permissionsIn(743, 2)).length).toBe(7)
 		})
 
 		it('scopes the table to its subroom', async () => {
@@ -5725,7 +6713,7 @@ describe('rooms endpoints', () => {
 		})
 	})
 
-	it('POST /rooms/:id/subrooms/:sid/clone is auth-gated, owner-only, and copies the subroom', async () => {
+	it('POST /rooms/:id/subrooms/:sid/clone is auth-gated, owner/co-owner only, and copies the subroom', async () => {
 		const clone = async (roomId: number, subRoomId: number, sub?: string) =>
 			SELF.fetch(`${ORIGIN}/rooms/${roomId}/subrooms/${subRoomId}/clone`, {
 				method: 'POST',
@@ -5748,7 +6736,9 @@ describe('rooms endpoints', () => {
 
 		const before = new Set(
 			(
-				(await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as { SubRooms: SubRoom[] }
+				(await (
+					await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+				).json()) as { SubRooms: SubRoom[] }
 			).SubRooms.map((s) => s.SubRoomId)
 		)
 
@@ -5767,9 +6757,18 @@ describe('rooms endpoints', () => {
 		expect(await subRoomOf(2, added[0]!.SubRoomId)).toMatchObject({
 			SubRoomId: added[0]!.SubRoomId,
 		})
+
+		// A CoOwner (account 2 holds Role 30 in the seeded rooms) may clone too; the copy is
+		// theirs, and the room's creator stays account 1.
+		const coOwnerBody = await envelope(await clone(2, 2, '2'))
+		expect(coOwnerBody.success).toBe(true)
+		const known = new Set([...before, added[0]!.SubRoomId])
+		const coOwnerAdded = coOwnerBody.value!.SubRooms.filter((s) => !known.has(s.SubRoomId))
+		expect(coOwnerAdded).toHaveLength(1)
+		expect(coOwnerAdded[0]!.CreatorAccountId).toBe(2)
 	})
 
-	it('PUT /rooms/:id/max_player_calculation_mode stores the mode without touching MaxPlayers', async () => {
+	it('PUT /rooms/:id/max_player_calculation_mode stores the mode; MaxPlayers is derived on read', async () => {
 		await seedRoomWithSubRooms(env.DB, {
 			RoomId: 720,
 			Name: 'CapMode',
@@ -5811,18 +6810,26 @@ describe('rooms endpoints', () => {
 			expect(await envelope(res)).toMatchObject({ Value: null, Success: false, error_id: null })
 		}
 
-		// A co-owner sets it by NAME (what the client sends). Stored as the ordinal, and
-		// MaxPlayers is left exactly as it was — the mode is a setting, not a recompute.
+		// A co-owner sets it by NAME (what the client sends). Stored as the ordinal; the stored
+		// MaxPlayers is untouched, and the SERVED one is derived — neither subroom is public, so
+		// "only entry" counts them all, and the smallest is 4.
 		const res = await put(720, 'OnlyEntrySubrooms', '1')
 		expect(res.status).toBe(200)
 		const body = await envelope(res)
 		expect(body).toMatchObject({ Success: true, Error: null, error_id: null })
-		expect(body.Value).toMatchObject({ RoomId: 720, MaxPlayerCalculationMode: 1, MaxPlayers: 12 })
-		const stored = (await (await SELF.fetch(`${ORIGIN}/rooms/720`)).json()) as {
+		expect(body.Value).toMatchObject({ RoomId: 720, MaxPlayerCalculationMode: 1, MaxPlayers: 4 })
+		expect(
+			await env.DB.prepare(
+				"SELECT json_extract(data, '$.MaxPlayers') AS max FROM room WHERE room_id = 720"
+			).first()
+		).toEqual({ max: 12 })
+		const stored = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/720`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			MaxPlayerCalculationMode: number
 			MaxPlayers: number
 		}
-		expect(stored).toMatchObject({ MaxPlayerCalculationMode: 1, MaxPlayers: 12 })
+		expect(stored).toMatchObject({ MaxPlayerCalculationMode: 1, MaxPlayers: 4 })
 
 		// Case-insensitive names and the bare ordinal are accepted too.
 		expect(
@@ -5937,7 +6944,7 @@ describe('rooms endpoints', () => {
 		expect(dupes).toBe(1)
 	})
 
-	it('POST /rooms/:id/subrooms creates a new subroom (auth-gated, owner-only, fresh id)', async () => {
+	it('POST /rooms/:id/subrooms creates a new subroom (auth-gated, owner/co-owner-only, fresh id)', async () => {
 		const create = async (roomId: number, name: string, sub?: string) =>
 			SELF.fetch(`${ORIGIN}/rooms/${roomId}/subrooms`, {
 				method: 'POST',
@@ -5995,7 +7002,7 @@ describe('rooms endpoints', () => {
 		expect(fetched.UnitySceneId).toBe(roomScene)
 	})
 
-	it('DELETE /rooms/:id/subrooms/:sid removes a subroom (auth-gated, owner-only, not the last)', async () => {
+	it('DELETE /rooms/:id/subrooms/:sid removes a subroom (auth-gated, owner/co-owner-only, not the last)', async () => {
 		const del = async (roomId: number, subRoomId: number, sub?: string) =>
 			SELF.fetch(`${ORIGIN}/rooms/${roomId}/subrooms/${subRoomId}`, {
 				method: 'DELETE',
@@ -6401,6 +7408,29 @@ describe('rooms endpoints', () => {
 			expect(await (await post(`target=win&version=227&id=${A}`)).json()).toEqual([])
 			expect(await (await post('')).json()).toEqual([])
 		})
+
+		// Rec Room Studio's form of the lookup, made per invention asset as it opens a room.
+		it('GET /unity_assets/:id/:target/:version answers one bare entry', async () => {
+			const one = (path: string) => SELF.fetch(`${ORIGIN}/unity_assets/${path}`)
+			const res = await one(`${B.toUpperCase()}/0/5`)
+			expect(res.status).toBe(200)
+			expect(await res.json()).toEqual({
+				UnityAssetId: B,
+				Target: 0,
+				Version: 5,
+				Filename: '2026-10-05/b-v5',
+				Hash: 'b-v5-hash',
+			})
+			// The editor always asks for version 5; a build at another version still answers.
+			expect(await (await one(`${A}/0/5`)).json()).toMatchObject({ Target: 0, Version: 227 })
+			expect(await (await one(`${A}/2/5`)).json()).toMatchObject({
+				Filename: '2026-10-05/quest-a',
+			})
+			// No build at all, none on this target, or a target that isn't a number.
+			expect((await one(`${C}/0/5`)).status).toBe(404)
+			expect((await one(`${B}/2/5`)).status).toBe(404)
+			expect((await one(`${A}/win/5`)).status).toBe(404)
+		})
 	})
 
 	it('GET /openapi.json documents every route', async () => {
@@ -6453,11 +7483,13 @@ describe('rooms endpoints', () => {
 			'GET /rooms/search',
 			'GET /rooms/search/name',
 			'GET /rooms/visitedby/me',
+			'GET /rooms/visitedby/me/count',
 			'GET /rooms/visitedby/{playerId}',
 			'GET /rooms/{roomId}',
 			'GET /rooms/{roomId}/bans',
 			'GET /rooms/{roomId}/bans/history',
 			'GET /rooms/{roomId}/bans/{playerId}/isBanned',
+			'GET /rooms/{roomId}/boosts/count',
 			'GET /rooms/{roomId}/boosts/{playerId}/count',
 			'GET /rooms/{roomId}/experience',
 			'GET /rooms/{roomId}/experience/player',
@@ -6471,9 +7503,11 @@ describe('rooms endpoints', () => {
 			'GET /rooms/{roomId}/subrooms/{subRoomId}/unityasset',
 			'GET /roomserver/rooms/createdby/me',
 			'GET /showcase/{playerId}',
+			'GET /unity_assets/{unityAssetId}/{target}/{version}',
 			'POST /rooms/bulk',
 			'POST /rooms/create',
 			'POST /rooms/{roomId}/bans',
+			'POST /rooms/{roomId}/boosts/counts',
 			'POST /rooms/{roomId}/clone',
 			'POST /rooms/{roomId}/experience',
 			'POST /rooms/{roomId}/experience/player',
@@ -6481,11 +7515,13 @@ describe('rooms endpoints', () => {
 			'POST /rooms/{roomId}/subrooms',
 			'POST /rooms/{roomId}/subrooms/{subRoomId}/clone',
 			'POST /rooms/{roomId}/subrooms/{subRoomId}/data',
+			'POST /rooms/{roomId}/subrooms/{subRoomId}/datasaves/{saveId}/requestAutomatedModeration',
 			'POST /rooms/{roomId}/subrooms/{subRoomId}/move',
 			'POST /rooms/{roomId}/subrooms/{subRoomId}/publish_save',
 			'POST /unity_assets/baked/bulk',
 			'PUT /dormroom/me',
 			'PUT /rooms/{roomId}/accessibility',
+			'PUT /rooms/{roomId}/anticheat',
 			'PUT /rooms/{roomId}/cloning',
 			'PUT /rooms/{roomId}/creator',
 			'PUT /rooms/{roomId}/description',
@@ -6661,7 +7697,9 @@ describe('studio room bundles', () => {
 			}
 		}
 		for (const target of [0, 2]) {
-			const response = await SELF.fetch(`${ORIGIN}/rooms/9901?unityAssetTarget=${target}`)
+			const response = await SELF.fetch(`${ORIGIN}/rooms/9901?unityAssetTarget=${target}`, {
+				headers: await bearer('1', ['developer']),
+			})
 			const room = (await response.json()) as {
 				SubRooms: Array<{
 					CurrentSave: {
@@ -6728,7 +7766,9 @@ describe('studio room bundles', () => {
 	it('loads baked bundles onto the room and serves the unity asset', async () => {
 		await reset()
 
-		const before = (await (await SELF.fetch(`${ORIGIN}/rooms/9901`)).json()) as {
+		const before = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/9901`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			SubRooms: Array<{ CurrentSave: { UnitySubAssets: unknown[] } }>
 		}
 		expect(before.SubRooms[0]!.CurrentSave.UnitySubAssets).toEqual([])
@@ -6736,7 +7776,9 @@ describe('studio room bundles', () => {
 		await storeFiles()
 
 		type Baked = { Target: number; Filename: string; Hash: string; Version: number }
-		const loaded = (await (await SELF.fetch(`${ORIGIN}/rooms/9901`)).json()) as {
+		const loaded = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/9901`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			SubRooms: Array<{
 				CurrentSave: {
 					UnitySubAssets: Baked[]
@@ -6765,18 +7807,24 @@ describe('studio room bundles', () => {
 		])
 
 		const quest = (await (
-			await SELF.fetch(`${ORIGIN}/rooms/9901?unityAssetTarget=2`)
+			await SELF.fetch(`${ORIGIN}/rooms/9901?unityAssetTarget=2`, {
+				headers: await bearer('1', ['developer']),
+			})
 		).json()) as typeof loaded
 		expect(quest.SubRooms[0]!.CurrentSave.UnitySubAssets.map((asset) => asset.Target)).toEqual([2])
 
 		const pc = (await (
-			await SELF.fetch(`${ORIGIN}/rooms/9901?unityAssetTarget=0`)
+			await SELF.fetch(`${ORIGIN}/rooms/9901?unityAssetTarget=0`, {
+				headers: await bearer('1', ['developer']),
+			})
 		).json()) as typeof loaded
 		expect(pc.SubRooms[0]!.CurrentSave.UnitySubAssets.map((asset) => asset.Filename)).toEqual([
 			winName,
 		])
 
-		const maker = (await (await SELF.fetch(`${ORIGIN}/rooms/9902`)).json()) as typeof loaded
+		const maker = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/9902`, { headers: await bearer('1', ['developer']) })
+		).json()) as typeof loaded
 		expect(maker.SubRooms[0]!.CurrentSave.UnitySubAssets).toEqual([])
 
 		const meta = await SELF.fetch(
@@ -6907,8 +7955,11 @@ describe('studio room bundles', () => {
 			expect(room.SubRooms[0]!.CurrentSave.UnitySubAssets, query).toEqual([])
 		}
 
-		const saveId = ((await (await SELF.fetch(`${ORIGIN}/rooms/9901`)).json()) as Loaded)
-			.SubRooms[0]!.CurrentSave.SubRoomDataSaveId
+		const saveId = (
+			(await (
+				await SELF.fetch(`${ORIGIN}/rooms/9901`, { headers: await bearer('1', ['developer']) })
+			).json()) as Loaded
+		).SubRooms[0]!.CurrentSave.SubRoomDataSaveId
 		const detail = await SELF.fetch(`${ORIGIN}/rooms/9901/subrooms/99011/saves/${saveId}`, {
 			headers: await bearer('1'),
 		})
@@ -6930,9 +7981,9 @@ describe('studio room bundles', () => {
 	})
 })
 
-// Room and subroom names take letters, digits and underscores, at most 32 (see
-// `roomNameRejection` in @repo/domain — usernames are held to the narrower rule, with no
-// underscore). All four routes that take a player-supplied name enforce it, and each
+// Room and subroom names take letters, digits, dashes, underscores and commas, at most 32
+// (see `roomNameRejection` in @repo/domain — usernames are held to the narrower rule, with
+// none of the punctuation). All four routes that take a player-supplied name enforce it, and each
 // keeps its OWN refusal shape: the create
 // paths answer the lowercase `{ success, error, value }` envelope, the two settings
 // routes answer `{ Success, ErrorId, Error }` with the same `Rooms.InvalidName` id they
@@ -6963,7 +8014,9 @@ describe('room name validation', () => {
 			const res = await post('/rooms/2/clone', { name }, '1')
 			const body = (await res.json()) as { success: boolean; error: string; value: unknown }
 			expect(body.success, name).toBe(false)
-			expect(body.error).toMatch(/letters, numbers and underscores|at most 32 characters/)
+			expect(body.error).toMatch(
+				/letters, numbers, dashes, underscores and commas|at most 32 characters/
+			)
 			expect(body.value).toBeNull()
 		}
 	})
@@ -6974,12 +8027,16 @@ describe('room name validation', () => {
 			const body = (await res.json()) as { Success: boolean; ErrorId: string; Error: string }
 			expect(body.Success, name).toBe(false)
 			expect(body.ErrorId).toBe('Rooms.InvalidName')
-			expect(body.Error).toMatch(/letters, numbers and underscores|at most 32 characters/)
+			expect(body.Error).toMatch(
+				/letters, numbers, dashes, underscores and commas|at most 32 characters/
+			)
 		}
 
 		// Unchanged: the refusals above never reached the write.
-		const room = (await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json()) as { Name: string }
-		expect(room.Name).not.toMatch(/[^A-Za-z0-9_]/)
+		const room = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json()) as { Name: string }
+		expect(room.Name).not.toMatch(/[^A-Za-z0-9_,-]/)
 	})
 
 	it('refuses a bad name when creating or modifying a subroom', async () => {
@@ -6987,7 +8044,9 @@ describe('room name validation', () => {
 			const created = await post('/rooms/2/subrooms', { name }, '1')
 			const env1 = (await created.json()) as { success: boolean; error: string }
 			expect(env1.success, name).toBe(false)
-			expect(env1.error).toMatch(/letters, numbers and underscores|at most 32 characters/)
+			expect(env1.error).toMatch(
+				/letters, numbers, dashes, underscores and commas|at most 32 characters/
+			)
 
 			const modified = await put(
 				'/rooms/2/subrooms/2/modify',
@@ -7000,8 +8059,8 @@ describe('room name validation', () => {
 		}
 	})
 
-	it('accepts a 32-character name, and an underscore where a space is refused', async () => {
-		for (const name of ['a'.repeat(32), 'Laser_Tag']) {
+	it('accepts a 32-character name, and a dash, underscore or comma where a space is refused', async () => {
+		for (const name of ['a'.repeat(32), 'Laser_Tag', 'Laser-Tag', 'Lasers,Tags']) {
 			const res = await post('/rooms/2/subrooms', { name }, '1')
 			const body = (await res.json()) as {
 				success: boolean
@@ -7277,7 +8336,9 @@ describe('Studio room management contracts', () => {
 			body: 'name=Second',
 		})
 		expect(added.status).toBe(200)
-		const lookup = await SELF.fetch(`${ORIGIN}/rooms/${Number(room.RoomId)}?include=525581`)
+		const lookup = await SELF.fetch(`${ORIGIN}/rooms/${Number(room.RoomId)}?include=525581`, {
+			headers: await bearer('1', ['developer']),
+		})
 		const refreshed = await lookup.json<
 			Room & { SubRooms: Array<{ SubRoomId: number; CurrentSave: unknown }> }
 		>()
@@ -7304,7 +8365,9 @@ describe('Studio room management contracts', () => {
 			)
 			expect(saved.status).toBe(200)
 			const updated = await (
-				await SELF.fetch(`${ORIGIN}/rooms/${Number(room.RoomId)}?include=525581`)
+				await SELF.fetch(`${ORIGIN}/rooms/${Number(room.RoomId)}?include=525581`, {
+					headers: await bearer('1', ['developer']),
+				})
 			).json<Room & { SubRooms: Array<{ CurrentSave: unknown }> }>()
 			expect(updated.SubRooms[0]!.CurrentSave).toMatchObject({ OMVersion: 197, UgcSubVersion: 3 })
 		}
@@ -7335,7 +8398,18 @@ describe('Studio room management contracts', () => {
 			body: 'name=Second',
 		})
 		expect(added.status).toBe(200)
-		const lookup = await SELF.fetch(`${ORIGIN}/rooms?name=StudioFreshR1&include=525581`)
+		// Unpublished: a name lookup finds it for its owner, not for anyone else.
+		const anonymous = await SELF.fetch(`${ORIGIN}/rooms?name=StudioFreshR1&include=525581`)
+		expect(await anonymous.json()).toBeNull()
+		expect((await SELF.fetch(`${ORIGIN}/rooms/${roomId}`)).status).toBe(404)
+		const stranger = { headers: await bearer('999') }
+		expect((await SELF.fetch(`${ORIGIN}/rooms/${roomId}`, stranger)).status).toBe(404)
+		expect(
+			(await SELF.fetch(`${ORIGIN}/rooms/${roomId}`, { headers: await bearer('880') })).status
+		).toBe(200)
+		const lookup = await SELF.fetch(`${ORIGIN}/rooms?name=StudioFreshR1&include=525581`, {
+			headers: await bearer('880'),
+		})
 		const room = await lookup.json<Room & { SubRooms: Array<{ SubRoomId: number }> }>()
 		expect(room.SubRooms).toEqual([
 			expect.objectContaining({
@@ -7372,7 +8446,9 @@ describe('Studio room management contracts', () => {
 	})
 
 	it('saves the Studio age rating through v2 restrictions with ownership checks', async () => {
-		const before = await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json<Room>()
+		const before = await (
+			await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+		).json<Room>()
 		const update = async (body: string, account?: string) =>
 			SELF.fetch(`${ORIGIN}/rooms/2/v2/restrictions`, {
 				method: 'PUT',
@@ -7402,8 +8478,64 @@ describe('Studio room management contracts', () => {
 			Error: 'Invalid age rating.',
 			Value: null,
 		})
-		expect((await (await SELF.fetch(`${ORIGIN}/rooms/2`)).json<Room>()).AgeRating).toBe(1)
+		expect(
+			(
+				await (
+					await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1', ['developer']) })
+				).json<Room>()
+			).AgeRating
+		).toBe(1)
 		await update('ageRating=2&supportsWalkVR=True', '1')
+	})
+
+	it('accepts game enum names and Studio numeric age ratings with locomotion changes', async () => {
+		const update = async (ageRating: string, enabled: boolean) =>
+			SELF.fetch(`${ORIGIN}/rooms/2/v2/restrictions`, {
+				method: 'PUT',
+				headers: await bearer('1'),
+				body: new URLSearchParams({
+					ageRating,
+					supportsScreens: String(enabled),
+					supportsWalkVR: String(enabled),
+					supportsTeleportVR: String(enabled),
+				}),
+			})
+		for (const [name, rating] of [
+			['None', 0],
+			['AllAges', 1],
+			['Age13Plus', 2],
+		] as const) {
+			for (const age of [name, String(rating)]) {
+				for (const enabled of [false, true]) {
+					const result = await update(age, enabled)
+					expect(result.status).toBe(200)
+					expect(await result.json()).toMatchObject({
+						Success: true,
+						Error: null,
+						Value: {
+							AgeRating: rating,
+							SupportsScreens: enabled,
+							SupportsWalkVR: enabled,
+							SupportsTeleportVR: enabled,
+						},
+					})
+				}
+			}
+		}
+		for (const invalid of ['', '99', 'allages', 'Unknown', 'toString', '__proto__']) {
+			expect(await (await update(invalid, false)).json()).toEqual({
+				Success: false,
+				Error: 'Invalid age rating.',
+				Value: null,
+			})
+		}
+		const saved = await SELF.fetch(`${ORIGIN}/rooms/2`, { headers: await bearer('1') })
+		expect(await saved.json()).toMatchObject({
+			AgeRating: 2,
+			SupportsScreens: true,
+			SupportsWalkVR: true,
+			SupportsTeleportVR: true,
+		})
 	})
 
 	it('does not advertise an archived baked asset as editable source', async () => {
@@ -7440,7 +8572,9 @@ describe('Studio room management contracts', () => {
 			(await SELF.fetch(`${ORIGIN}/rooms/91004/subrooms/91004/unityasset?unityAssetId=${id}`))
 				.status
 		).toBe(404)
-		const original = (await (await SELF.fetch(`${ORIGIN}/rooms/91004`)).json()) as {
+		const original = (await (
+			await SELF.fetch(`${ORIGIN}/rooms/91004`, { headers: await bearer('1', ['developer']) })
+		).json()) as {
 			SubRooms: Array<{ CurrentSave: Record<string, unknown> }>
 		}
 		expect(original.SubRooms[0]!.CurrentSave.UnityAssetId).toBe(id)
@@ -7453,18 +8587,31 @@ describe('Studio room management contracts', () => {
 			Roles: [],
 			SubRooms: [{ SubRoomId: 91005, Name: 'Home', CurrentSave: null }],
 		})
-		const id = '22222222-3333-4444-8555-666666666666'
 		const saved = await SELF.fetch(`${ORIGIN}/rooms/91005/subrooms/91005/data`, {
 			method: 'POST',
 			headers: { ...(await bearer('880')), 'Content-Type': 'application/json' },
 			body: JSON.stringify({
-				UnityAssetId: id,
 				UnityAsset: { Filename: 'manifest.json', Hash: 'source-hash' },
 				SubRoomData: { Filename: 'maker.room' },
 				AutoPublish: true,
 			}),
 		})
 		expect(saved.status).toBe(200)
+		const uploaded = (await saved.json()) as {
+			value: { subRoomDataSave: { unityAssetId: string } }
+		}
+		const id = uploaded.value.subRoomDataSave.unityAssetId
+		expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+		const reused = await SELF.fetch(`${ORIGIN}/rooms/91005/subrooms/91005/data`, {
+			method: 'POST',
+			headers: { ...(await bearer('880')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				UnityAssetId: id,
+				SubRoomData: { Filename: 'later.room' },
+				AutoPublish: true,
+			}),
+		})
+		expect(reused.status).toBe(200)
 		const source = await (
 			await SELF.fetch(`${ORIGIN}/rooms/91005/subrooms/91005/unityasset?unityAssetId=${id}`)
 		).json()
@@ -7480,6 +8627,9 @@ describe('Studio room management contracts', () => {
 			})
 		).json()) as { Results: Array<Record<string, unknown>> }
 		expect(history.Results[0]).toMatchObject({
+			UnityAssetId: id,
+		})
+		expect(history.Results[1]).toMatchObject({
 			UnityAssetId: id,
 			SavedOnPlatform: null,
 			SavedOnDeviceClass: null,
@@ -7582,6 +8732,156 @@ describe('Studio source revision permissions', () => {
 	})
 })
 
+it('retains Studio invention dependencies through room save and reload without a root Studio build', async () => {
+	const roomId = 987690
+	const assetId = '55555555-3333-4444-8555-666666666666'
+	await seedRoomWithSubRooms(env.DB, {
+		RoomId: roomId,
+		Name: 'InventionDependencySave',
+		CreatorAccountId: roomId,
+		IsDorm: true,
+		SubRooms: [{ SubRoomId: roomId, Name: 'Home', CurrentSave: null }],
+	})
+	for (const target of [0, 2])
+		await putUnityAsset(env.DB, {
+			UnityAssetId: assetId,
+			Target: target,
+			Version: 5,
+			Filename: `studio/123/${assetId}.${target}.assetbundle`,
+			Hash: `hash-${target}`,
+		})
+	const root = `${ORIGIN}/rooms/${roomId}/subrooms/${roomId}`
+	const save = async (ids: string[]) => {
+		const r = await SELF.fetch(root + '/data', {
+			method: 'POST',
+			headers: { ...(await bearer(String(roomId))), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				SubRoomData: { Filename: 'invention-scene.room' },
+				ReferencedUnityAssetIds: ids,
+			}),
+		})
+		expect(r.status).toBe(200)
+		return (await r.json()) as {
+			value: { subRoomDataSave: { subRoomDataSaveId: number; referencedUnityAssetIds: string[] } }
+		}
+	}
+	const saved = await save([assetId])
+	expect(saved.value.subRoomDataSave.referencedUnityAssetIds).toEqual([assetId])
+	const room = await getRoomById(env.DB, roomId)
+	expect((room!.SubRooms as Array<{ CurrentSave: unknown }>)[0]!.CurrentSave).toMatchObject({
+		ReferencedUnityAssetIds: [assetId],
+	})
+	for (const target of [0, 2]) {
+		const response = await SELF.fetch(
+			`${root}/saves/${saved.value.subRoomDataSave.subRoomDataSaveId}?unityAssetTarget=${target}`,
+			{ headers: await bearer(String(roomId)) }
+		)
+		expect(await response.json()).toMatchObject({
+			UnityAssetId: null,
+			UnitySubAssets: [],
+			ReferencedUnityAssetIds: [assetId],
+			ReferencedUnityAssets: [
+				{
+					UnityAssetId: assetId,
+					UnityAsset: `studio/123/${assetId}.${target}.assetbundle`,
+					UnityAssetHash: `hash-${target}`,
+				},
+			],
+		})
+	}
+	const repeated = await save([assetId, assetId.toUpperCase()])
+	const deduplicated = await SELF.fetch(
+		`${root}/saves/${repeated.value.subRoomDataSave.subRoomDataSaveId}?unityAssetTarget=0`,
+		{ headers: await bearer(String(roomId)) }
+	)
+	expect(await deduplicated.json()).toMatchObject({
+		ReferencedUnityAssets: [{ UnityAssetId: assetId, UnityAssetHash: 'hash-0' }],
+	})
+	await save([])
+	const cleared = await getRoomById(env.DB, roomId)
+	expect((cleared!.SubRooms as Array<{ CurrentSave: unknown }>)[0]!.CurrentSave).toMatchObject({
+		ReferencedUnityAssetIds: [],
+		ReferencedUnityAssets: [],
+	})
+})
+
+it('reviews Studio saves for invention creation without publishing drafts or overriding staff', async () => {
+	const roomId = 987680
+	const subRoomId = 987680
+	await seedRoomWithSubRooms(env.DB, {
+		RoomId: roomId,
+		Name: 'StudioInventionReview',
+		CreatorAccountId: 987680,
+		Roles: [{ AccountId: 987681, Role: 30 }],
+		SubRooms: [{ SubRoomId: subRoomId, Name: 'Home', CurrentSave: null }],
+	})
+	const root = `${ORIGIN}/rooms/${roomId}/subrooms/${subRoomId}`
+	const save = async (autoPublish: boolean) => {
+		const response = await SELF.fetch(root + '/data', {
+			method: 'POST',
+			headers: { ...(await bearer('987680')), 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				UnityAssetId: '44444444-3333-4444-8555-666666666666',
+				UnityAsset: { Filename: 'review-source.json', Hash: 'source-hash' },
+				AutoPublish: autoPublish,
+			}),
+		})
+		const body = (await response.json()) as {
+			value: { subRoomDataSave: { subRoomDataSaveId: number } }
+		}
+		return body.value.subRoomDataSave.subRoomDataSaveId
+	}
+	const currentId = await save(true)
+	const draftId = await save(false)
+	const review = async (id: number, account?: string, prefix = root) =>
+		SELF.fetch(`${prefix}/datasaves/${id}/requestAutomatedModeration`, {
+			method: 'POST',
+			headers: account ? await bearer(account) : {},
+		})
+	expect((await review(currentId)).status).toBe(401)
+	expect((await review(currentId, '987682')).status).toBe(403)
+	expect(
+		(await review(currentId, '987680', `${ORIGIN}/rooms/1/subrooms/${subRoomId}`)).status
+	).toBe(404)
+	expect((await review(99999999, '987680')).status).toBe(404)
+	for (const id of [currentId, currentId, draftId]) {
+		const response = await review(id, '987681')
+		expect(response.status).toBe(200)
+		expect(await response.json()).toMatchObject({
+			success: true,
+			value: {
+				RoomId: roomId,
+				SubRooms: [
+					{
+						LastModeratedSaveModerationState: 2,
+						StagedSubRoomDataSaveId: draftId,
+						CurrentSave: { SubRoomDataSaveId: currentId, ModerationState: 2 },
+					},
+				],
+			},
+		})
+	}
+	const detail = await SELF.fetch(root + `/saves/${draftId}`, { headers: await bearer('987680') })
+	expect(await detail.json()).toMatchObject({
+		ModerationState: 2,
+		UnityAssetId: '44444444-3333-4444-8555-666666666666',
+	})
+	for (const state of [3, 4, 5, 6]) {
+		await env.DB.prepare(
+			"UPDATE subroom_save SET data=json_set(data, '$.ModerationState', ?1) WHERE sub_room_data_save_id=?2"
+		)
+			.bind(state, draftId)
+			.run()
+		expect((await review(draftId, '987680')).status).toBe(200)
+		const stored = await env.DB.prepare(
+			"SELECT json_extract(data, '$.ModerationState') AS state FROM subroom_save WHERE sub_room_data_save_id=?1"
+		)
+			.bind(draftId)
+			.first<{ state: number }>()
+		expect(stored!.state).toBe(state)
+	}
+})
+
 it('omits hydrated Badges when persisting a room settings edit', async () => {
 	await seedRoomWithSubRooms(env.DB, {
 		RoomId: 987670,
@@ -7635,9 +8935,56 @@ it("GET /rooms/:id hydrates the room's published badges", async () => {
 	])
 	// Twice: the second read takes the path that remembers the table exists.
 	for (let i = 0; i < 2; i++) {
-		const res = await SELF.fetch(`${ORIGIN}/rooms/987671`)
+		const res = await SELF.fetch(`${ORIGIN}/rooms/987671`, {
+			headers: await bearer('1', ['developer']),
+		})
 		expect(res.status).toBe(200)
 		const room = (await res.json()) as { Badges: Array<{ CustomAvatarItemId: string }> }
 		expect(room.Badges.map((b) => b.CustomAvatarItemId)).toEqual(['badge-published'])
 	}
+})
+
+describe('room boosts', () => {
+	it('serves active boost counts: the room, one player, several players, and BoostCount', async () => {
+		const day = 24 * 60 * 60 * 1000
+		const insert = env.DB.prepare(
+			`INSERT INTO room_boost (room_id, account_id, request_id, amount, created_at)
+			 VALUES (1, ?1, ?2, ?3, ?4)`
+		)
+		await env.DB.batch([
+			insert.bind(900, 'boost-a', 3, new Date().toISOString()),
+			insert.bind(901, 'boost-b', 1, new Date(Date.now() - day).toISOString()),
+			// Older than the 30-day window: no longer active.
+			insert.bind(900, 'boost-c', 5, new Date(Date.now() - 40 * day).toISOString()),
+		])
+		const get = async (path: string) => (await SELF.fetch(`${ORIGIN}${path}`)).json()
+
+		expect(await get('/rooms/1/boosts/count')).toBe(4)
+		expect(await get('/rooms/99999999/boosts/count')).toBe(0)
+		expect(await get('/rooms/1/boosts/900/count')).toBe(3)
+		expect(await get('/rooms/1/boosts/902/count')).toBe(0)
+
+		// `id` repeated in a form body; junk skipped, duplicates merged, 0 kept.
+		const counts = async (body: string, roomId = 1) =>
+			(
+				await SELF.fetch(`${ORIGIN}/rooms/${roomId}/boosts/counts`, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+					body,
+				})
+			).json()
+		expect(await counts('id=900&id=901&id=902&id=abc&id=900')).toEqual({
+			'900': 3,
+			'901': 1,
+			'902': 0,
+		})
+		expect(await counts('')).toEqual({})
+		expect(await counts('id=900', 99999999)).toEqual({ '900': 0 })
+
+		// Every room read carries the active count as BoostCount.
+		expect(((await get('/rooms/1')) as { BoostCount: number }).BoostCount).toBe(4)
+		expect(((await get('/rooms/2')) as { BoostCount: number }).BoostCount).toBe(0)
+
+		await env.DB.prepare('DELETE FROM room_boost WHERE room_id = 1').run()
+	})
 })

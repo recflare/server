@@ -1,5 +1,11 @@
-import { SELF } from 'cloudflare:test'
-import { describe, expect, it } from 'vitest'
+import { env, SELF } from 'cloudflare:test'
+import { beforeAll, describe, expect, it } from 'vitest'
+
+import { CURATED_LIST_SCHEMA_DDL } from '@repo/domain'
+
+beforeAll(async () => {
+	for (const sql of CURATED_LIST_SCHEMA_DDL) await env.DB.prepare(sql).run()
+})
 
 /** Every layout published in `static/` today. Each is served under its own filename. */
 const PAGE_SOURCES = [
@@ -11,6 +17,9 @@ const PAGE_SOURCES = [
 	'StoreCategories',
 	'StoreFeatured',
 	'StoreClothing',
+	'StoreAppearance',
+	'StoreAccessories',
+	'StoreStyling',
 	'StoreConsumables',
 ]
 
@@ -93,6 +102,26 @@ describe('GET /sections/pagesource/:type', () => {
 				expect(field(section, 'sourceMetadata')).toBeTruthy()
 			}
 		}
+	})
+
+	// Nesting is array order plus `categoryDepth`: a row's parent is the nearest earlier row
+	// one level up. Starting below 0 or skipping a level makes the client's path builder
+	// throw, and its paths are built from `sourceMetadata`, so each must be distinct.
+	it('StoreCategories nests its rows under headings that open a page', async () => {
+		const sections = await pageSource('StoreCategories')
+		let previous = -1
+		for (const section of sections) {
+			const display = JSON.parse(field(section, 'displayMetadata') as string)
+			expect(display.categoryDepth).toBeGreaterThanOrEqual(0)
+			expect(display.categoryDepth).toBeLessThanOrEqual(previous + 1)
+			previous = display.categoryDepth
+			if (field(section, 'source') === 'PageSource') {
+				const page = await pageSource(field(section, 'sourceMetadata') as string)
+				expect(page.length).toBeGreaterThan(0)
+			}
+		}
+		const sources = sections.map((section) => field(section, 'sourceMetadata'))
+		expect(new Set(sources).size).toBe(sources.length)
 	})
 
 	// The asset manifest is case-sensitive and there is no index to fold case against, so
@@ -226,7 +255,7 @@ describe('GET /sections/bulk', () => {
 	it('is also reachable through the page-source route, unfiltered', async () => {
 		const res = await SELF.fetch('https://discovery.example.com/sections/pagesource/sections')
 		expect(res.status).toBe(200)
-		expect((await res.json()) as Section[]).toHaveLength(14)
+		expect((await res.json()) as Section[]).toHaveLength(17)
 	})
 
 	// The response is a SUBSET of the file, so it must never be answered with the file's

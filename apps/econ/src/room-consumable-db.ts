@@ -130,6 +130,48 @@ export async function getRoomConsumable(
 }
 
 /**
+ * Whether anyone OTHER than `ownerId` holds at least one of a listing — the client's "do
+ * non-owners have consumable in inventory", asked before a listing is deleted. A null
+ * `ownerId` (a room with no creator on record) counts every holder.
+ */
+export async function nonOwnersHoldRoomConsumable(
+	db: D1Database,
+	roomConsumableId: string,
+	ownerId: number | null
+): Promise<boolean> {
+	const row = await db
+		.prepare(
+			`SELECT 1 FROM room_inventory
+			 WHERE consumable_id = ?1 AND quantity > 0 AND (?2 IS NULL OR player_id != ?2)
+			 LIMIT 1`
+		)
+		.bind(roomConsumableId, ownerId)
+		.first()
+	return row !== null
+}
+
+/**
+ * Remove a listing AND every player's holding of it, as one batch: an inventory row naming
+ * a listing that no longer exists would be a thing a player owns that cannot be described.
+ * Returns the removed listing, or null when there was none.
+ */
+export async function deleteRoomConsumable(
+	db: D1Database,
+	roomConsumableId: string
+): Promise<RoomConsumable | null> {
+	const [removed] = await db.batch<RoomConsumableRow>([
+		db
+			.prepare(
+				`DELETE FROM room_consumable WHERE room_consumable_id = ?1 RETURNING ${SELECT_COLUMNS}`
+			)
+			.bind(roomConsumableId),
+		db.prepare(`DELETE FROM room_inventory WHERE consumable_id = ?1`).bind(roomConsumableId),
+	])
+	const row = removed.results[0]
+	return row ? toRoomConsumable(row) : null
+}
+
+/**
  * Create a listing, or replace one when `roomConsumableId` names an existing row.
  *
  * One function because the client uses one call for both — a `PUT` whose `RoomConsumableId`

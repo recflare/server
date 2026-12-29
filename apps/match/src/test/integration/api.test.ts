@@ -9,13 +9,17 @@ import { exports } from 'cloudflare:workers'
 import { beforeAll, describe, expect, test } from 'vitest'
 
 import {
+	ACCOUNT_IP_SCHEMA_DDL,
+	AUDIT_LOG_SCHEMA_DDL,
 	countPlayersInInstance,
 	createRoomInstance,
 	EMPTY_INSTANCE_GRACE_SECONDS,
 	GAME_VERSION,
 	getRoomInstance,
+	getStoredRoomInstance,
 	modifySubRoom,
 	PRESENCE_SCHEMA_DDL,
+	RATE_LIMIT_SCHEMA_DDL,
 	recordRoomVisit,
 	ROOM_INSTANCE_SCHEMA_DDL,
 	ROOM_INVITE_SCHEMA_DDL,
@@ -34,6 +38,7 @@ import {
 	SCHEMA_DDL as REPORTS_SCHEMA_DDL,
 } from '../../../../api/src/reports-db'
 import { PLATFORM_SCHEMA_DDL } from '../../../../auth/src/platform-db'
+import { ChatThreadType, createThread, THREAD_SCHEMA_DDL } from '../../../../chat/src/thread-db'
 import { scheduled } from '../../match.app'
 
 import type { Env } from '../../context'
@@ -137,6 +142,34 @@ const TEST_ROOMS = [
 		],
 	},
 	{
+		// Interchangeable arenas: a matchmake naming no subroom joins the busiest one.
+		RoomId: 120,
+		Name: 'Paintball',
+		IsDorm: false,
+		Accessibility: 1,
+		SubRooms: [
+			{ SubRoomId: 120, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 10, Accessibility: 1 },
+			{ SubRoomId: 121, UnitySceneId: SECOND_SUBROOM_SCENE, MaxPlayers: 8, Accessibility: 1 },
+		],
+	},
+	{
+		// Five seats, used only by the party-capacity test.
+		RoomId: 130,
+		Name: 'PartyRoom',
+		IsDorm: false,
+		Accessibility: 1,
+		SubRooms: [{ SubRoomId: 130, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 5 }],
+	},
+	{
+		// Public, 10 seats, used only by the popularity test — so its instance counts are
+		// exactly what that test makes them.
+		RoomId: 66,
+		Name: 'PopularityRoom',
+		IsDorm: false,
+		Accessibility: 1,
+		SubRooms: [{ SubRoomId: 66, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 10 }],
+	},
+	{
 		// One subroom that lets players join a game already under way (like Run The Block's
 		// `TheBlock`) and one that doesn't — in-progress reuse is decided per subroom.
 		RoomId: 88,
@@ -172,13 +205,17 @@ beforeAll(async () => {
 	for (const stmt of ROOM_INVITE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Stats (owned by this worker) — the presence cron samples the online count into it.
 	for (const stmt of STAT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// The audit log (owned by `api`) — the instance clear writes a row to it.
+	for (const stmt of AUDIT_LOG_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 
 	// Accounts table (owned by the auth worker) — dorm creation reads the username
 	// to name the room. Seed the players the dorm tests authenticate as.
 	await env.DB.prepare(
 		`CREATE TABLE IF NOT EXISTS account (
 			data TEXT NOT NULL,
-			account_id INTEGER GENERATED ALWAYS AS (json_extract(data, '$.accountId')) VIRTUAL
+			account_id INTEGER GENERATED ALWAYS AS (json_extract(data, '$.accountId')) VIRTUAL,
+			signup_ip TEXT GENERATED ALWAYS AS (json_extract(data, '$.signupIp')) VIRTUAL,
+			last_login_ip TEXT GENERATED ALWAYS AS (json_extract(data, '$.lastLoginIp')) VIRTUAL
 		)`
 	).run()
 	const insertAccount = env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
@@ -186,6 +223,9 @@ beforeAll(async () => {
 		insertAccount.bind(JSON.stringify({ accountId: 42, username: 'Tester' })),
 		insertAccount.bind(JSON.stringify({ accountId: 43, username: 'Roomie' })),
 	])
+	// Every address an account has been seen from (owned by auth) — the ban check every
+	// matchmake runs reads it beside the blob's two fields.
+	for (const stmt of ACCOUNT_IP_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 
 	// Club tables (owned by the clubs worker) — matchmake/club reads the clubhouse
 	// room and the caller's membership from them.
@@ -270,6 +310,8 @@ beforeAll(async () => {
 		insertEvent.bind(event(10, 2)), // unlisted — listings only, still joinable
 		// A private one in the two-subroom room, pinning the SECOND subroom.
 		insertEvent.bind(event(11, 0, { RoomId: 77, SubRoomId: 35 })),
+		// A multi-instance event that has not ended — the one the broadcast routes run.
+		insertEvent.bind(event(12, 1, { IsMultiInstance: true, EndTime: '2099-01-01T00:00:00Z' })),
 	])
 	const insertAttendee = env.DB.prepare(
 		`INSERT INTO event_attendee (event_id, player_id, status, responded_at)
@@ -307,6 +349,9 @@ beforeAll(async () => {
 	// Platform identity links (owned by the auth worker) — a ban also reaches the
 	// accounts sharing a proven identity with the banned one.
 	for (const stmt of PLATFORM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// Chat threads (owned by the chat worker) — a party is a party thread, and
+	// `ShouldKeepPlayerWithParty` looks its members up there.
+	for (const stmt of THREAD_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Custom avatar items (owned by the api worker) — every room read joins the published
 	// room badges from this table.
 	for (const stmt of CUSTOM_AVATAR_ITEM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -336,10 +381,19 @@ function b64url(input: ArrayBuffer | string): string {
 // `version` mints the `rn.ver` claim auth stamps from the client's posted `ver`; left
 // off, the token carries none — which is what a token issued before the claim carried the
 // client's own build looks like to presence.
-async function bearer(sub = '42', version?: string): Promise<Record<string, string>> {
+async function bearer(
+	sub = '42',
+	version?: string,
+	roles?: string[]
+): Promise<Record<string, string>> {
 	const now = Math.floor(Date.now() / 1000)
 	const signingInput = `${b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))}.${b64url(
-		JSON.stringify({ sub, exp: now + 3600, ...(version && { 'rn.ver': version }) })
+		JSON.stringify({
+			sub,
+			exp: now + 3600,
+			...(version && { 'rn.ver': version }),
+			...(roles && { role: roles }),
+		})
 	)}`
 	const key = await crypto.subtle.importKey(
 		'raw',
@@ -404,6 +458,9 @@ describe('public endpoints', () => {
 				voiceConnectionInfo: null,
 				voiceServerId: null,
 				experiments: null,
+				// The batch lookup's own two: in no room, so both off.
+				hasAntiCheat: false,
+				hasMakerPen: false,
 			},
 		])
 	})
@@ -900,6 +957,87 @@ describe('public endpoints', () => {
 		expect(unknown).toMatchObject({ subRoomId: 34, location: RECCENTER_SCENE })
 	})
 
+	test('default entry skips a private non-entry subroom while explicit travel still reaches it', async () => {
+		const saved = await env.DB.prepare(
+			'SELECT sub_room_id,data FROM subroom WHERE room_id=77'
+		).all<{ sub_room_id: number; data: string }>()
+		try {
+			await env.DB.prepare(
+				"UPDATE subroom SET data=json_set(data,'$.Accessibility',CASE WHEN sub_room_id=34 THEN 0 ELSE 1 END) WHERE room_id=77"
+			).run()
+			for (const [path, expected] of [
+				['/matchmake/v2/room/77/34', 34], // Explicit outside travel is preserved.
+				['/matchmake/v2/room/77', 35],
+				['/matchmake/room/77', 35],
+				['/matchmake/room/77/999', 35],
+				['/matchmake/room/77/34', 34],
+			] as const) {
+				const response = await exports.default.fetch(ORIGIN + path, {
+					method: 'POST',
+					headers: { ...(await bearer('94')), 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: 'JoinMode=0',
+				})
+				expect(response.status).toBe(200)
+				expect(await response.json()).toMatchObject(
+					path.includes('/v2/')
+						? { ErrorCode: 0, RoomInstance: { SubRoomId: expected } }
+						: { errorCode: 0, roomInstance: { subRoomId: expected } }
+				)
+			}
+		} finally {
+			for (const row of saved.results)
+				await env.DB.prepare('UPDATE subroom SET data=? WHERE sub_room_id=?')
+					.bind(row.data, row.sub_room_id)
+					.run()
+		}
+	})
+
+	test('^Paintball with no subroom named joins its busiest arena, not the first', async () => {
+		const matchmake = async (path: string, player: string) => {
+			const res = await exports.default.fetch(ORIGIN + path, {
+				method: 'POST',
+				headers: { ...(await bearer(player)), 'Content-Type': 'application/json' },
+				body: JSON.stringify({ JoinMode: 0 }),
+			})
+			expect(res.status).toBe(200)
+			const body = (await res.json()) as {
+				ErrorCode: number
+				RoomInstance: {
+					RoomInstanceId: number
+					SubRoomId: number
+					Location: string
+					MaxCapacity: number
+				}
+			}
+			expect(body.ErrorCode).toBe(0)
+			return body.RoomInstance
+		}
+
+		// Nobody playing anywhere: the default entrance, as for any room.
+		const lone = await matchmake('/matchmake/v2/room/Paintball', '12001')
+		expect(lone.SubRoomId).toBe(120)
+
+		// Two players head into the second arena by name...
+		const arena = await matchmake('/matchmake/v2/room/120/121', '12002')
+		expect((await matchmake('/matchmake/v2/room/120/121', '12003')).RoomInstanceId).toBe(
+			arena.RoomInstanceId
+		)
+
+		// ...so the next player naming no arena joins them there, with that arena's scene.
+		const joined = await matchmake('/matchmake/v2/room/120', '12004')
+		expect(joined).toMatchObject({
+			RoomInstanceId: arena.RoomInstanceId,
+			SubRoomId: 121,
+			Location: SECOND_SUBROOM_SCENE,
+			MaxCapacity: 8,
+		})
+
+		// An explicitly named arena is still authoritative.
+		expect((await matchmake('/matchmake/v2/room/120/120', '12005')).RoomInstanceId).toBe(
+			lone.RoomInstanceId
+		)
+	})
+
 	test('the /matchmake/v2 routes take a JSON body and answer the PascalCase envelope', async () => {
 		// The newer client posts JSON with real types (JoinMode a number, AdditionalPlayerIds
 		// null when alone) and reads back `ErrorCode`/`CorrelationId`/`RoomInstance`.
@@ -1132,6 +1270,55 @@ describe('public endpoints', () => {
 		expect((await matchmake('/matchmake/club/4')).status).toBe(401)
 	})
 
+	test('a clubhouse in an unpublished room needs a club co-owner with standing on it', async () => {
+		// Which room a club calls its clubhouse is an id a co-owner typed: pointing a club at
+		// somebody else's unpublished room (6, run by 42 and 44) must not be a way into it.
+		const insertClub = env.DB.prepare('INSERT OR IGNORE INTO club (data) VALUES (?1)')
+		const insertMember = env.DB.prepare(
+			'INSERT INTO club_member (club_id, account_id, membership_type) VALUES (?1, ?2, ?3)'
+		)
+		const club = (ClubId: number) =>
+			insertClub.bind(
+				JSON.stringify({
+					ClubId,
+					Name: `Six${ClubId}`,
+					ClubhouseRoomId: 6,
+					Visibility: 1,
+					ClubType: 0,
+				})
+			)
+		await env.DB.batch([
+			club(71),
+			club(72),
+			// Club 71: nobody who runs it has anything to do with room 6.
+			insertMember.bind(71, 9861, 100),
+			insertMember.bind(71, 9862, 10),
+			// Club 72: a co-owner (44) holds a role on room 6 — it is theirs to open.
+			insertMember.bind(72, 9861, 100),
+			insertMember.bind(72, 44, 30),
+			insertMember.bind(72, 9862, 10),
+		])
+		const join = async (path: string, sub: string) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}${path}`, {
+					method: 'POST',
+					headers: { ...(await bearer(sub)), 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: 'JoinMode=0',
+				})
+			).json()) as { errorCode: number; roomInstance: { roomId: number } | null }
+
+		expect(await join('/matchmake/club/71', '9861')).toEqual(refused(25))
+		expect(await join('/matchmake/club/71', '9862')).toEqual(refused(25))
+
+		const member = await join('/matchmake/club/72', '9862')
+		expect(member.errorCode).toBe(0)
+		expect(member.roomInstance).toMatchObject({ roomId: 6 })
+
+		// Leave room 6 as found: later cases count its sessions.
+		await env.DB.prepare('DELETE FROM room_instance WHERE room_id = 6').run()
+		await env.DB.prepare('DELETE FROM presence WHERE account_id IN (9862)').run()
+	})
+
 	test('POST /matchmake/event/:eventId gates a private event on the invite list', async () => {
 		const matchmake = async (path: string, sub?: string) =>
 			exports.default.fetch(`${ORIGIN}${path}`, {
@@ -1240,6 +1427,111 @@ describe('public endpoints', () => {
 			subRoomId: 35,
 			location: SECOND_SUBROOM_SCENE,
 		})
+	})
+
+	test('event sessions are MultiInstanceEvent (6) instances; Tachyon broadcast routes', async () => {
+		const matchmake = async (eventId: number, sub: string) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/matchmake/event/${eventId}`, {
+					method: 'POST',
+					headers: { ...(await bearer(sub)), 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: 'JoinMode=0',
+				})
+			).json()) as {
+				errorCode: number
+				roomInstance: { roomInstanceId: number; roomInstanceType: number; eventId: number }
+			}
+		const tachyonEvent = async (query: string) =>
+			(await (await exports.default.fetch(`${ORIGIN}/tachyon/event?${query}`)).json()) as {
+				eventId: number
+				canBroadcast: boolean
+			}
+		const report = async (sub: string | undefined, body: unknown) =>
+			exports.default.fetch(`${ORIGIN}/tachyon/broadcast`, {
+				method: 'POST',
+				headers: {
+					...(sub === undefined ? {} : await bearer(sub)),
+					'Content-Type': 'application/json',
+				},
+				body: JSON.stringify(body),
+			})
+		const broadcastRow = async () =>
+			env.DB.prepare(
+				'SELECT room_instance_id, broadcaster_id FROM event_broadcast WHERE event_id = ?1'
+			)
+				.bind(12)
+				.first<{ room_instance_id: number; broadcaster_id: number }>()
+
+		// An event's session is type 6 on the wire and in the stored row: the 2026 client only
+		// loads the event behind an instance (and only broadcasts) in one.
+		const live = await matchmake(12, '301')
+		expect(live.errorCode).toBe(0)
+		expect(live.roomInstance).toMatchObject({ eventId: 12, roomInstanceType: 6 })
+		const instance = live.roomInstance.roomInstanceId
+		const stored = await env.DB.prepare(
+			'SELECT room_instance_type FROM room_instance WHERE id = ?1'
+		)
+			.bind(instance)
+			.first<{ room_instance_type: number }>()
+		expect(stored!.room_instance_type).toBe(6)
+		const ended = await matchmake(9, '301')
+		expect(ended.roomInstance.roomInstanceType).toBe(6)
+
+		// The instance's event, and whether an account may broadcast it: the creator of a
+		// multi-instance event that has not ended, nobody else, and no other permission.
+		expect(await tachyonEvent(`instance=${instance}&account=300`)).toEqual({
+			eventId: 12,
+			canBroadcast: true,
+		})
+		expect(await tachyonEvent(`instance=${instance}&account=301`)).toEqual({
+			eventId: 12,
+			canBroadcast: false,
+		})
+		expect(await tachyonEvent(`instance=${instance}`)).toEqual({ eventId: 12, canBroadcast: false })
+		// Event 9 is single-instance and long over: its instance still names it.
+		expect(await tachyonEvent(`instance=${ended.roomInstance.roomInstanceId}&account=300`)).toEqual(
+			{ eventId: 9, canBroadcast: false }
+		)
+		expect(await tachyonEvent('instance=99999999&account=300')).toEqual({
+			eventId: 0,
+			canBroadcast: false,
+		})
+		expect(await tachyonEvent('instance=abc')).toEqual({ eventId: 0, canBroadcast: false })
+
+		// A start from anyone but the creator is refused and records nothing.
+		let res = await report('301', { instance, active: true })
+		expect(await res.json()).toEqual({ eventId: 12, broadcasting: false })
+		expect(await broadcastRow()).toBeNull()
+
+		// The creator's start is the event's broadcast.
+		res = await report('300', { instance, active: true })
+		expect(await res.json()).toEqual({ eventId: 12, broadcasting: true })
+		expect(await broadcastRow()).toEqual({ room_instance_id: instance, broadcaster_id: 300 })
+
+		// A stop names the broadcaster AND the instance: a stale connection's stop from
+		// another instance, or someone else's, leaves it running.
+		await report('300', { instance: instance + 1, active: false })
+		await report('301', { instance, active: false })
+		expect(await broadcastRow()).toEqual({ room_instance_id: instance, broadcaster_id: 300 })
+		res = await report('300', { instance, active: false })
+		expect(await res.json()).toEqual({ eventId: 12, broadcasting: false })
+		expect(await broadcastRow()).toBeNull()
+
+		// The join reset (`joined`, sent from the instance the creator just joined) clears
+		// their broadcast whichever instance it was left running from.
+		await env.DB.prepare(
+			`INSERT INTO event_broadcast (event_id, room_instance_id, broadcaster_id, started_at)
+			 VALUES (12, 777, 300, '2020-11-29T22:00:00Z')`
+		).run()
+		await report('300', { instance, active: false, joined: true })
+		expect(await broadcastRow()).toBeNull()
+
+		// An instance of no event, a bad body, no token.
+		res = await report('300', { instance: 99999999, active: true })
+		expect(await res.json()).toEqual({ eventId: 0, broadcasting: false })
+		expect((await report('300', { instance })).status).toBe(400)
+		expect((await report('300', { active: true })).status).toBe(400)
+		expect((await report(undefined, { instance, active: true })).status).toBe(401)
 	})
 
 	test('POST /matchmake/room/:roomId returns NoSuchRoom for an unknown room', async () => {
@@ -1718,6 +2010,28 @@ describe('auth-gated endpoints', () => {
 		expect(claims['rn.env']).toBe('prod')
 	})
 
+	test('instances created at the same moment each get their own id', async () => {
+		// Two matchmakes that overlap used to read the same `MAX(id) + 1` and the slower
+		// insert failed the unique index, 500ing the matchmake.
+		const created = await Promise.all(
+			Array.from({ length: 8 }, (_, i) =>
+				createRoomInstance(env.DB, {
+					ownerAccountId: 962,
+					roomId: 2,
+					photonRoomId: `concurrent-instance-${i}`,
+					maxCapacity: 12,
+				})
+			)
+		)
+		const ids = created.map((instance) => instance.roomInstanceId)
+		expect(new Set(ids).size).toBe(ids.length)
+		for (const instance of created) {
+			// The id answered is the id stored, under the photon room it was created for.
+			const stored = await getRoomInstance(env.DB, instance.roomInstanceId)
+			expect(stored?.photonRoomId).toBe(instance.photonRoomId)
+		}
+	})
+
 	test('GET /player/connection-info falls back to ?roomInstanceId when presence has no room', async () => {
 		// Player 962 never matchmade, so there's no presence to read the room from; the
 		// param names the instance they're trying to connect to.
@@ -1821,6 +2135,55 @@ describe('auth-gated endpoints', () => {
 			// A player in no instance gets no server, pool or no pool — there is nothing for
 			// them to be on the same server as, and the fields stay empty strings.
 			expect(await voiceFor('973')).toEqual({ voiceConnectionInfo: '', voiceServerId: '' })
+		} finally {
+			env.TACHYON_HOST_PORT = original
+		}
+	})
+
+	test('every instance of one multi-instance event is assigned the same Tachyon server', async () => {
+		// Tachyon mirrors an event's broadcaster and counts its In Event total across the
+		// instances one process hosts, so an event's instances must not be spread over the pool.
+		const original = env.TACHYON_HOST_PORT
+		try {
+			env.TACHYON_HOST_PORT =
+				'198.51.100.10:7777,198.51.100.10:7778,198.51.100.11:7777,198.51.100.12:7777'
+			const voiceFor = async (player: string, roomInstanceId: number) => {
+				const res = await exports.default.fetch(
+					`${ORIGIN}/player/connection-info?roomInstanceId=${roomInstanceId}`,
+					{ headers: await bearer(player) }
+				)
+				return ((await res.json()) as { value: { voiceServerId: string } }).value.voiceServerId
+			}
+			const eventId = 4242
+			const first = await createRoomInstance(env.DB, {
+				ownerAccountId: 974,
+				roomId: 2,
+				photonRoomId: 'tachyon-event-a',
+				maxCapacity: 12,
+				eventId,
+			})
+			const second = await createRoomInstance(env.DB, {
+				ownerAccountId: 975,
+				roomId: 2,
+				photonRoomId: 'tachyon-event-b',
+				maxCapacity: 12,
+				eventId,
+			})
+			expect(second.roomInstanceId).toBe(first.roomInstanceId + 1)
+			const server = `tachyon-${(eventId % 4) + 1}`
+			expect(await voiceFor('974', first.roomInstanceId)).toBe(server)
+			expect(await voiceFor('975', second.roomInstanceId)).toBe(server)
+
+			// An instance that belongs to no event is still spread by its own id.
+			const plain = await createRoomInstance(env.DB, {
+				ownerAccountId: 976,
+				roomId: 2,
+				photonRoomId: 'tachyon-plain',
+				maxCapacity: 12,
+			})
+			expect(await voiceFor('976', plain.roomInstanceId)).toBe(
+				`tachyon-${(plain.roomInstanceId % 4) + 1}`
+			)
 		} finally {
 			env.TACHYON_HOST_PORT = original
 		}
@@ -2035,7 +2398,7 @@ describe('auth-gated endpoints', () => {
 	test('re-matchmaking into your current room returns a different instance (id must change)', async () => {
 		// The client keys the room transition off a changing roomInstanceId; handing back
 		// the instance the player is already in hangs their join. RecCenter (cap 12) so
-		// the instance isn't full — the naive "reuse the oldest joinable" would otherwise
+		// the instance isn't full — the naive "reuse the busiest joinable" would otherwise
 		// return the same id the player already has.
 		const first = await matchmakeInto('2', '950')
 		const second = await matchmakeInto('2', '950')
@@ -2359,6 +2722,93 @@ describe('auth-gated endpoints', () => {
 			await exports.default.fetch(`${ORIGIN}/player?id=9710`)
 		).json()) as Array<{ appVersion: string }>
 		expect(player.appVersion).toBe('20250718.01')
+	})
+
+	// An offline player has no stored build, so the batch lookup shows them on the
+	// VIEWER's build (their token's `rn.ver`) rather than GAME_VERSION. An online
+	// player's own row still wins.
+	test('GET /player reports offline players on the caller’s build', async () => {
+		await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
+			method: 'POST',
+			headers: await bearer('9713', '20250424.01'),
+		})
+		const players = (await (
+			await exports.default.fetch(`${ORIGIN}/player?id=9713&id=9714`, {
+				headers: await bearer('9715', '20250718.01'),
+			})
+		).json()) as Array<{ playerId: number; isOnline: boolean; appVersion: string }>
+		expect(players).toMatchObject([
+			{ playerId: 9713, isOnline: true, appVersion: '20250424.01' },
+			{ playerId: 9714, isOnline: false, appVersion: '20250718.01' },
+		])
+	})
+
+	// The batch lookup also says what each player's room means for them: whether the room's
+	// owner switched anticheat on, and whether the player holds the maker pen there — the
+	// creator by default, anyone else only through an override stored at their role on the
+	// subroom they are standing in.
+	test('GET /player reports the room’s anticheat and the player’s maker pen', async () => {
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: 98_100,
+					Name: 'AnticheatRoom',
+					CreatorAccountId: 9801,
+					hasAnticheat: true,
+				})
+			)
+			.run()
+		await env.DB.batch([
+			env.DB.prepare(
+				'INSERT INTO room_role (account_id, room_id, role) VALUES (9802, 98100, 10), (9805, 98100, 10)'
+			),
+			// Hosts get the pen in subroom 98101 only.
+			env.DB.prepare(
+				`INSERT INTO subroom_permission (sub_room_id, permission, role, type, value)
+				 VALUES (98101, 'CAN_USE_MAKER_PEN', 10, 0, 'True')`
+			),
+		])
+		const standIn = (
+			accountId: number,
+			roomInstance: { roomId: number; subRoomId: number } | null
+		) =>
+			setPresence(env.DB, {
+				accountId,
+				roomInstance,
+				statusVisibility: 0,
+				deviceClass: 0,
+				vrMovementMode: 1,
+				platform: 0,
+				appVersion: '20230414',
+			})
+		await standIn(9801, { roomId: 98_100, subRoomId: 98_101 }) // the creator
+		await standIn(9802, { roomId: 98_100, subRoomId: 98_101 }) // a host, where hosts hold it
+		await standIn(9805, { roomId: 98_100, subRoomId: 98_102 }) // a host, in another subroom
+		await standIn(9803, { roomId: 98_100, subRoomId: 98_101 }) // a visitor
+		await standIn(9806, null) // online, in no room
+
+		const players = (await (
+			await exports.default.fetch(
+				`${ORIGIN}/player?id=9801&id=9802&id=9805&id=9803&id=9806&id=9804`
+			)
+		).json()) as Array<Record<string, unknown>>
+		expect(players).toMatchObject([
+			{ playerId: 9801, hasAntiCheat: true, hasMakerPen: true },
+			{ playerId: 9802, hasAntiCheat: true, hasMakerPen: true },
+			{ playerId: 9805, hasAntiCheat: true, hasMakerPen: false },
+			{ playerId: 9803, hasAntiCheat: true, hasMakerPen: false },
+			{ playerId: 9806, isOnline: true, hasAntiCheat: false, hasMakerPen: false },
+			{ playerId: 9804, isOnline: false, hasAntiCheat: false, hasMakerPen: false },
+		])
+
+		// Switched off by the owner, it reads false for everyone in the room.
+		await env.DB.prepare(
+			"UPDATE room SET data = json_set(data, '$.hasAnticheat', json('false')) WHERE room_id = 98100"
+		).run()
+		const [creator] = (await (
+			await exports.default.fetch(`${ORIGIN}/player?id=9801`)
+		).json()) as Array<Record<string, unknown>>
+		expect(creator).toMatchObject({ hasAntiCheat: false, hasMakerPen: true })
 	})
 
 	// A player who quit and relaunched on a new build heartbeats with a NEW token against
@@ -2935,6 +3385,31 @@ describe('auth-gated endpoints', () => {
 		expect(instance!.isFull).toBe(false)
 		expect(Number.isNaN(Date.parse(instance!.createdAt))).toBe(false)
 
+		// Staff hold `rooms:moderate`, so a moderator with no role on the room may list it,
+		// and so may a developer, who inherits it. An unknown room is still a 404 for them.
+		for (const roles of [['moderator'], ['developer', 'moderator']]) {
+			const staff = await exports.default.fetch(`${ORIGIN}/room/3/instances`, {
+				headers: await bearer('999', undefined, roles),
+			})
+			expect(staff.status).toBe(200)
+			expect(((await staff.json()) as unknown[]).length).toBe(instances.length)
+		}
+		expect(
+			(
+				await exports.default.fetch(`${ORIGIN}/room/99999/instances`, {
+					headers: await bearer('999', undefined, ['moderator']),
+				})
+			).status
+		).toBe(404)
+		// A non-staff role grants nothing.
+		expect(
+			(
+				await exports.default.fetch(`${ORIGIN}/room/3/instances`, {
+					headers: await bearer('999', undefined, ['influencer']),
+				})
+			).status
+		).toBe(403)
+
 		// The co-owner (account 43, Role 30) may view the instances too.
 		const coOwner = await exports.default.fetch(`${ORIGIN}/room/3/instances`, {
 			headers: await bearer('43'),
@@ -3050,7 +3525,7 @@ describe('auth-gated endpoints', () => {
 
 	test('PUT /roominstance/:id/matchpolicy is set from inside, and Ignore stops matchmaking into it', async () => {
 		// Room 77 subroom 34 — public, 10 seats, nobody's — so whoever stands in an instance
-		// is the one who may set its policy, and matchmaking reuses the oldest open one.
+		// is the one who may set its policy, and matchmaking reuses the busiest open one.
 		const spawn = async (player: string): Promise<number> => {
 			const res = await exports.default.fetch(`${ORIGIN}/matchmake/room/77/34`, {
 				method: 'POST',
@@ -3101,7 +3576,7 @@ describe('auth-gated endpoints', () => {
 		// B's occupant cannot touch A's policy either.
 		expect((await setPolicy(a, '0', '4202')).status).toBe(403)
 
-		// Back to Default, A is the oldest open instance again and is reused.
+		// Back to Default, A ties B on one player each, and as the older it is reused.
 		expect((await setPolicy(a, '0', '4201')).status).toBe(200)
 		expect(await spawn('4203')).toBe(a)
 
@@ -3113,6 +3588,41 @@ describe('auth-gated endpoints', () => {
 		// than a third instance opened.
 		expect((await setPolicy(b, '2', '4202')).status).toBe(200)
 		expect(await spawn('4205')).toBe(a)
+	})
+
+	test('POST /matchmake/room puts a player in the busiest open instance, oldest breaking a tie', async () => {
+		const spawn = async (player: string): Promise<number> => {
+			const res = await exports.default.fetch(`${ORIGIN}/matchmake/room/66/66`, {
+				method: 'POST',
+				headers: await bearer(player),
+			})
+			return ((await res.json()) as { roomInstance: { roomInstanceId: number } }).roomInstance
+				.roomInstanceId
+		}
+		const setPolicy = async (instanceId: number, policy: string, player: string) =>
+			exports.default.fetch(`${ORIGIN}/roominstance/${instanceId}/matchpolicy`, {
+				method: 'PUT',
+				headers: {
+					...(await bearer(player)),
+					'Content-Type': 'application/x-www-form-urlencoded',
+				},
+				body: new URLSearchParams({ policy }).toString(),
+			})
+
+		// A (older) gets one player; hidden behind Ignore, B (newer) gets two.
+		const a = await spawn('4601')
+		expect((await setPolicy(a, '2', '4601')).status).toBe(200)
+		const b = await spawn('4602')
+		expect(b).toBeGreaterThan(a)
+		expect(await spawn('4603')).toBe(b)
+		expect((await setPolicy(a, '0', '4601')).status).toBe(200)
+
+		// Both open and Default: the newer but busier B wins over the older A.
+		expect(await spawn('4604')).toBe(b)
+		// Changing instance excludes the one you're in, so it lands in the next busiest.
+		expect(await spawn('4604')).toBe(a)
+		// Now A and B hold two each — the tie goes to the older, A.
+		expect(await spawn('4605')).toBe(a)
 	})
 
 	test('POST /matchmake/room reuses an in-progress instance only when the subroom supports join-in-progress', async () => {
@@ -3283,6 +3793,17 @@ describe('auth-gated endpoints', () => {
 				body,
 			})
 
+		// The inviter is standing in it — an invite only names a room its sender is in.
+		await setPresence(env.DB, {
+			accountId: 42,
+			roomInstance: instance,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: GAME_VERSION,
+		})
+
 		// The client's exact request: player 42 invites 153 into their instance.
 		const res = await invite(`playerId=153&roomInstanceId=${instance.roomInstanceId}`, '42')
 		expect(res.status).toBe(200)
@@ -3340,6 +3861,54 @@ describe('auth-gated endpoints', () => {
 		expect(after).toHaveLength(1)
 		expect(after[0].data.RoomId).toBeNull()
 		expect(after[0].data.Data).toBe('999999')
+
+		// Nor does a REAL instance the sender isn't standing in stamp its room: the row's
+		// room is a key into that room, so naming somebody else's instance must not mint one
+		// — not for another player, and not for the sender themselves.
+		for (const target of ['153', '199']) {
+			const foreign = await invite(
+				`playerId=${target}&roomInstanceId=${instance.roomInstanceId}`,
+				'199'
+			)
+			expect(foreign.status).toBe(200)
+			expect(await foreign.json()).toMatchObject({ FromPlayerId: 199, RoomId: null })
+		}
+	})
+
+	test('POST /invite naming an unpublished room’s instance from outside opens nothing', async () => {
+		await env.DB.prepare('DELETE FROM room_instance WHERE room_id = 6').run()
+		await env.DB.prepare('DELETE FROM room_invite WHERE to_player_id IN (9871, 9872)').run()
+		const post = async (path: string, sub: string, body: string) =>
+			exports.default.fetch(`${ORIGIN}${path}`, {
+				method: 'POST',
+				headers: { ...(await bearer(sub)), 'Content-Type': 'application/x-www-form-urlencoded' },
+				body,
+			})
+		type Body = { errorCode: number; roomInstance: { roomInstanceId: number } | null }
+
+		// The creator is in their unpublished room, so it has a live instance to name.
+		const own = (await (await post('/matchmake/room/6', '42', 'JoinMode=0')).json()) as Body
+		expect(own.errorCode).toBe(0)
+		const instanceId = own.roomInstance!.roomInstanceId
+
+		// An outsider invites themselves and an accomplice into it: neither gets a key.
+		for (const target of ['9871', '9872']) {
+			const res = await post('/invite', '9871', `playerId=${target}&roomInstanceId=${instanceId}`)
+			expect(await res.json()).toMatchObject({ RoomId: null })
+		}
+		for (const sub of ['9871', '9872']) {
+			expect(await (await post('/matchmake/room/6', sub, 'JoinMode=0')).json()).toEqual(refused(25))
+		}
+
+		// The creator's own invite, sent from inside, still opens it.
+		const real = await post('/invite', '42', `playerId=9872&roomInstanceId=${instanceId}`)
+		expect(await real.json()).toMatchObject({ RoomId: 6 })
+		const guest = (await (await post('/matchmake/room/6', '9872', 'JoinMode=0')).json()) as Body
+		expect(guest.roomInstance?.roomInstanceId).toBe(instanceId)
+
+		// Leave room 6 as found: later cases count its sessions.
+		await env.DB.prepare('DELETE FROM room_instance WHERE room_id = 6').run()
+		await env.DB.prepare('DELETE FROM presence WHERE account_id IN (42, 9872)').run()
 	})
 
 	test('POST /invite picks the invite message type off the token’s build', async () => {
@@ -3355,6 +3924,17 @@ describe('auth-gated endpoints', () => {
 			photonRoomId: crypto.randomUUID(),
 			name: '^RecCenter',
 			maxCapacity: 12,
+		})
+
+		// The inviter is standing in it — an invite only names a room its sender is in.
+		await setPresence(env.DB, {
+			accountId: 42,
+			roomInstance: instance,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: GAME_VERSION,
 		})
 
 		// The one frame an invite from a client on `version` pushes, with the RoomInviteId
@@ -3678,6 +4258,28 @@ describe('auth-gated endpoints', () => {
 		expect((await v2('/matchmake/v2/room/6', '44', 2)).RoomInstance?.RoomId).toBe(6)
 		expect(await v1('/matchmake/room/6', '46', '2')).toEqual(refused(25))
 
+		// Staff holding `rooms:moderate` (moderator and up) enter with no role or invite, on
+		// both spellings of the route.
+		const staffPost = async (path: string, sub: string, roles: string[]) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}${path}`, {
+					method: 'POST',
+					headers: {
+						...(await bearer(sub, undefined, roles)),
+						'Content-Type': 'application/json',
+					},
+					body: JSON.stringify({ JoinMode: 2 }),
+				})
+			).json()) as {
+				roomInstance?: { roomId: number } | null
+				RoomInstance?: { RoomId: number } | null
+			}
+		const viaV1 = await staffPost('/matchmake/room/6', '9882', ['moderator'])
+		expect(viaV1.roomInstance?.roomId).toBe(6)
+		const viaV2 = await staffPost('/matchmake/v2/room/6', '9883', ['developer'])
+		expect(viaV2.RoomInstance?.RoomId).toBe(6)
+		await env.DB.prepare('DELETE FROM presence WHERE account_id IN (9882, 9883)').run()
+
 		// A live room invite INTO THAT ROOM admits the invitee — and is not consumed, so a
 		// retry works. An invite to some other room is no key to this one.
 		await env.DB.prepare(
@@ -3694,6 +4296,186 @@ describe('auth-gated endpoints', () => {
 		// Published rooms are untouched: Unlisted is reachable by whoever holds the id.
 		expect((await v1('/matchmake/room/7', '9880', '1')).roomInstance?.roomId).toBe(7)
 		expect((await v2('/matchmake/v2/room/2', '9880', 2)).RoomInstance?.RoomId).toBe(2)
+	})
+
+	test('POST /matchmake/v2/room/:roomId refuses a stranger an Unlisted player dorm', async () => {
+		// Dorms are stored Unlisted, so the published-room pass let anyone who opened a
+		// stranger's profile matchmake straight into their dorm.
+		await seedRoomWithSubRooms(env.DB, {
+			RoomId: 97_200,
+			Name: "@Owner's Dorm",
+			IsDorm: true,
+			Accessibility: 2,
+			CreatorAccountId: 9890,
+			Roles: [{ AccountId: 9890, Role: 255 }],
+			SubRooms: [{ SubRoomId: 97_200, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 4 }],
+		} as unknown as Record<string, unknown>)
+		const v2 = async (sub: string) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/matchmake/v2/room/97200/97200`, {
+					method: 'POST',
+					headers: { ...(await bearer(sub)), 'Content-Type': 'application/json' },
+					body: JSON.stringify({ JoinMode: 0 }),
+				})
+			).json()) as { ErrorCode: number; RoomInstance: { RoomId: number } | null }
+
+		expect(await v2('9891')).toMatchObject({ ErrorCode: 25, RoomInstance: null })
+		expect((await v2('9890')).RoomInstance?.RoomId).toBe(97_200)
+
+		// An invite into the dorm is the guest's key.
+		await env.DB.prepare(
+			`INSERT INTO room_invite (from_player_id, to_player_id, room_id, created_at)
+			 VALUES (9890, 9891, 97200, ?1)`
+		)
+			.bind(Math.floor(Date.now() / 1000))
+			.run()
+		expect((await v2('9891')).RoomInstance?.RoomId).toBe(97_200)
+		await env.DB.prepare('DELETE FROM room_invite WHERE to_player_id = 9891').run()
+	})
+
+	test('an invited guest already in an unpublished room may move to its other subrooms', async () => {
+		// The invite is spent on the join it authorized (and expires in minutes anyway), so
+		// the next subroom door the guest walks through must be opened by their presence in
+		// the room — not refused RoomIsPrivate.
+		await seedRoomWithSubRooms(env.DB, {
+			RoomId: 97_300,
+			Name: 'PrivateMultiSubroom',
+			Accessibility: 0,
+			CreatorAccountId: 9895,
+			Roles: [{ AccountId: 9895, Role: 255 }],
+			SubRooms: [
+				{ SubRoomId: 97_300, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 4 },
+				{ SubRoomId: 97_301, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 4 },
+			],
+		} as unknown as Record<string, unknown>)
+		const v2 = async (path: string, sub: string) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}${path}`, {
+					method: 'POST',
+					headers: { ...(await bearer(sub)), 'Content-Type': 'application/json' },
+					body: JSON.stringify({ JoinMode: 0 }),
+				})
+			).json()) as { ErrorCode: number; RoomInstance: { RoomId: number; SubRoomId: number } | null }
+
+		await env.DB.prepare(
+			`INSERT INTO room_invite (from_player_id, to_player_id, room_id, created_at)
+			 VALUES (9895, 9896, 97300, ?1)`
+		)
+			.bind(Math.floor(Date.now() / 1000))
+			.run()
+		expect((await v2('/matchmake/v2/room/97300/97300', '9896')).RoomInstance?.RoomId).toBe(97_300)
+		// The invite is gone (spent or swept) — presence in the room is now the key.
+		await env.DB.prepare('DELETE FROM room_invite WHERE to_player_id = 9896').run()
+		expect((await v2('/matchmake/v2/room/97300/97301', '9896')).RoomInstance?.SubRoomId).toBe(
+			97_301
+		)
+
+		// Out of the room, the door closes again.
+		await env.DB.prepare('DELETE FROM presence WHERE account_id = 9896').run()
+		expect(await v2('/matchmake/v2/room/97300/97300', '9896')).toMatchObject({
+			ErrorCode: 25,
+			RoomInstance: null,
+		})
+	})
+
+	test('an event in an unpublished room has its own session, named after the event', async () => {
+		// Room 6 is unpublished: its people share ONE private session. An event held there
+		// must not be that session — joining the room must not land in the event — and the
+		// event's instance carries the event's name, which is all the 2026 status line shows.
+		await env.DB.prepare('DELETE FROM room_instance WHERE room_id = 6').run()
+		await env.DB.prepare('DELETE FROM presence WHERE account_id = 42').run()
+		await env.DB.prepare('INSERT OR IGNORE INTO event (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					PlayerEventId: 13,
+					CreatorPlayerId: 42,
+					ImageName: null,
+					RoomId: 6,
+					SubRoomId: null,
+					ClubId: null,
+					Name: 'Party In Six',
+					Description: '',
+					StartTime: '2020-11-29T22:00:00Z',
+					EndTime: '2099-01-01T00:00:00Z',
+					AttendeeCount: 1,
+					State: 0,
+					Accessibility: 1,
+					IsMultiInstance: true,
+					SupportMultiInstanceRoomChat: true,
+					DefaultBroadcastPermissions: 0,
+					CanRequestBroadcastPermissions: 0,
+				})
+			)
+			.run()
+		type Body = {
+			errorCode: number
+			roomInstance: { roomInstanceId: number; eventId: number; name: string } | null
+		}
+		const join = async (path: string) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}${path}`, {
+					method: 'POST',
+					headers: { ...(await bearer('42')), 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: 'JoinMode=0',
+				})
+			).json()) as Body
+
+		const inEvent = await join('/matchmake/event/13')
+		expect(inEvent.errorCode).toBe(0)
+		expect(inEvent.roomInstance).toMatchObject({ eventId: 13, name: 'Party In Six' })
+		const stored = await env.DB.prepare('SELECT data FROM room_instance WHERE id = ?1')
+			.bind(inEvent.roomInstance!.roomInstanceId)
+			.first<{ data: string }>()
+		expect((JSON.parse(stored!.data) as { name: string }).name).toBe('Party In Six')
+
+		// The room's own session is a different one, named after the room.
+		const inRoom = await join('/matchmake/room/6')
+		expect(inRoom.errorCode).toBe(0)
+		expect(inRoom.roomInstance!.eventId).toBe(0)
+		expect(inRoom.roomInstance!.roomInstanceId).not.toBe(inEvent.roomInstance!.roomInstanceId)
+		expect(inRoom.roomInstance!.name).not.toBe('Party In Six')
+
+		// And back to the event lands in the event's session again, not the room's.
+		const back = await join('/matchmake/event/13')
+		expect(back.roomInstance).toMatchObject({
+			roomInstanceId: inEvent.roomInstance!.roomInstanceId,
+			eventId: 13,
+		})
+
+		// A guest of that event gets in on the creator's standing (42 runs room 6)...
+		const joinAs = async (path: string, sub: string) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}${path}`, {
+					method: 'POST',
+					headers: { ...(await bearer(sub)), 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: 'JoinMode=0',
+				})
+			).json()) as Body
+		expect((await joinAs('/matchmake/event/13', '9851')).errorCode).toBe(0)
+
+		// ...but an event somebody ELSE points at room 6 opens nothing: the room an event
+		// names is just an id its creator typed, and 9851 has no standing on this one.
+		await env.DB.prepare('INSERT OR IGNORE INTO event (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					PlayerEventId: 14,
+					CreatorPlayerId: 9851,
+					RoomId: 6,
+					SubRoomId: null,
+					ClubId: null,
+					Name: 'Not My Room',
+					StartTime: '2020-11-29T22:00:00Z',
+					EndTime: '2099-01-01T00:00:00Z',
+					Accessibility: 1,
+				})
+			)
+			.run()
+		expect(await joinAs('/matchmake/event/14', '9851')).toEqual(refused(25))
+		expect(await joinAs('/matchmake/event/14', '9852')).toEqual(refused(25))
+
+		// Leave room 6 as found: later cases count its sessions.
+		await env.DB.prepare('DELETE FROM room_instance WHERE room_id = 6').run()
+		await env.DB.prepare('DELETE FROM presence WHERE account_id IN (42, 9851)').run()
 	})
 
 	test('an unpublished room has ONE private instance, shared by everyone it admits', async () => {
@@ -4010,6 +4792,115 @@ describe('auth-gated endpoints', () => {
 			})
 		).json()) as { ErrorCode: number }
 		expect(bySender.ErrorCode).toBe(0)
+	})
+
+	test('AutoFollow sends no party invites; ShouldKeepPlayerWithParty joins a party member', async () => {
+		type Sent = { playerId: number }
+		const hub = () => env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+		await hub().fetch('http://do/all', { method: 'DELETE' })
+		const matchmake = async (path: string, player: string, body: Record<string, unknown>) => {
+			const res = await exports.default.fetch(ORIGIN + path, {
+				method: 'POST',
+				headers: { ...(await bearer(player)), 'Content-Type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+			expect(res.status).toBe(200)
+			const json = (await res.json()) as {
+				ErrorCode: number
+				RoomInstance: { RoomInstanceId: number; SubRoomId: number; IsPrivate: boolean }
+			}
+			expect(json.ErrorCode).toBe(0)
+			return json.RoomInstance
+		}
+
+		// 9870 and 9871 are a party: a party chat thread with the two of them on it.
+		await createThread(env.DB, [9870, 9871], null, undefined, ChatThreadType.Party)
+
+		// The leader heads into a private session of subroom 35 with the party auto-following:
+		// the member's game matchmakes on its own, so nobody is sent an invite.
+		const leader = await matchmake('/matchmake/v2/room/77/35', '9870', {
+			AdditionalPlayersAutoFollow: true,
+			AdditionalPlayerIds: [9871],
+			JoinMode: 2,
+		})
+		const frames = (await (await hub().fetch('http://do/all')).json()) as Sent[]
+		expect(frames.filter((f) => f.playerId === 9871)).toEqual([])
+
+		// The member's own matchmake, kept with the party, joins the leader — private session
+		// and all — even naming no subroom.
+		expect(
+			await matchmake('/matchmake/v2/room/77', '9871', {
+				ShouldKeepPlayerWithParty: true,
+				JoinMode: 2,
+			})
+		).toMatchObject({ RoomInstanceId: leader.RoomInstanceId, SubRoomId: 35, IsPrivate: true })
+
+		// Not in the party: the flag finds nobody, and the private matchmake gets its own.
+		const stranger = await matchmake('/matchmake/v2/room/77/35', '9872', {
+			ShouldKeepPlayerWithParty: true,
+			JoinMode: 2,
+		})
+		expect(stranger.RoomInstanceId).not.toBe(leader.RoomInstanceId)
+
+		// Without the flag a party member matchmakes as normal too.
+		await env.DB.prepare('DELETE FROM presence WHERE account_id = 9871').run()
+		const unflagged = await matchmake('/matchmake/v2/room/77/35', '9871', { JoinMode: 2 })
+		expect(unflagged.RoomInstanceId).not.toBe(leader.RoomInstanceId)
+
+		// A room no party member is in: matchmake as normal.
+		expect(
+			(await matchmake('/matchmake/v2/room/2', '9871', { ShouldKeepPlayerWithParty: true }))
+				.RoomInstanceId
+		).toBeGreaterThan(0)
+
+		// The form encoding's `True` counts too.
+		const form = await exports.default.fetch(`${ORIGIN}/matchmake/room/77`, {
+			method: 'POST',
+			headers: {
+				...(await bearer('9871')),
+				'Content-Type': 'application/x-www-form-urlencoded',
+			},
+			body: 'ShouldKeepPlayerWithParty=True&JoinMode=2',
+		})
+		expect(
+			((await form.json()) as { roomInstance: { roomInstanceId: number } }).roomInstance
+		).toMatchObject({ roomInstanceId: leader.RoomInstanceId })
+	})
+
+	test('a party with nobody in the room is placed where the whole party fits', async () => {
+		const matchmake = async (player: string, keepWithParty = false) => {
+			const res = await exports.default.fetch(`${ORIGIN}/matchmake/v2/room/130`, {
+				method: 'POST',
+				headers: { ...(await bearer(player)), 'Content-Type': 'application/json' },
+				body: JSON.stringify({ JoinMode: 0, ShouldKeepPlayerWithParty: keepWithParty }),
+			})
+			const json = (await res.json()) as {
+				ErrorCode: number
+				RoomInstance: { RoomInstanceId: number }
+			}
+			expect(json.ErrorCode).toBe(0)
+			return json.RoomInstance.RoomInstanceId
+		}
+
+		// Three strangers fill instance A to 3 of 5: two seats left.
+		const a = await matchmake('13001')
+		expect(await matchmake('13002')).toBe(a)
+		expect(await matchmake('13003')).toBe(a)
+
+		// A party of three, nobody in the room yet: A can't take all of them, so a fresh
+		// instance is opened instead of splitting the party.
+		await createThread(env.DB, [13010, 13011, 13012], null, undefined, ChatThreadType.Party)
+		const b = await matchmake('13010', true)
+		expect(b).not.toBe(a)
+		// The rest of the party then finds their member there.
+		expect(await matchmake('13011', true)).toBe(b)
+
+		// A lone player without the flag still joins the busiest instance, seats permitting.
+		expect(await matchmake('13004')).toBe(a) // A: 4 of 5
+
+		// A party of two skips A (one seat) for B (three seats).
+		await createThread(env.DB, [13020, 13021], null, undefined, ChatThreadType.Party)
+		expect(await matchmake('13020', true)).toBe(b)
 	})
 
 	test('POST /matchmake/invite/:id lands the invitee in the inviter’s instance', async () => {
@@ -4374,6 +5265,7 @@ describe('auth-gated endpoints', () => {
 			)
 		)
 		expect([...documented].sort()).toEqual([
+			'DELETE /player/nowplaying',
 			'GET /clubhousesearch/mostactivenow',
 			'GET /player',
 			'GET /player/avoidjuniors',
@@ -4383,6 +5275,7 @@ describe('auth-gated endpoints', () => {
 			'GET /rooms/requiring/developer',
 			'GET /rooms/requiring/rrplus',
 			'GET /tachyon',
+			'GET /tachyon/event',
 			'POST /invite',
 			'POST /matchmake/club/{clubId}',
 			'POST /matchmake/dorm',
@@ -4403,10 +5296,13 @@ describe('auth-gated endpoints', () => {
 			'POST /player/logout',
 			'POST /player/notifydisconnect',
 			'POST /player/verifylock',
+			'POST /room/{roomId}/instances/clear',
 			'POST /roominstance/{id}/markprivate',
 			'POST /roominstance/{id}/reportjoinresult',
+			'POST /tachyon/broadcast',
 			'PUT /player/avoidjuniors',
 			'PUT /player/gameserverregionpings',
+			'PUT /player/nowplaying',
 			'PUT /player/photonregionpings',
 			'PUT /player/statusvisibility',
 			'PUT /player/vrmovementmode',
@@ -4770,5 +5666,256 @@ describe('ban evasion at matchmake', () => {
 		} finally {
 			env.BAN_EVASION_MATCH = original
 		}
+	})
+})
+
+describe('POST /room/:roomId/instances/clear', () => {
+	const CLEAR_ROOM = 8_971_000
+	// Unpublished: a player holding no role on it isn't let back in.
+	const CLEAR_UNPUBLISHED = 8_972_000
+	const CLEAR_SUBROOM = 8_971_001
+	const BUILD = '20250718.01'
+
+	beforeAll(async () => {
+		await seedRoomWithSubRooms(env.DB, {
+			RoomId: CLEAR_ROOM,
+			Name: 'ClearMe',
+			IsDorm: false,
+			Accessibility: 1,
+			CreatorAccountId: 9700,
+			Roles: [
+				{ AccountId: 9701, Role: 30, LastChangedByAccountId: null, InvitedRole: 0 },
+				{ AccountId: 9702, Role: 20, LastChangedByAccountId: null, InvitedRole: 0 },
+			],
+			SubRooms: [{ SubRoomId: CLEAR_SUBROOM, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 8 }],
+		})
+		await seedRoomWithSubRooms(env.DB, {
+			RoomId: CLEAR_UNPUBLISHED,
+			Name: 'ClearUnpublished',
+			IsDorm: false,
+			Accessibility: 0,
+			CreatorAccountId: 9700,
+			SubRooms: [{ SubRoomId: 8_972_001, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 8 }],
+		})
+	})
+
+	const clear = async (roomId: number, headers: Record<string, string> = {}) =>
+		exports.default.fetch(`${ORIGIN}/room/${roomId}/instances/clear`, { method: 'POST', headers })
+
+	/** Put a player in an instance, as their own matchmake would have. */
+	const placeIn = async (
+		accountId: number,
+		instance: { roomInstanceId: number; roomId: number; subRoomId: number; isPrivate: boolean }
+	) =>
+		setPresence(env.DB, {
+			accountId,
+			roomInstance: instance,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: BUILD,
+		})
+
+	test('is open to the room’s creator, co-owners and staff, and to the browser', async () => {
+		expect((await clear(CLEAR_ROOM)).status).toBe(401)
+		// A room moderator (20) and a stranger are refused; a non-staff caller gets a 404 for
+		// a room that doesn't exist.
+		expect((await clear(CLEAR_ROOM, await bearer('9702'))).status).toBe(403)
+		expect((await clear(CLEAR_ROOM, await bearer('9703'))).status).toBe(403)
+		expect((await clear(99_999, await bearer('9700'))).status).toBe(404)
+		// Staff may clear any id, even one with no room.
+		const staff = await clear(99_999, await bearer('9704', undefined, ['moderator']))
+		expect(staff.status).toBe(200)
+		expect(await staff.json()).toEqual({ roomId: 99_999, deleted: [], players: [] })
+		// The website calls it from the browser.
+		expect(staff.headers.get('Access-Control-Allow-Origin')).toBe('*')
+		const preflight = await exports.default.fetch(`${ORIGIN}/room/${CLEAR_ROOM}/instances/clear`, {
+			method: 'OPTIONS',
+			headers: {
+				Origin: 'https://www.example.com',
+				'Access-Control-Request-Method': 'POST',
+				'Access-Control-Request-Headers': 'authorization',
+			},
+		})
+		expect(preflight.headers.get('Access-Control-Allow-Origin')).toBe('*')
+		// The co-owner clears it too, and the audit row says which hat they wore.
+		expect((await clear(CLEAR_ROOM, await bearer('9701'))).status).toBe(200)
+		const audit = await env.DB.prepare(
+			"SELECT data FROM audit_log WHERE action = 'clear_room_instances' AND player_id = 9701"
+		).first<{ data: string }>()
+		expect(JSON.parse(audit!.data)).toMatchObject({ roomId: CLEAR_ROOM, via: 'manager' })
+	})
+
+	test('deletes the instances and re-matchmakes everyone who was in them', async () => {
+		const hub = () => env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+		await hub().fetch('http://do/all', { method: 'DELETE' })
+		const make = (photonRoomId: string, isPrivate: boolean) =>
+			createRoomInstance(env.DB, {
+				ownerAccountId: 9700,
+				roomId: CLEAR_ROOM,
+				subRoomId: CLEAR_SUBROOM,
+				photonRoomId,
+				isPrivate,
+				maxCapacity: 8,
+				gameVersion: '20250718',
+			})
+		const pub = await make('clear-public', false)
+		const priv = await make('clear-private', true)
+		await placeIn(9710, { ...pub, isPrivate: false })
+		await placeIn(9711, { ...pub, isPrivate: false })
+		await placeIn(9712, { ...priv, isPrivate: true })
+		await placeIn(9713, { ...priv, isPrivate: true })
+		// Somebody in another room stays put.
+		await placeIn(9714, { roomInstanceId: 1_234_567, roomId: 2, subRoomId: 2, isPrivate: false })
+
+		const res = await clear(CLEAR_ROOM, await bearer('9700'))
+		expect(res.status).toBe(200)
+		const body = (await res.json()) as {
+			deleted: number[]
+			players: Array<{ playerId: number; roomInstanceId?: number; errorCode?: number }>
+		}
+		expect(body.deleted.toSorted((a, b) => a - b)).toEqual([
+			pub.roomInstanceId,
+			priv.roomInstanceId,
+		])
+		const landed = new Map(body.players.map((p) => [p.playerId, p.roomInstanceId]))
+		expect([...landed.keys()].toSorted((a, b) => a - b)).toEqual([9710, 9711, 9712, 9713])
+
+		// The public instance's players matchmade into one fresh public instance; the private
+		// one's stayed together in a fresh PRIVATE instance of their own.
+		const publicNew = landed.get(9710)!
+		const privateNew = landed.get(9712)!
+		expect(landed.get(9711)).toBe(publicNew)
+		expect(landed.get(9713)).toBe(privateNew)
+		expect(new Set([publicNew, privateNew, pub.roomInstanceId, priv.roomInstanceId]).size).toBe(4)
+		const storedPublic = await getStoredRoomInstance(env.DB, publicNew)
+		const storedPrivate = await getStoredRoomInstance(env.DB, privateNew)
+		expect(storedPublic).toMatchObject({ isPrivate: false, subRoomId: CLEAR_SUBROOM })
+		expect(storedPrivate).toMatchObject({ isPrivate: true, subRoomId: CLEAR_SUBROOM })
+		// On the players' own build, not the caller's (whose token names none).
+		expect(storedPublic!.gameVersion).toBe('20250718')
+		expect(storedPrivate!.gameVersion).toBe('20250718')
+
+		// Presence follows; the bystander's doesn't move.
+		const instanceOf = async (accountId: number) =>
+			(
+				await env.DB.prepare(
+					"SELECT json_extract(data, '$.roomInstance.roomInstanceId') AS id FROM presence WHERE account_id = ?1"
+				)
+					.bind(accountId)
+					.first<{ id: number }>()
+			)?.id
+		expect(await instanceOf(9710)).toBe(publicNew)
+		expect(await instanceOf(9713)).toBe(privateNew)
+		expect(await instanceOf(9714)).toBe(1_234_567)
+
+		// Each player is told where THEY are, with the join coordinates intact.
+		const frames = await (
+			await hub().fetch('http://do/all')
+		).json<
+			Array<{
+				playerIds: number[]
+				notificationType: string
+				data: { playerId: number; roomInstance: { roomInstanceId: number; photonRoomId: string } }
+			}>
+		>()
+		const self = frames.filter(
+			(f) =>
+				f.notificationType === 'PresenceUpdate' &&
+				f.playerIds.length === 1 &&
+				f.playerIds[0] === f.data.playerId
+		)
+		expect(self.map((f) => f.data.playerId).toSorted((a, b) => a - b)).toEqual([
+			9710, 9711, 9712, 9713,
+		])
+		for (const f of self) {
+			expect(f.data.roomInstance.roomInstanceId).toBe(landed.get(f.data.playerId))
+			expect(f.data.roomInstance.photonRoomId).not.toBe('')
+		}
+	})
+
+	test('leaves a player the matchmake refuses where they were, and says why', async () => {
+		const stuck = await createRoomInstance(env.DB, {
+			ownerAccountId: 9720,
+			roomId: CLEAR_UNPUBLISHED,
+			photonRoomId: 'clear-unpublished',
+			gameVersion: '20250718',
+		})
+		await placeIn(9720, { ...stuck, isPrivate: false })
+		const res = await clear(CLEAR_UNPUBLISHED, await bearer('9799', undefined, ['developer']))
+		const body = (await res.json()) as { players: Array<{ playerId: number; errorCode?: number }> }
+		expect(body.players).toEqual([{ playerId: 9720, errorCode: 25 }])
+	})
+})
+
+describe('now playing', () => {
+	const me = 9700
+	const friend = 9701
+	const stranger = 9703 // only a pending request, so not a friend
+	const url = `${ORIGIN}/player/nowplaying`
+	const of = (id: number) => `${ORIGIN}/player?id=${id}`
+
+	beforeAll(async () => {
+		for (const stmt of RATE_LIMIT_SCHEMA_DDL) {
+			await env.DB.prepare(stmt).run()
+		}
+		await setPresence(env.DB, {
+			accountId: me,
+			roomInstance: null,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 0,
+			appVersion: GAME_VERSION,
+			platform: 0,
+		})
+	})
+
+	const share = async (body: unknown) =>
+		exports.default.fetch(url, {
+			method: 'PUT',
+			headers: { ...(await bearer(String(me))), 'Content-Type': 'application/json' },
+			body: JSON.stringify(body),
+		})
+	// What `as` sees of the sharer in the presence lookup.
+	const read = async (as: number) => {
+		const res = await exports.default.fetch(of(me), { headers: await bearer(String(as)) })
+		const [player] =
+			await res.json<[{ nowPlaying?: { title: string; position: number; duration: number } }]>()
+		return player.nowPlaying
+	}
+
+	test('a friend sees the song, a stranger does not', async () => {
+		expect(
+			(await share({ title: ' <b>Sport Funk</b> ', position: 72, duration: 165 })).status
+		).toBe(200)
+		const song = await read(friend)
+		expect(song?.title).toBe('bSport Funk/b')
+		expect(song?.duration).toBe(165)
+		expect(song?.position).toBeGreaterThanOrEqual(72)
+		expect(await read(stranger)).toBeUndefined()
+		const anonymous = await exports.default.fetch(of(me))
+		expect(await anonymous.text()).not.toContain('nowPlaying')
+	})
+
+	test('profanity is masked', async () => {
+		await share({ title: 'shit song', position: 0, duration: 100 })
+		expect((await read(friend))?.title).toBe('**** song')
+	})
+
+	test('bad input is refused', async () => {
+		expect((await share({ title: '', position: 0, duration: 100 })).status).toBe(400)
+		expect((await share({ title: 'x', position: 0, duration: 0 })).status).toBe(400)
+		expect((await share({ title: 'x' })).status).toBe(400)
+	})
+
+	test('deleting clears it', async () => {
+		await share({ title: 'x', position: 0, duration: 100 })
+		const res = await exports.default.fetch(url, {
+			method: 'DELETE',
+			headers: await bearer(String(me)),
+		})
+		expect(res.status).toBe(200)
+		expect(await read(friend)).toBeUndefined()
 	})
 })

@@ -1,7 +1,13 @@
 import { adminSecretsStore, env, SELF } from 'cloudflare:test'
 import { beforeAll, beforeEach, expect, it } from 'vitest'
 
-import { SCHEMA_DDL as ACCOUNT_SCHEMA, AVATAR_STUDIO_SCHEMA, ROOM_SCHEMA_DDL } from '@repo/domain'
+import {
+	SCHEMA_DDL as ACCOUNT_SCHEMA,
+	AVATAR_STUDIO_SCHEMA,
+	grantRole,
+	ROOM_SCHEMA_DDL,
+	roomRoleWrites,
+} from '@repo/domain'
 import { generateStudioBuildValidationToken, generateToken } from '@repo/jwt'
 
 import { CLOUD_JOB_SCHEMA } from '../../cloud-builds'
@@ -22,8 +28,9 @@ beforeAll(async () => {
 	])
 		await env.DB.prepare(sql).run()
 	await env.DB.prepare('INSERT INTO account(data) VALUES (?)')
-		.bind(JSON.stringify({ accountId: 42, username: 'Fixture', hasStudio: true }))
+		.bind(JSON.stringify({ accountId: 42, username: 'Fixture' }))
 		.run()
+	await grantRole(env.DB, 42, 'betastudio')
 	await env.DB.prepare('INSERT INTO room(data) VALUES (?)')
 		.bind(
 			JSON.stringify({ RoomId: 3000, CreatorAccountId: 42, Roles: [{ AccountId: 42, Role: 255 }] })
@@ -71,14 +78,17 @@ it('rejects cancelled and expired jobs', async () => {
 	expect((await request(42)).status).toBe(403)
 })
 it('lets co-owners validate each other’s grants without exposing unrelated accounts', async () => {
-	await env.DB.prepare("UPDATE room SET data=json_set(data,'$.Roles',json(?)) WHERE room_id=3000")
-		.bind(
-			JSON.stringify([
-				{ AccountId: 42, Role: 255 },
-				{ AccountId: 43, Role: 30 },
-			])
-		)
-		.run()
+	const Roles = [
+		{ AccountId: 42, Role: 255 },
+		{ AccountId: 43, Role: 30 },
+	]
+	// The peer check reads `room_role`, so write the index with the blob as rooms-db does.
+	await env.DB.batch([
+		env.DB.prepare("UPDATE room SET data=json_set(data,'$.Roles',json(?)) WHERE room_id=3000").bind(
+			JSON.stringify(Roles)
+		),
+		...roomRoleWrites(env.DB, 3000, { Roles } as Parameters<typeof roomRoleWrites>[2]),
+	])
 	const headers = {
 		Authorization:
 			'Bearer ' + (await generateToken('43', 'fixture', 0, 'test-key', ['betastudio'])),
@@ -91,7 +101,7 @@ it('lets co-owners validate each other’s grants without exposing unrelated acc
 
 it('uses target entitlement for staff inspections in both directions', async () => {
 	await env.DB.prepare('INSERT INTO account(data) VALUES (?)')
-		.bind(JSON.stringify({ accountId: 44, username: 'Disabled', hasStudio: false }))
+		.bind(JSON.stringify({ accountId: 44, username: 'Disabled' }))
 		.run()
 	await env.DB.prepare("INSERT INTO avatar_studio_access VALUES (44,15,'now','now')").run()
 	const staff = async (roles: string[]) => ({

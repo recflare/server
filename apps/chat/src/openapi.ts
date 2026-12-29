@@ -128,7 +128,7 @@ export const ChatThreadWithMessagesDto = z.object({
  * 18 CannotAddPlayersToThreadDueToPrivacySetting ·
  * 19 CannotConvertDirectMessageChatToGroupChatDueToPrivacySetting
  *
- * Only 0, 1, 3 and 4 are reachable on this server; the rest are recorded so a route that
+ * Only 0-4, 8, 13 and 14 are reachable on this server; the rest are recorded so a route that
  * needs one answers the number the client actually branches on.
  */
 export const ChatResult = z
@@ -143,7 +143,9 @@ export const ChatResult = z
  * and reports invalid-arguments (1), still with the thread attached.
  */
 export const CreateThreadResponse = z.object({
-	chatThread: ChatThreadDto,
+	chatThread: ChatThreadDto.nullable().describe(
+		'Null only for a banned caller with no such thread'
+	),
 	chatResult: ChatResult,
 })
 

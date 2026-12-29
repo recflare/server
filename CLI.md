@@ -41,7 +41,7 @@ bun runx admin clear-password --username alice
 
 ### `grant-developer` / `grant-moderator` — grant or revoke a role
 
-Both are off by default; only these commands set them. A granted role backs its
+Both are off by default. A role is a row in `account_role`; a granted role backs its
 `GET /role/<role>/:id` lookup **and** rides in the login token's `role` claim, so it
 takes effect on the account's next login or token refresh.
 
@@ -51,10 +51,18 @@ bun runx admin grant-developer --account 1 --revoke
 bun runx admin grant-moderator --username alice --remote
 ```
 
+### `grant-role` — grant or revoke any role by name
+
+For a role in the `role` table that has no command of its own.
+
+```sh
+bun runx admin grant-role influencer --account 1
+bun runx admin grant-role influencer --account 1 --revoke --remote
+```
+
 ### `grant-studio` — grant or revoke Rec Room Studio upload access
 
-Sets the account's `hasStudio` flag, which `auth` stamps into the token as the
-`betastudio` role — the claim RecFlare Studio reads as permission to upload. Staff
+Grants the account the `betastudio` role, which `auth` stamps into the token — the claim RecFlare Studio reads as permission to upload. Staff
 normally manage this from the website (`/settings/recroomstudio`); this is the
 operator's way in. Takes effect on the player's next Studio sign-in or refresh. To open
 Studio to a whole Discord role instead, name it in `RECFLARE_STUDIO_ROLLOUT` (`.env`).
@@ -162,7 +170,10 @@ just cai-load --remote
 ```
 
 The script rewrites the export in place with the base token price (`CurrencyType` 2),
-ignoring any sale. It warns about every price it changes that wasn't 0 before. The
+ignoring any sale. It warns about every price it changes that wasn't 0 before. It also
+replaces each item's `Name` with the storefront's `GiftDrop.FriendlyName`, because the
+export often has the asset's machine name (`AnimeFiendHunter_Shirt` instead of
+"Fiend Hunter Trench Coat (Gothic)"). The
 storefront only prices items already in the export; nothing is added from it. An item the
 storefront doesn't list keeps its old price, unless that price is 0, which would make it
 free to buy. Those items (the Cryptid Creek event rewards and the Evergrown Hip Pack) get the
@@ -170,6 +181,28 @@ catalog's rarity-50 price, `PRICE_BY_RARITY[50]` in `apps/econ/src/catalog-load.
 script names every item the storefront doesn't list. The
 committed `2025-1-cai.json` is already priced. Rarity isn't carried over, since the record
 has no field for it.
+
+### `cai-grant-legacy` — grant the custom items that replaced owned legacy items
+
+```sh
+bun runx admin cai-grant-legacy              # local
+bun runx admin cai-grant-legacy --remote
+just cai-grant-legacy --remote --dry-run     # the same, as a recipe
+just cai-grant-legacy --remote --dry-run --username alice   # what alice would get
+```
+
+The storefront dumps (`apps/econ/static/storefronts/sf*.json`) pair a baked avatar item with
+the custom avatar item that replaced it: `GiftDrop.AvatarItemInfo.LegacyAvatarItemDesc` beside
+`DownloadableAvatarItemId`. Every player whose `inventory` holds a legacy descriptor (matched
+ignoring trailing commas) is granted that custom item in `inventory_custom` — provided
+`custom_avatar_item` holds it, so run `cai-load` first. The pairs are read from the dumps on
+every run. Re-run it whenever you like: what a player already owns is skipped, nothing is
+removed, and no gift box is sent. It prints how many items it granted.
+
+`--dry-run` writes nothing and lists the players who would get items, most first, with the
+total, the largest and the median (`--limit <n>`, default 50). With `--account <id>` or
+`--username <name>` it lists that player's missing items instead: name, custom avatar item
+id, and the inventory row that earns each one.
 
 ### `lookup` — print an account
 
@@ -185,7 +218,7 @@ the account has a password, the developer role, and the moderator role.
 
 ### Selecting an account
 
-Every command except `reload-plus` and `cai-load` targets exactly one account, by **either**:
+Every command except `reload-plus`, `cai-load` and `cai-grant-legacy` targets exactly one account, by **either**:
 
 - `--account <id>` — numeric account id
 - `--username <name>` — username (case-insensitive)

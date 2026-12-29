@@ -1,7 +1,11 @@
 import { cloudflareTest } from '@cloudflare/vitest-pool-workers'
-import { defineConfig } from 'vitest/config'
+import { configDefaults, defineConfig } from 'vitest/config'
 
 export default defineConfig({
+	test: {
+		// The React client's tests run in jsdom, under vitest.config.node.ts.
+		exclude: [...configDefaults.exclude, 'src/client/**'],
+	},
 	plugins: [
 		cloudflareTest({
 			wrangler: { configPath: `${__dirname}/wrangler.jsonc` },
@@ -27,6 +31,8 @@ export default defineConfig({
 					// Web signup is OFF unless the operator switches it on; the signup tests below
 					// exercise the open door, and one flips this off to pin the closed one.
 					PASSWORD_SIGNUP: 'on',
+					// The AI moderation bot's account: its reports' details render as markdown.
+					AI_MODERATION_ID: '8199',
 					// The Turnstile keypair is NOT bound here: both keys come from the Secrets
 					// Store now, and the tests seed the local store with the test pair (see
 					// src/test/integration/api.test.ts). A plain binding of the same name would

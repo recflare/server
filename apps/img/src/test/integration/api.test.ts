@@ -2,6 +2,12 @@ import { PhotonImage } from '@cf-wasm/photon'
 import { createExecutionContext, env, SELF, waitOnExecutionContext } from 'cloudflare:test'
 import { beforeAll, describe, expect, it } from 'vitest'
 
+import {
+	createImage,
+	IMAGE_SCHEMA_DDL,
+	markPlayerImagesDeleted,
+} from '@repo/domain/src/images-db'
+
 import app from '../../img.app'
 
 import type { Env } from '../../context'
@@ -158,6 +164,47 @@ describe('img endpoints', () => {
 		expect(res.status).toBe(200)
 		expect(res.headers.get('content-type')).toBe('image/jpeg')
 		expect(new Uint8Array(await res.arrayBuffer())).toEqual(IMAGE_BYTES)
+	})
+
+	// www's "Delete images" flags the image's metadata row; from then on the bytes
+	// are not served, whatever the request looks like.
+	it('serves the fallback for an image staff have made invisible', async () => {
+		const fallback = new Uint8Array(
+			await (await SELF.fetch(`${ORIGIN}/does-not-exist-anywhere.jpg`)).arrayBuffer()
+		)
+		const key = 'sharecamera/2026-12-10/hidden.jpg'
+		await env.IMAGES.put(key, IMAGE_BYTES, { httpMetadata: { contentType: 'image/jpeg' } })
+
+		// No metadata table yet (the lookup fails): the image is served, not blanked.
+		const before = await SELF.fetch(`${ORIGIN}/${key}`)
+		expect(new Uint8Array(await before.arrayBuffer())).toEqual(IMAGE_BYTES)
+		const etag = before.headers.get('etag')!
+
+		for (const stmt of IMAGE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+		await createImage(env.DB, { imageName: key, playerId: 9001 })
+		// A row that isn't deleted changes nothing.
+		expect(new Uint8Array(await (await SELF.fetch(`${ORIGIN}/${key}`)).arrayBuffer())).toEqual(
+			IMAGE_BYTES
+		)
+
+		expect(await markPlayerImagesDeleted(env.DB, 9001)).toBe(1)
+		// Plain, ranged, signed, and revalidated with the etag the browser already holds:
+		// the default picture every time, never the bytes and never a 304.
+		const requests: Array<[string, Record<string, string>]> = [
+			['', {}],
+			['', { range: 'bytes=0-3' }],
+			['?sig=p1', {}],
+			['', { 'if-none-match': etag }],
+		]
+		for (const [query, headers] of requests) {
+			const res = await SELF.fetch(`${ORIGIN}/${key}${query}`, { headers })
+			expect(res.status, query + JSON.stringify(headers)).toBe(200)
+			expect(new Uint8Array(await res.arrayBuffer())).toEqual(fallback)
+		}
+		// Other images are untouched.
+		expect(new Uint8Array(await (await SELF.fetch(`${ORIGIN}/${R2_KEY}`)).arrayBuffer())).toEqual(
+			IMAGE_BYTES
+		)
 	})
 
 	// Images are served with the same 30-day window `cdn` uses for its blobs, plus

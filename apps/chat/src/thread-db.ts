@@ -233,6 +233,31 @@ export async function getPartyThreadForPlayer(
 	return row === null ? null : toThread(row)
 }
 
+/**
+ * Everyone ELSE in the player's current party — the members of the same thread
+ * {@link getPartyThreadForPlayer} answers (the newest party thread they're on), minus the
+ * player themselves — or an empty list when they're in no party. Just the ids, in one
+ * query: this is the read matchmaking does (`match`, `ShouldKeepPlayerWithParty`) to find
+ * an instance a party member is already standing in.
+ */
+export async function getPartyMemberIds(db: D1Database, playerId: number): Promise<number[]> {
+	const { results } = await db
+		.prepare(
+			`SELECT m.player_id FROM thread_member m
+			 WHERE m.player_id != ?1 AND m.chat_thread_id = (
+			   SELECT t.chat_thread_id FROM message_thread t
+			     JOIN thread_member me ON me.chat_thread_id = t.chat_thread_id AND me.player_id = ?1
+			    WHERE t.chat_thread_type = ?2
+			    ORDER BY t.chat_thread_id DESC
+			    LIMIT 1
+			 )
+			 ORDER BY m.player_id`
+		)
+		.bind(playerId, ChatThreadType.Party)
+		.all<{ player_id: number }>()
+	return results.map((r) => r.player_id)
+}
+
 /** What a thread IS, without any of what's in it. See {@link getThreadMeta}. */
 export interface ThreadMeta {
 	chatThreadType: ChatThreadTypeValue
@@ -255,9 +280,7 @@ export async function getThreadMeta(
 	chatThreadId: number
 ): Promise<ThreadMeta | null> {
 	const row = await db
-		.prepare(
-			'SELECT chat_thread_type, created_at FROM message_thread WHERE chat_thread_id = ?1'
-		)
+		.prepare('SELECT chat_thread_type, created_at FROM message_thread WHERE chat_thread_id = ?1')
 		.bind(chatThreadId)
 		.first<{ chat_thread_type: number; created_at: string }>()
 	return row === null

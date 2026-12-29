@@ -43,6 +43,13 @@ export default defineConfig({
 									}
 									return { delivered: 0, queued: notifications.length }
 								}
+								// Ephemeral (online-only) sends: one recorded frame per player, same shape.
+								async notifyPlayersEphemeral(playerIds, notificationType, payload) {
+									for (const accountId of playerIds) {
+										this.frames.push({ accountId, notificationType, payload })
+									}
+									return { delivered: 0 }
+								}
 								async broadcast() { return { delivered: 0 } }
 								/** Everything pushed since the last call, then forget it. */
 								async drainFrames() {

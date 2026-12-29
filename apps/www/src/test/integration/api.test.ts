@@ -9,6 +9,11 @@ import {
 import { beforeAll, expect, it } from 'vitest'
 
 import {
+	ACCOUNT_IP_SCHEMA_DDL,
+	listAccountIps,
+	recordAccountIp,
+} from '@repo/domain/src/account-ip-db'
+import {
 	SCHEMA_DDL as ACCOUNT_SCHEMA_DDL,
 	getAccount,
 	updateAccount,
@@ -17,18 +22,20 @@ import { AUDIT_LOG_SCHEMA_DDL } from '@repo/domain/src/audit-db'
 import { AVATAR_STUDIO_SCHEMA, avatarStudioFlags } from '@repo/domain/src/avatar-studio'
 import { PlatformType } from '@repo/domain/src/enums'
 import { getPendingGifts, RECEIVED_GIFT_SCHEMA_DDL } from '@repo/domain/src/gifts-db'
-import { IMAGE_SCHEMA_DDL } from '@repo/domain/src/images-db'
+import { createImage, getImageByName, IMAGE_SCHEMA_DDL } from '@repo/domain/src/images-db'
+import { CURATED_LIST_SCHEMA_DDL, getPlayerList } from '@repo/domain/src/lists-db'
+import {
+	getNotificationsForPlayer,
+	NOTIFICATION_SCHEMA_DDL,
+} from '@repo/domain/src/notifications-db'
 import {
 	PRESENCE_SCHEMA_DDL,
 	PRESENCE_TTL_SECONDS,
 	setPresence,
 } from '@repo/domain/src/presence-db'
 import { getProgression, PROGRESSION_SCHEMA_DDL } from '@repo/domain/src/progression-db'
-import {
-	createRoomInstance,
-	getRoomInstancesByRoom,
-	ROOM_INSTANCE_SCHEMA_DDL,
-} from '@repo/domain/src/room-instance-db'
+import { getAccountRoles, grantRole } from '@repo/domain/src/roles-db'
+import { ROOM_INSTANCE_SCHEMA_DDL } from '@repo/domain/src/room-instance-db'
 // Banning a player moves them into their own dorm, which is a room (created on demand) with
 // a subroom — so those tables have to be here, as they are on the shared database.
 import { getOrCreateDormRoom, ROOM_SCHEMA_DDL, SUBROOM_SCHEMA_DDL } from '@repo/domain/src/rooms-db'
@@ -41,6 +48,7 @@ import {
 	importCustomAvatarItem,
 } from '../../../../api/src/custom-avatar-items-db'
 import {
+	banFromReport,
 	createReport,
 	getReportById,
 	SCHEMA_DDL as REPORT_SCHEMA_DDL,
@@ -58,6 +66,7 @@ import {
 	recordFirstRoles,
 	unlinkPlatform,
 } from '../../../../auth/src/platform-db'
+import { insertMessage, SCHEMA_DDL as MESSAGE_SCHEMA_DDL } from '../../../../chat/src/message-db'
 import {
 	BALANCE_SCHEMA_DDL,
 	CurrencyType,
@@ -89,7 +98,7 @@ import { fetchMemberRoles, refreshDiscordRoles } from '../../discord-roles'
 import { DOCUMENTED_SERVICES } from '../../docs'
 import { DISCORD_INVITE, ISSUES_URL, PRIVACY_EMAIL } from '../../links'
 import { turnstileKeys } from '../../turnstile'
-import { postAuthForm, readAuthError } from '../../upstream'
+import { cdnBase, postAuthForm, readAuthError } from '../../upstream'
 import { scheduled } from '../../www.app'
 
 import type { Env } from '../../context'
@@ -112,6 +121,10 @@ const TEST_SECRET_KEY = '1x0000000000000000000000000000000AA'
 const TEST_JWT_SECRET = 'test-jwt-secret'
 
 /** A bearer token for `accountId`, signed the way `auth` signs one. */
+/** Whether the account was GRANTED the role — the `account_role` row itself, no hierarchy. */
+const holdsRole = async (accountId: number, role: string): Promise<boolean> =>
+	(await getAccountRoles(env.DB, accountId)).includes(role)
+
 const tokenFor = (accountId: number, roles: string[] = []): Promise<string> =>
 	generateToken(String(accountId), '', 4, TEST_JWT_SECRET, roles)
 
@@ -135,6 +148,8 @@ beforeAll(async () => {
 	for (const stmt of PRESENCE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// `account` likewise: owned by `auth`, read and (for the benefits claim) written here.
 	for (const stmt of ACCOUNT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// And every address an account has been seen from, which the evasion preview lists.
+	for (const stmt of ACCOUNT_IP_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of AVATAR_STUDIO_SCHEMA) await env.DB.prepare(stmt).run()
 	// And `platform_account`, where a claimed Discord identity is linked.
 	for (const stmt of PLATFORM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -150,8 +165,12 @@ beforeAll(async () => {
 	for (const stmt of STAT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// `audit_log` is owned by `api`; www files a row there for every ban and lift.
 	for (const stmt of AUDIT_LOG_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// `notification` is owned by `notify`; a ban stores a Coach message for each reporter.
+	for (const stmt of NOTIFICATION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Read by the report search, which names a photo report's image.
 	for (const stmt of IMAGE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// And `message` (owned by `chat`), which it reads for a chat report's reported message.
+	for (const stmt of MESSAGE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// `balance` and `received_gift` are owned by `econ`; a staff token gift writes both.
 	for (const stmt of BALANCE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of RECEIVED_GIFT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -166,6 +185,8 @@ beforeAll(async () => {
 	for (const stmt of CONSUMABLE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// And an XP gift writes `progression`.
 	for (const stmt of PROGRESSION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// The staff picks editor writes `list`/`list_item`, owned by `lists`.
+	for (const stmt of CURATED_LIST_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 })
 
 // Web signup is open, but only behind the Turnstile check. These pin the closed door:
@@ -195,10 +216,27 @@ it('advertises signup and where the other workers live', async () => {
 			img: 'https://img.rec.example.com',
 			notify: 'https://notify.rec.example.com',
 			rooms: 'https://rooms.rec.example.com',
+			match: 'https://match.rec.example.com',
 			cdn: 'https://cdn.rec.example.com',
 			storage: 'https://storage.rec.example.com',
+			studio: 'https://studio.rec.example.com',
+			chat: 'https://chat.rec.example.com',
+			ai: 'https://ai.rec.example.com',
 		},
 	})
+})
+
+// The hosts above follow the operator's `SUBDOMAINS` overrides, the same JSON `ns` applies
+// for the game. Pinned on `cdn` because that is the one that bit: an operator serving the
+// CDN from `r2-cdn.<DOMAIN>` had the SPA's video-upload tab (and every scene-blob
+// download) linking `cdn.<DOMAIN>`, a host nothing was deployed on, while the game — which
+// reads `ns` — found the right one.
+it('moves a host with the SUBDOMAINS override, as ns does', () => {
+	expect(cdnBase({ ...env, SUBDOMAINS: '{"cdn":"r2-cdn"}' })).toBe('https://r2-cdn.rec.example.com')
+	// A redirect to a service www does not list leaves these alone.
+	expect(cdnBase({ ...env, SUBDOMAINS: '{"moderation":"api"}' })).toBe(
+		'https://cdn.rec.example.com'
+	)
 })
 
 // The BFF proxies are gone: the browser calls those workers itself. Pinned because
@@ -458,6 +496,67 @@ it('serves a public head-count of the players actually online', async () => {
 	// Readable from any origin — it's meant to be embedded elsewhere.
 	expect(res.headers.get('access-control-allow-origin')).toBe('*')
 	expect(await res.json()).toEqual({ status: 'online', players: 2 })
+})
+
+// The breakdown the Discord status bot polls. Pinned: point releases fold into their
+// build, an expired row is nobody, and the room list names only listable public rooms —
+// a dorm's occupant is counted in `players` but the dorm is not named to an anonymous
+// caller.
+it('serves the live breakdown by platform, build and public room', async () => {
+	await env.DB.prepare('DELETE FROM presence').run()
+	const now = Math.floor(Date.now() / 1000)
+	const live = now + PRESENCE_TTL_SECONDS
+	const room = (RoomId: number, Name: string, extra: object = {}) =>
+		env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(JSON.stringify({ RoomId, Name, IsDorm: false, Accessibility: 1, ...extra }))
+			.run()
+	await room(9101, 'Paintball')
+	await room(9102, 'DormRoom', { IsDorm: true })
+	await room(9103, 'Hidden', { ExcludeFromLists: true })
+	const write = (
+		accountId: number,
+		platform: number,
+		appVersion: string,
+		roomId: number | null,
+		expiresAt = live
+	) =>
+		env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					accountId,
+					platform,
+					appVersion,
+					roomInstance: roomId === null ? null : { roomInstanceId: accountId, roomId },
+					expiresAt,
+				})
+			)
+			.run()
+	await write(1, PlatformType.Oculus, '20250718.01', 9101)
+	await write(2, PlatformType.Oculus, '20250718.2', 9101)
+	await write(3, PlatformType.Steam, '20230414', 9102) // in a dorm
+	await write(4, PlatformType.Steam, '20230414', 9103) // in an unlisted room
+	await write(5, PlatformType.Steam, '20230414', null) // in a lobby
+	await write(6, PlatformType.Steam, '20230414', 9101, now - 1) // expired
+
+	const res = await SELF.fetch('https://example.com/api/stats/live', {
+		headers: { origin: 'https://s.example' },
+	})
+	expect(res.status).toBe(200)
+	expect(res.headers.get('access-control-allow-origin')).toBe('*')
+	const steam = { platform: 0, name: 'Steam', players: 3 }
+	const quest = { platform: 1, name: 'Quest', players: 2 }
+	expect(await res.json()).toEqual({
+		status: 'online',
+		players: 5,
+		platforms: [steam, quest],
+		versions: [
+			{ build: '20230414', players: 3, platforms: [steam] },
+			{ build: '20250718', players: 2, platforms: [quest] },
+		],
+		rooms: [{ roomId: 9101, name: 'Paintball', players: 2 }],
+		queriedAt: expect.any(Number),
+	})
+	await env.DB.prepare('DELETE FROM presence').run()
 })
 
 // The series behind `/stats`. What's pinned: samples fold into the range's bucket as its
@@ -785,6 +884,52 @@ it('marks the account for deletion without deleting it, once', async () => {
 	expect((await getAccount(env.DB, 4032))?.deletedAt).toBe(body.deletedAt)
 })
 
+it('removes every platform link when an account is marked for deletion', async () => {
+	const token = await tokenFor(4033)
+	await updateAccount(env.DB, 4033, { hasPlus: true })
+	await linkPlatformIdentity(env.DB, 4033, PlatformType.Steam, '76561190000004033')
+	await linkPlatformIdentity(env.DB, 4033, PlatformType.Discord, '99033', ['r1'])
+	// Another account's link is left alone.
+	await linkPlatformIdentity(env.DB, 4034, PlatformType.Steam, '76561190000004034')
+
+	expect((await requestDeletion(token)).status).toBe(200)
+	expect(await getLinksForAccount(env.DB, 4033)).toEqual([])
+	expect(await getLinksForAccount(env.DB, 4034)).toHaveLength(1)
+	// As with a Discord unlink: the claim is remembered, the Plus it carried is gone.
+	const account = await getAccount(env.DB, 4033)
+	expect(account).toMatchObject({ isDeleted: true, hasClaimedDiscord: true })
+	expect(account?.hasPlus).toBeUndefined()
+
+	// A link made after the first request goes on the next one.
+	await linkPlatformIdentity(env.DB, 4033, PlatformType.Steam, '76561190000004033')
+	expect((await requestDeletion(token)).status).toBe(200)
+	expect(await getLinksForAccount(env.DB, 4033)).toEqual([])
+})
+
+it('refuses to delete an account a ban reaches, keeping its links', async () => {
+	// 4035 is banned; 4036 shares its Steam identity, so the evasion arm reaches it too.
+	await updateAccount(env.DB, 4035, { username: 'Banned4035' })
+	await updateAccount(env.DB, 4036, { username: 'Alt4036' })
+	await linkPlatformIdentity(env.DB, 4035, PlatformType.Steam, '76561190000004035')
+	await linkPlatformIdentity(env.DB, 4036, PlatformType.Steam, '76561190000004035')
+	const report = await createReport(env.DB, {
+		reporterPlayerId: 4037,
+		reportedPlayerId: 4035,
+		reportCategory: 102,
+	})
+	await banFromReport(env.DB, report.id)
+
+	for (const id of [4035, 4036]) {
+		const res = await requestDeletion(await tokenFor(id))
+		expect(res.status).toBe(403)
+		expect(((await res.json()) as { error: string }).error).toBe(
+			'Visit the discord to appeal your ban'
+		)
+		expect(await getLinksForAccount(env.DB, id)).toHaveLength(1)
+		expect((await getAccount(env.DB, id))?.isDeleted).toBeUndefined()
+	}
+})
+
 it('requires a valid session to unlink a discord', async () => {
 	expect((await unlink('')).status).toBe(401)
 	const forged = await generateToken('4020', '', 4, 'not-the-real-secret')
@@ -823,8 +968,8 @@ it('unlinks every discord on the account, and takes plus and studio with it', as
 		username: 'Leaver',
 		email: 'p4022@example.com',
 		hasPlus: true,
-		hasStudio: true,
 	})
+	await grantRole(env.DB, 4022, 'betastudio')
 	// A claimed link and (the once-only guard aside) a second identity, both Discord — and a
 	// Steam login that must survive: only the Discord goes.
 	await linkPlatformIdentity(env.DB, 4022, PlatformType.Discord, '99022', ['r1'])
@@ -854,7 +999,7 @@ it('unlinks every discord on the account, and takes plus and studio with it', as
 	const after = await getAccount(env.DB, 4022)
 	expect(after?.hasClaimedDiscord).toBe(true)
 	expect(after?.hasPlus).toBeUndefined()
-	expect(after?.hasStudio).toBeUndefined()
+	expect(await holdsRole(4022, 'betastudio')).toBe(false)
 	expect(after?.username).toBe('Leaver')
 	expect(after?.email).toBe('p4022@example.com')
 
@@ -1087,6 +1232,12 @@ async function staffGet(path: string, accountId: number, roles: string[] = ['mod
 	})
 }
 
+/** The staff helpers as a developer: the admin page's endpoints are developer-only. */
+const devGet = (path: string, accountId: number, roles: string[] = ['developer']) =>
+	staffGet(path, accountId, roles)
+const devDelete = (path: string, accountId: number, roles: string[] = ['developer']) =>
+	staffDelete(path, accountId, roles)
+
 /** DELETE a staff endpoint as a moderator (or whatever `roles` names). */
 async function staffDelete(path: string, accountId: number, roles: string[] = ['moderator']) {
 	return SELF.fetch(`https://example.com${path}`, {
@@ -1138,12 +1289,14 @@ it('refuses every staff endpoint without a token, and without a staff role', asy
 		'/api/staff/players/1/username-changes',
 		'/api/staff/players/1/clear-password',
 		'/api/staff/players/1/clear-dorm',
-		'/api/staff/rooms/1/clear-instances',
+		'/api/staff/players/1/clear-ips',
+		'/api/staff/players/1/mark-images-invisible',
 		'/api/staff/studio-access',
 		'/api/staff/players/1/grant-plus',
 	]
 	writes.push(
 		'/api/staff/rooms/1/gift-tokens',
+		'/api/staff/rooms/1/gift-consumable',
 		'/api/staff/online/gift-tokens',
 		'/api/staff/discord-roles/1/gift-tokens',
 		'/api/staff/discord-roles/sync',
@@ -1157,6 +1310,14 @@ it('refuses every staff endpoint without a token, and without a staff role', asy
 		})
 		expect(res.status).toBe(403)
 	}
+
+	// Studio/screen-share access, curated lists and the sandbox are developer-only too: a
+	// moderator gets the moderation tools and nothing else.
+	expect((await staffGet('/api/staff/studio-access', 8101)).status).toBe(403)
+	expect((await staffPost('/api/staff/studio-access', 8101, { accountId: 1 })).status).toBe(403)
+	expect((await staffDelete('/api/staff/studio-access/1', 8101)).status).toBe(403)
+	expect((await staffGet('/api/staff/lists', 8101)).status).toBe(403)
+	expect((await staffGet('/api/staff/sandbox', 8101)).status).toBe(403)
 
 	// The gifts, the Plus grant, the role sweep and the supporter gift are narrower: a
 	// moderator is staff, but not a developer.
@@ -1177,10 +1338,10 @@ it('refuses every staff endpoint without a token, and without a staff role', asy
 	}
 
 	// The writes too, on the same terms.
-	const unauthed = await SELF.fetch('https://example.com/api/staff/reports', {
+	const unauthed = await SELF.fetch('https://example.com/api/staff/reports/1/ban', {
 		method: 'POST',
 		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({ reportedPlayerId: 8102 }),
+		body: JSON.stringify({ banned: true, days: 1 }),
 	})
 	expect(unauthed.status).toBe(401)
 
@@ -1221,47 +1382,6 @@ it('refuses every staff endpoint without a token, and without a staff role', asy
 	expect(sandboxPlayer.status).toBe(403)
 })
 
-// The reporter is the CALLER, never a body field — that is the record of who raised a
-// hand-written report, and it is why nothing marks these rows as staff-created.
-it('files a minimal report as the acting moderator', async () => {
-	const res = await staffPost('/api/staff/reports', 8110, {
-		reportedPlayerId: 8111,
-		reportCategory: 102,
-		details: 'Seen in a log, in the Rec Center',
-	})
-	expect(res.status).toBe(200)
-	const report = (await res.json()) as Record<string, unknown>
-	expect(report.reporter_player_id).toBe(8110)
-	expect(report.reported_player_id).toBe(8111)
-	expect(report.report_category).toBe(102)
-	expect(report.details).toBe('Seen in a log, in the Rec Center')
-	// Filed unbanned: a report is not a ban, and the ban is a separate decision.
-	expect(report.banned).toBe(0)
-	expect(report.banned_at).toBeNull()
-	expect(report.banned_by_player_id).toBeNull()
-})
-
-// Who, what kind and why — and nothing else. A moderator does not know a room's numeric
-// id and would have to go and look it up, so WHERE goes in `details` with the rest of the
-// account of what happened. `room_id` is a player report's column: the client that filed
-// one knows the id it was standing in, and a hand-written row must not pretend to.
-it('ignores a room id on a hand-written report', async () => {
-	const res = await staffPost('/api/staff/reports', 8110, {
-		reportedPlayerId: 8112,
-		details: 'In someone’s dorm',
-		roomId: 991,
-	})
-	expect(res.status).toBe(200)
-	expect(((await res.json()) as Record<string, unknown>).room_id).toBeNull()
-})
-
-it('refuses a report with no player, and one a moderator files against themselves', async () => {
-	expect((await staffPost('/api/staff/reports', 8110, {})).status).toBe(400)
-	// The self-report is a mistake every time, and the ban it would justify locks the
-	// panel's own operator out of the game.
-	expect((await staffPost('/api/staff/reports', 8110, { reportedPlayerId: 8110 })).status).toBe(400)
-})
-
 it('filters the report search by kind', async () => {
 	const target = 8177
 	const base = { reporterPlayerId: 8178, reportedPlayerId: target }
@@ -1269,6 +1389,7 @@ it('filters the report search by kind', async () => {
 	await createReport(env.DB, { ...base, details: 'photo', imageId: 913 })
 	await createReport(env.DB, { ...base, details: 'invention', inventionId: 914 })
 	await createReport(env.DB, { ...base, details: 'event', eventId: 915 })
+	await createReport(env.DB, { ...base, details: 'room', reportedRoomId: 916 })
 
 	const search = async (kind: string) =>
 		(
@@ -1280,11 +1401,12 @@ it('filters the report search by kind', async () => {
 	expect(await search('photo')).toEqual(['photo'])
 	expect(await search('invention')).toEqual(['invention'])
 	expect(await search('event')).toEqual(['event'])
+	expect(await search('room')).toEqual(['room'])
 	// A player report is one against none of the other kinds.
 	expect(await search('player')).toEqual(['player'])
 	expect(await search('chat')).toEqual([])
 	// An unknown kind is no filter, not "nothing".
-	expect((await search('bogus')).sort()).toEqual(['event', 'invention', 'photo', 'player'])
+	expect((await search('bogus')).sort()).toEqual(['event', 'invention', 'photo', 'player', 'room'])
 })
 
 // The search is the panel's way into the log, so each filter is pinned separately: a
@@ -1408,6 +1530,129 @@ it('keeps the long tail of single reports out of the queue', async () => {
 // The ban: a duration in, an expiry stored, and the audit trail that 0020 added. The
 // duration matters because `banned_at` is what the client's block screen counts the ban
 // from — see `banBlockDetails`.
+// The AI moderation bot (AI_MODERATION_ID, 8199 in the test config) writes markdown; nobody
+// else does, so only its reports are flagged for the page to render.
+it('flags only the AI moderation bot’s report details as markdown', async () => {
+	const bot = await createReport(env.DB, {
+		reporterPlayerId: 8199,
+		reportedPlayerId: 8194,
+		details: '**Toxic** in chat',
+	})
+	const player = await createReport(env.DB, {
+		reporterPlayerId: 8195,
+		reportedPlayerId: 8194,
+		details: '**Toxic** in chat',
+	})
+	const read = async (id: number) =>
+		(await (await staffGet(`/api/staff/reports/${id}`, 8110)).json()) as Record<string, unknown>
+	expect((await read(bot.id)).details_markdown).toBe(true)
+	expect((await read(player.id)).details_markdown).toBe(false)
+})
+
+// A chat report carries a message id and usually no words of the reporter's, so the row
+// alone tells a moderator nothing about what was said. Every report read joins the message
+// on: the text out of the client's envelope, and null where there is no message to show.
+it('serves a chat report with the message it is against', async () => {
+	const sender = 8260
+	const message = await insertMessage(env.DB, {
+		chatThreadId: 77,
+		senderPlayerId: sender,
+		contents: JSON.stringify({ Type: 0, Version: 1, Data: 'you are all terrible' }),
+	})
+	const plain = await insertMessage(env.DB, {
+		chatThreadId: 77,
+		senderPlayerId: sender,
+		contents: 'not an envelope',
+	})
+	const base = { reporterPlayerId: 8261, reportedPlayerId: sender }
+	const chat = await createReport(env.DB, { ...base, chatMessageId: message.chatMessageId })
+	const raw = await createReport(env.DB, { ...base, chatMessageId: plain.chatMessageId })
+	const gone = await createReport(env.DB, { ...base, chatMessageId: 999_999 })
+	const player = await createReport(env.DB, base)
+
+	type Row = { id: number; chat_message: unknown }
+	const expected = {
+		text: 'you are all terrible',
+		time_sent: message.timeSent,
+		chat_thread_id: 77,
+	}
+	const one = (await (await staffGet(`/api/staff/reports/${chat.id}`, 8110)).json()) as Row
+	expect(one.chat_message).toEqual(expected)
+
+	const search = (await (
+		await staffGet(`/api/staff/reports?reportedPlayerId=${sender}`, 8110)
+	).json()) as { reports: Row[] }
+	const byId = new Map(search.reports.map((r) => [r.id, r.chat_message]))
+	expect(byId.get(chat.id)).toEqual(expected)
+	// Contents that aren't the envelope are the text themselves.
+	expect(byId.get(raw.id)).toMatchObject({ text: 'not an envelope' })
+	expect(byId.get(gone.id)).toBeNull()
+	expect(byId.get(player.id)).toBeNull()
+
+	const history = (await (await staffGet(`/api/staff/players/${sender}`, 8110)).json()) as {
+		reports: Row[]
+	}
+	expect(history.reports.find((r) => r.id === chat.id)?.chat_message).toEqual(expected)
+})
+
+// For the frivolous ones. The whole row goes into the audit log, so it can be put back.
+it('deletes a report, and records the row it deleted', async () => {
+	const report = await createReport(env.DB, {
+		reporterPlayerId: 8191,
+		reportedPlayerId: 8190,
+		reportCategory: 102,
+		details: 'they beat me at paintball',
+	})
+	const del = (id: number, roles = ['moderator']) =>
+		tokenFor(8110, roles).then((t) =>
+			SELF.fetch(`https://example.com/api/staff/reports/${id}`, {
+				method: 'DELETE',
+				headers: { authorization: `Bearer ${t}` },
+			})
+		)
+
+	expect((await del(report.id, ['gameClient'])).status).toBe(403)
+	expect(await getReportById(env.DB, report.id)).not.toBeNull()
+
+	const res = await del(report.id)
+	expect(res.status).toBe(200)
+	expect(await getReportById(env.DB, report.id)).toBeNull()
+	// Gone is gone: a second delete is a 404, not a quiet success.
+	expect((await del(report.id)).status).toBe(404)
+
+	const audit = await env.DB.prepare(
+		`SELECT player_id, data FROM audit_log
+		 WHERE action = 'delete_report' AND json_extract(data, '$.reportId') = ?1`
+	)
+		.bind(report.id)
+		.first<{ player_id: number; data: string }>()
+	expect(audit?.player_id).toBe(8110)
+	expect(JSON.parse(audit!.data).report).toMatchObject({
+		reported_player_id: 8190,
+		details: 'they beat me at paintball',
+	})
+})
+
+// The ban lives on the report, so deleting the row would lift it with no record it existed.
+it('refuses to delete a report with a ban on it, until the ban is lifted', async () => {
+	const report = await createReport(env.DB, { reporterPlayerId: 8193, reportedPlayerId: 8192 })
+	expect((await staffPost(`/api/staff/reports/${report.id}/ban`, 8110, { days: 1 })).status).toBe(
+		200
+	)
+	const del = async () =>
+		SELF.fetch(`https://example.com/api/staff/reports/${report.id}`, {
+			method: 'DELETE',
+			headers: { authorization: `Bearer ${await tokenFor(8110, ['moderator'])}` },
+		})
+
+	expect((await del()).status).toBe(409)
+	expect(await getReportById(env.DB, report.id)).not.toBeNull()
+
+	await staffPost(`/api/staff/reports/${report.id}/ban`, 8110, { banned: false })
+	expect((await del()).status).toBe(200)
+	expect(await getReportById(env.DB, report.id)).toBeNull()
+})
+
 it('bans from a report, recording who did it and when', async () => {
 	const report = await createReport(env.DB, {
 		reporterPlayerId: 8161,
@@ -1610,12 +1855,15 @@ it('throws a banned player out of the instance they are standing in', async () =
 		200
 	)
 
-	const frames = (await (await hub().fetch('http://do/all')).json()) as Array<{
-		playerIds?: number[]
-		ephemeral?: boolean
-		notificationType: number | string
-		data: Record<string, unknown>
-	}>
+	// Only the kicks (ModerationKick, 22): the ban also messages the reporter, pinned on its own.
+	const frames = (
+		(await (await hub().fetch('http://do/all')).json()) as Array<{
+			playerIds?: number[]
+			ephemeral?: boolean
+			notificationType: number | string
+			data: Record<string, unknown>
+		}>
+	).filter((f) => f.notificationType === 22)
 	expect(frames).toHaveLength(1)
 	expect(frames[0].playerIds).toEqual([8190])
 	// EPHEMERAL: a kick is true of the moment it happened. Queued and delivered on a later
@@ -1648,6 +1896,57 @@ it('throws a banned player out of the instance they are standing in', async () =
 	expect(presence?.instance).toBe(-2)
 })
 
+// The people who reported a player hear that it came to something: a stored Coach message
+// each (so an offline reporter reads it later), pushed as `MessageReceived`. Once per
+// reporter however many reports they filed, never to the moderator whose own report the
+// ban hangs on, and not again when a standing ban is extended.
+it('thanks everyone who reported a player when that player is banned', async () => {
+	const hub = () => env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+	const banned = 8250
+	await createReport(env.DB, { reporterPlayerId: 8251, reportedPlayerId: banned })
+	await createReport(env.DB, { reporterPlayerId: 8251, reportedPlayerId: banned })
+	await createReport(env.DB, { reporterPlayerId: 8252, reportedPlayerId: banned })
+	// Someone else's reporter, who must hear nothing.
+	await createReport(env.DB, { reporterPlayerId: 8253, reportedPlayerId: 8254 })
+	// The report the ban hangs on is the moderator's own.
+	const report = await createReport(env.DB, { reporterPlayerId: 8110, reportedPlayerId: banned })
+
+	await hub().fetch('http://do/all', { method: 'DELETE' })
+	expect((await staffPost(`/api/staff/reports/${report.id}/ban`, 8110, { days: 1 })).status).toBe(
+		200
+	)
+
+	const text =
+		"We've taken action against a player you've previously reported for bad conduct. Thank you for helping keep RecFlare a friendly and welcoming place!"
+	for (const reporter of [8251, 8252]) {
+		const inbox = await getNotificationsForPlayer(env.DB, reporter)
+		expect(inbox).toHaveLength(1)
+		expect(inbox[0]).toMatchObject({ FromPlayerId: 1, ToPlayerId: reporter, Type: 100, Data: text })
+	}
+	for (const other of [8110, 8253, banned]) {
+		expect(await getNotificationsForPlayer(env.DB, other)).toHaveLength(0)
+	}
+
+	const frames = (
+		(await (await hub().fetch('http://do/all')).json()) as Array<{
+			playerId?: number
+			notificationType: number | string
+			data: Record<string, unknown>
+		}>
+	).filter((f) => f.notificationType === 2)
+	// Most recent reporter first.
+	expect(frames.map((f) => f.playerId)).toEqual([8252, 8251])
+	// The frame carries the stored row, so the client can read the same message back.
+	const stored = await getNotificationsForPlayer(env.DB, frames[0].playerId!)
+	expect(frames[0].data).toMatchObject({ Id: stored[0].Id, FromPlayerId: 1, Type: 100, Data: text })
+
+	// Extending the standing ban is not news: nobody is thanked twice.
+	expect((await staffPost(`/api/staff/reports/${report.id}/ban`, 8110, { days: 9 })).status).toBe(
+		200
+	)
+	expect(await getNotificationsForPlayer(env.DB, 8251)).toHaveLength(1)
+})
+
 // Online but not standing in any room — in a menu — is still banned from the game, and is
 // told so now rather than at their next sign-in.
 it('tells a banned player who is online but in no instance', async () => {
@@ -1668,11 +1967,15 @@ it('tells a banned player who is online but in no instance', async () => {
 		(await staffPost(`/api/staff/reports/${report.id}/ban`, 8110, { permanent: true })).status
 	).toBe(200)
 
-	const frames = (await (await hub().fetch('http://do/all')).json()) as Array<{
-		playerIds?: number[]
-		ephemeral?: boolean
-		data: Record<string, unknown>
-	}>
+	// Only the kicks (ModerationKick, 22): the ban also messages the reporter.
+	const frames = (
+		(await (await hub().fetch('http://do/all')).json()) as Array<{
+			playerIds?: number[]
+			ephemeral?: boolean
+			notificationType: number | string
+			data: Record<string, unknown>
+		}>
+	).filter((f) => f.notificationType === 22)
 	expect(frames).toHaveLength(1)
 	expect(frames[0]).toMatchObject({ playerIds: [8195], ephemeral: true })
 	// No session to name, and a permanent ban carries the largest duration the field holds.
@@ -1691,8 +1994,76 @@ it('bans an offline player without a kick to push', async () => {
 	)
 	await expect(getReportById(env.DB, report.id)).resolves.toMatchObject({ banned: 1 })
 
-	const frames = (await (await hub().fetch('http://do/all')).json()) as unknown[]
-	expect(frames).toHaveLength(0)
+	// No kick (ModerationKick, 22) — the reporter's thanks is the only frame the ban sends.
+	const frames = (await (await hub().fetch('http://do/all')).json()) as Array<{
+		notificationType: number | string
+	}>
+	expect(frames.filter((f) => f.notificationType === 22)).toHaveLength(0)
+})
+
+// An alt already standing in a room when its main is banned keeps a presence row there, and
+// Tachyon admits whoever `match` reports in an instance — so the ban has to move it out too.
+it('moves accounts a ban reaches through a link out of their instance', async () => {
+	const hub = () => env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+	await hub().fetch('http://do/all', { method: 'DELETE' })
+
+	const seedAccount = (data: Record<string, unknown>) =>
+		env.DB.prepare('INSERT OR REPLACE INTO account (data) VALUES (?1)')
+			.bind(JSON.stringify(data))
+			.run()
+	await seedAccount({ accountId: 8240, username: 'Main', lastLoginIp: '203.0.113.40' })
+	// In a live room on the same address — the one that must be moved.
+	await seedAccount({ accountId: 8241, username: 'AltInRoom', signupIp: '203.0.113.40' })
+	// Same address but already in the offline dorm — nothing to leave.
+	await seedAccount({ accountId: 8242, username: 'AltInDorm', signupIp: '203.0.113.40' })
+	// In a live room but sharing nothing — untouched.
+	await seedAccount({ accountId: 8243, username: 'Stranger', signupIp: '203.0.113.41' })
+	const present = (accountId: number, roomInstanceId: number) =>
+		setPresence(env.DB, {
+			accountId,
+			roomInstance: { roomInstanceId },
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 0,
+			platform: 4,
+			appVersion: 'test',
+		})
+	await present(8241, 77101)
+	await present(8242, -2)
+	await present(8243, 77102)
+
+	const report = await createReport(env.DB, { reporterPlayerId: 8244, reportedPlayerId: 8240 })
+	expect((await staffPost(`/api/staff/reports/${report.id}/ban`, 8110, { days: 1 })).status).toBe(
+		200
+	)
+
+	const instanceOf = async (accountId: number) =>
+		(
+			await env.DB.prepare(
+				"SELECT json_extract(data, '$.roomInstance.roomInstanceId') AS instance FROM presence WHERE json_extract(data, '$.accountId') = ?1"
+			)
+				.bind(accountId)
+				.first<{ instance: number | null }>()
+		)?.instance
+	expect(await instanceOf(8241)).toBe(-2)
+	expect(await instanceOf(8242)).toBe(-2)
+	expect(await instanceOf(8243)).toBe(77102)
+
+	// The main is offline, so the only frame is the alt's — a plain kick, never the ban screen:
+	// the account may be a housemate, and that screen would describe someone else's ban.
+	const frames = (await (await hub().fetch('http://do/all')).json()) as Array<{
+		playerIds?: number[]
+		ephemeral?: boolean
+		data: Record<string, unknown>
+	}>
+	expect(frames).toHaveLength(1)
+	expect(frames[0]).toMatchObject({ playerIds: [8241], ephemeral: true })
+	expect(frames[0].data).toMatchObject({
+		IsBan: false,
+		Duration: 0,
+		GameSessionId: 77101,
+		PlayerIdReporter: null,
+	})
 })
 
 // One screen, one call: a moderator deciding what to do about an account reads the
@@ -1754,21 +2125,85 @@ it('previews which other accounts a ban would reach', async () => {
 	await seedAccount({ accountId: 8221, username: 'Housemate', signupIp: '203.0.113.9' })
 	await linkPlatformIdentity(env.DB, 8220, PlatformType.Steam, 'steam-8220')
 	await linkPlatformIdentity(env.DB, 8222, PlatformType.Steam, 'steam-8220')
+	// An address the evader used once, kept only in the history — and a fourth account that
+	// shares nothing but that.
+	const seen = new Date('2026-02-03T04:05:06.000Z')
+	await recordAccountIp(env.DB, 8220, '203.0.113.9', { now: seen })
+	await recordAccountIp(env.DB, 8220, '198.51.100.9', { now: seen, country: 'DE' })
+	await seedAccount({ accountId: 8223, username: 'OldFriend', signupIp: '198.51.100.23' })
+	await recordAccountIp(env.DB, 8223, '198.51.100.9', { now: seen })
 
 	const preview = (await (await staffGet('/api/staff/players/8220/linked', 8110)).json()) as {
 		arms: { ip: boolean; platform: boolean }
-		linked: Array<{ accountId: number; username: string | null; via: string }>
+		self: LinkedRow
+		linked: LinkedRow[]
+	}
+	type LinkedRow = {
+		accountId: number
+		username: string | null
+		via: string[]
+		platforms: Array<{ platform: number; platformId: string }>
+		signupIp: string | null
+		lastLoginIp: string | null
+		ips: Array<{
+			ip: string
+			country: string | null
+			firstSeen: string
+			lastSeen: string
+			hits: number
+		}>
 	}
 	// BAN_EVASION_MATCH is unset in the test config, so both arms are live — the default
 	// an operator who sets nothing gets.
 	expect(preview.arms).toEqual({ ip: true, platform: true })
 
-	// The platform match is the sharp one (a proven identity) and sorts first; the IP one
-	// is the coarse arm that would catch the housemate.
-	expect(preview.linked.find((l) => l.accountId === 8222)?.via).toBe('platform')
-	expect(preview.linked.find((l) => l.accountId === 8221)).toMatchObject({
-		via: 'ip',
+	// One row per account, carrying what it logs in with: the platform match is the sharp
+	// one (a proven identity) and names the platform the shared id is on; the IP one is the
+	// coarse arm that would catch the housemate, whose row shows no platform login — the
+	// detail that lets a moderator read it as a housemate rather than an alt.
+	expect(preview.linked.find((l) => l.accountId === 8222)).toEqual({
+		accountId: 8222,
+		username: null,
+		via: ['platform'],
+		platforms: [{ platform: PlatformType.Steam, platformId: 'steam-8220' }],
+		signupIp: null,
+		lastLoginIp: null,
+		ips: [],
+	})
+	expect(preview.linked.find((l) => l.accountId === 8221)).toEqual({
+		accountId: 8221,
 		username: 'Housemate',
+		via: ['ip'],
+		platforms: [],
+		signupIp: '203.0.113.9',
+		lastLoginIp: null,
+		ips: [],
+	})
+	// Matched on an address that lives only in the two histories — the blobs share nothing —
+	// and the row carries that history, so the moderator can see the one address it rests on.
+	const at = seen.toISOString()
+	expect(preview.linked.find((l) => l.accountId === 8223)).toEqual({
+		accountId: 8223,
+		username: 'OldFriend',
+		via: ['ip'],
+		platforms: [],
+		signupIp: '198.51.100.23',
+		lastLoginIp: null,
+		ips: [{ ip: '198.51.100.9', country: null, firstSeen: at, lastSeen: at, hits: 1 }],
+	})
+	// The player asked about heads the table in the same shape, so what the matches were
+	// made on is in view; nothing matched them to themselves.
+	expect(preview.self).toEqual({
+		accountId: 8220,
+		username: 'Evader',
+		via: [],
+		platforms: [{ platform: PlatformType.Steam, platformId: 'steam-8220' }],
+		signupIp: null,
+		lastLoginIp: '203.0.113.9',
+		ips: [
+			{ ip: '198.51.100.9', country: 'DE', firstSeen: at, lastSeen: at, hits: 1 },
+			{ ip: '203.0.113.9', country: null, firstSeen: at, lastSeen: at, hits: 1 },
+		],
 	})
 	// Never the account asked about: the question is who ELSE.
 	expect(preview.linked.map((l) => l.accountId)).not.toContain(8220)
@@ -1825,7 +2260,7 @@ it('leaves the panel’s own routes to the SPA rather than the staff endpoints',
 		'/moderation/search',
 		'/moderation/bans',
 		'/moderation/players/5',
-		'/moderation/reports/5/ban',
+		'/moderation/reports/5',
 	]) {
 		const res = await SELF.fetch(`https://example.com${path}`)
 		expect(res.status).not.toBe(401)
@@ -1932,22 +2367,33 @@ it('gifts a player tokens in a gift box', async () => {
 it('refuses a token gift that is not a whole number, too large, or to nobody', async () => {
 	await updateAccount(env.DB, 8301, { username: 'NotGifted' })
 	// A fraction and a word are not amounts, and the cap binds in both directions, since a
-	// negative gift takes tokens away. Zero is allowed — see the empty box below.
-	for (const amount of [1.5, 'lots', 10_001, -10_001]) {
+	// negative gift takes tokens away. The cap is the developer's (100,000), not the
+	// operator's 10,000 — every caller is a developer, the gift being developer-only — so
+	// 10,001 is fine and 100,001 is not. Zero is allowed — see the empty box below.
+	for (const amount of [1.5, 'lots', 100_001, -100_001]) {
 		const res = await devPost('/api/staff/players/8301/gift-tokens', 8110, { amount })
 		expect(res.status).toBe(400)
 	}
+	const large = await devPost('/api/staff/players/8301/gift-tokens', 8110, { amount: 10_001 })
+	expect(large.status).toBe(200)
+	await expect(
+		getBalance(env.DB, 8301, CurrencyType.RecCenterTokens, DEFAULT_STARTING_TOKENS)
+	).resolves.toBe(DEFAULT_STARTING_TOKENS + 10_001)
+	// Take it back so the rest of the test sees an untouched player.
+	expect(
+		(await devPost('/api/staff/players/8301/gift-tokens', 8110, { amount: -10_001 })).status
+	).toBe(200)
 	expect((await devPost('/api/staff/players/8399/gift-tokens', 8110, { amount: 5 })).status).toBe(
 		404
 	)
-	expect(await getPendingGifts(env.DB, 8301)).toEqual([])
-	expect(await auditRows('gift_tokens', 8301)).toEqual([])
+	expect(await getPendingGifts(env.DB, 8301)).toHaveLength(2)
+	expect(await auditRows('gift_tokens', 8301)).toHaveLength(2)
 })
 
-// A negative gift takes tokens back — through the same guarded debit a purchase spends with,
-// so it cannot overdraw. It still mints a box, carrying the negative amount: what the client
+// A negative gift takes tokens back, whether or not the player holds that many: the balance
+// may go below zero. It still mints a box, carrying the negative amount: what the client
 // makes of one is the thing being found out.
-it('takes tokens back on a negative gift, and cannot overdraw', async () => {
+it('takes tokens back on a negative gift, below zero if need be', async () => {
 	const hub = () => env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
 	await hub().fetch('http://do/all', { method: 'DELETE' })
 	await updateAccount(env.DB, 8360, { username: 'Indebted' })
@@ -1984,18 +2430,23 @@ it('takes tokens back on a negative gift, and cannot overdraw', async () => {
 		},
 	])
 
-	// More than they hold changes nothing: no debit, no box, no audit row beyond the first.
-	// Under the cap, so this is the BALANCE refusing it and not the typo guard (they hold
-	// DEFAULT_STARTING_TOKENS - 400 by now).
-	const tooMuch = await devPost('/api/staff/players/8360/gift-tokens', 8110, {
+	// More than they hold is taken anyway, leaving a negative balance (they hold
+	// DEFAULT_STARTING_TOKENS - 400 by now), and the frame carries that negative total.
+	await hub().fetch('http://do/all', { method: 'DELETE' })
+	const overdraw = await devPost('/api/staff/players/8360/gift-tokens', 8110, {
 		amount: -(DEFAULT_STARTING_TOKENS - 100),
 	})
-	expect(tooMuch.status).toBe(400)
+	expect(overdraw.status).toBe(200)
+	expect(await overdraw.json()).toMatchObject({ balance: -300 })
 	await expect(
 		getBalance(env.DB, 8360, CurrencyType.RecCenterTokens, DEFAULT_STARTING_TOKENS)
-	).resolves.toBe(DEFAULT_STARTING_TOKENS - 400)
-	expect(await getPendingGifts(env.DB, 8360)).toHaveLength(1)
-	expect(await auditRows('gift_tokens', 8360)).toHaveLength(1)
+	).resolves.toBe(-300)
+	expect(await getPendingGifts(env.DB, 8360)).toHaveLength(2)
+	expect(await auditRows('gift_tokens', 8360)).toHaveLength(2)
+	const overdrawn = (await (await hub().fetch('http://do/all')).json()) as Array<{
+		data: Record<string, unknown>
+	}>
+	expect(overdrawn[0].data).toMatchObject({ Balance: -300 })
 })
 
 // The room is the audience, not one session: everyone standing in any instance of it, read
@@ -2051,14 +2502,15 @@ it('sends tokens to everyone in a room, across its instances', async () => {
 })
 
 // An empty room is a 404 rather than a silent success: a staffer who pressed the button
-// expects somebody to have been paid.
+// expects somebody to have been paid. The cap is the DROP's (1,000 each, both directions),
+// not the one-player gift's: the amount multiplies by the room.
 it('refuses a room gift with nobody in the room, and a bad amount', async () => {
 	expect((await devPost('/api/staff/rooms/7799/gift-tokens', 8110, { amount: 10 })).status).toBe(
 		404
 	)
-	expect(
-		(await devPost('/api/staff/rooms/7700/gift-tokens', 8110, { amount: 10_001 })).status
-	).toBe(400)
+	for (const amount of [1_001, -1_001]) {
+		expect((await devPost('/api/staff/rooms/7700/gift-tokens', 8110, { amount })).status).toBe(400)
+	}
 })
 
 // The box says what the staffer wrote, when they wrote something: the one-player and room
@@ -2468,6 +2920,78 @@ it('clears a player’s password so they can set a new one in game', async () =>
 	expect((await staffPost('/api/staff/players/8397/clear-password', 8110, {})).status).toBe(404)
 })
 
+it('clears a player’s IPs — history, signup and last login — and nobody else’s', async () => {
+	await updateAccount(env.DB, 8330, {
+		username: 'Roamer',
+		signupIp: '192.0.2.30',
+		lastLoginIp: '203.0.113.30',
+	})
+	await updateAccount(env.DB, 8331, { username: 'Roommate', signupIp: '203.0.113.30' })
+	await recordAccountIp(env.DB, 8330, '203.0.113.30')
+	await recordAccountIp(env.DB, 8330, '198.51.100.30')
+	await recordAccountIp(env.DB, 8331, '203.0.113.30')
+
+	let res = await staffPost('/api/staff/players/8330/clear-ips', 8110, {})
+	expect(res.status).toBe(200)
+	expect(await res.json()).toEqual({ playerId: 8330, cleared: 3 })
+	expect(await listAccountIps(env.DB, 8330)).toEqual([])
+	// Both of the blob's addresses go too, and nothing else on the account does.
+	const account = await getAccount(env.DB, 8330)
+	expect(account).toMatchObject({ accountId: 8330, username: 'Roamer' })
+	expect(account).not.toHaveProperty('signupIp')
+	expect(account).not.toHaveProperty('lastLoginIp')
+	// Another account on the same address keeps its own.
+	expect((await listAccountIps(env.DB, 8331)).map((r) => r.ip)).toEqual(['203.0.113.30'])
+	expect((await getAccount(env.DB, 8331))?.signupIp).toBe('203.0.113.30')
+
+	// Clearing it again is harmless, and says there was nothing to clear.
+	res = await staffPost('/api/staff/players/8330/clear-ips', 8110, {})
+	expect(await res.json()).toEqual({ playerId: 8330, cleared: 0 })
+
+	expect(await auditRows('clear_ips', 8330)).toEqual([
+		{ actor: 8110, data: { playerId: 8330, cleared: 3 } },
+		{ actor: 8110, data: { playerId: 8330, cleared: 0 } },
+	])
+	expect((await staffPost('/api/staff/players/8395/clear-ips', 8110, {})).status).toBe(404)
+})
+
+it('marks every image of a player invisible and nobody else’s', async () => {
+	await updateAccount(env.DB, 8350, { username: 'Griefer' })
+	await createImage(env.DB, { imageName: 'grief/8350-a.jpg', playerId: 8350 })
+	await createImage(env.DB, { imageName: 'grief/8350-b.jpg', playerId: 8350, type: 4 })
+	await createImage(env.DB, { imageName: 'grief/8351.jpg', playerId: 8351 })
+
+	let res = await staffPost('/api/staff/players/8350/mark-images-invisible', 8110, {})
+	expect(res.status).toBe(200)
+	expect(await res.json()).toEqual({ playerId: 8350, marked: 2 })
+	// Gone to every ordinary read, and stored deleted, private and locked.
+	for (const name of ['grief/8350-a.jpg', 'grief/8350-b.jpg']) {
+		expect(await getImageByName(env.DB, name)).toBeNull()
+		expect(await getImageByName(env.DB, name, { includeDeleted: true })).toMatchObject({
+			Deleted: true,
+			Accessibility: 0,
+			AccessibilityLocked: true,
+		})
+	}
+	// Another player's image is as it was.
+	expect(await getImageByName(env.DB, 'grief/8351.jpg')).toMatchObject({
+		Accessibility: 1,
+		AccessibilityLocked: false,
+	})
+
+	// Marking again is harmless, and says there was nothing left to mark.
+	res = await staffPost('/api/staff/players/8350/mark-images-invisible', 8110, {})
+	expect(await res.json()).toEqual({ playerId: 8350, marked: 0 })
+
+	expect(await auditRows('mark_images_invisible', 8350)).toEqual([
+		{ actor: 8110, data: { playerId: 8350, marked: 2 } },
+		{ actor: 8110, data: { playerId: 8350, marked: 0 } },
+	])
+	expect((await staffPost('/api/staff/players/8396/mark-images-invisible', 8110, {})).status).toBe(
+		404
+	)
+})
+
 it('clears a player’s dorm by publishing an empty save over the newest one', async () => {
 	await updateAccount(env.DB, 8340, { username: 'Timetraveler' })
 	expect((await staffPost('/api/staff/players/8340/clear-dorm', 8110, {})).status).toBe(404)
@@ -2581,31 +3105,6 @@ it('clears the dorm the player picked, not their provisioned one', async () => {
 	// A pick that is no longer a dorm they run falls back to the provisioned dorm.
 	await env.DB.prepare('DELETE FROM room WHERE room_id = ?1').bind(picked).run()
 	expect(await clear()).toBe(provisioned)
-})
-
-it('clears every instance of a room, for any staff member', async () => {
-	const make = (roomId: number, photonRoomId: string) =>
-		createRoomInstance(env.DB, { ownerAccountId: 8110, roomId, photonRoomId })
-	const a = await make(7740, 'clear-a')
-	const b = await make(7740, 'clear-b')
-	const other = await make(7741, 'clear-other')
-
-	// A moderator, not only a developer, may clear a room.
-	const res = await staffPost('/api/staff/rooms/7740/clear-instances', 8101, {})
-	expect(res.status).toBe(200)
-	const body = (await res.json()) as { roomId: number; deleted: number[] }
-	expect(body.roomId).toBe(7740)
-	expect(body.deleted.toSorted()).toEqual([a.roomInstanceId, b.roomInstanceId].toSorted())
-	expect(await getRoomInstancesByRoom(env.DB, 7740)).toEqual([])
-	// Another room's instances are untouched.
-	expect((await getRoomInstancesByRoom(env.DB, 7741)).map((i) => i.roomInstanceId)).toEqual([
-		other.roomInstanceId,
-	])
-
-	// Clearing an empty room succeeds and deletes nothing.
-	const again = await staffPost('/api/staff/rooms/7740/clear-instances', 8101, {})
-	expect(await again.json()).toEqual({ roomId: 7740, deleted: [] })
-	expect((await staffPost('/api/staff/rooms/abc/clear-instances', 8101, {})).status).toBe(400)
 })
 
 it('grants a player Plus, developers only', async () => {
@@ -2939,9 +3438,11 @@ it('gifts a player a consumable in a gift box, and again', async () => {
 	}
 	expect(first).toMatchObject({ kind: 'consumable', name: 'Supreme Pizza', count: 1, owned: 1 })
 
+	// The row is in the item's own unit: this desc is a 120-second potion in consumables.json, so
+	// one gifted unit is 120 (the client meters a running potion out of it).
 	let owned = await getConsumables(env.DB, 8430)
 	expect(owned).toHaveLength(1)
-	expect(owned[0]).toMatchObject({ ConsumableItemDesc: '0DsHcPhR_Eybn53UxKJhJw', Count: 1 })
+	expect(owned[0]).toMatchObject({ ConsumableItemDesc: '0DsHcPhR_Eybn53UxKJhJw', Count: 120 })
 	let gifts = await getPendingGifts(env.DB, 8430)
 	expect(gifts).toHaveLength(1)
 	expect(gifts[0]).toMatchObject({
@@ -2978,22 +3479,86 @@ it('gifts a player a consumable in a gift box, and again', async () => {
 		},
 	])
 
-	// Again, by the store's id this time: a second instance, and the box knows they had one.
+	// Again, by the store's id this time. A potion is METERED, one row per unit (the client
+	// counts instances), so this is a second instance of 120 and a box naming that new row,
+	// which knows they had one potion's 120 already.
 	res = await giftItem(8430, '91010', 'Seconds?')
 	expect(res.status).toBe(200)
 	expect(await res.json()).toMatchObject({ kind: 'consumable', owned: 2 })
 	owned = await getConsumables(env.DB, 8430)
 	expect(owned).toHaveLength(1)
-	expect(owned[0]).toMatchObject({ Count: 2 })
+	expect(owned[0]).toMatchObject({ Count: 120 })
 	expect(owned[0].Ids).toHaveLength(2)
 	gifts = await getPendingGifts(env.DB, 8430)
+	expect(new Set(gifts.map((g) => g.ConsumableMappingId))).toEqual(new Set(owned[0].Ids))
 	expect(gifts).toHaveLength(2)
-	expect(gifts.map((g) => g.ConsumablePreExistingCount ?? -1).sort((a, b) => a - b)).toEqual([0, 1])
+	expect(gifts.map((g) => g.ConsumablePreExistingCount ?? -1).sort((a, b) => a - b)).toEqual([
+		0, 120,
+	])
 	expect(gifts.map((g) => g.Message).sort()).toEqual(['A gift from the staff!', 'Seconds?'])
 
 	expect((await giftItem(8430, '0DsHcPhR_Eybn53UxKJhJw', 'x'.repeat(257))).status).toBe(400)
 	expect((await giftItem(8393, '0DsHcPhR_Eybn53UxKJhJw')).status).toBe(404)
 	expect(await getConsumables(env.DB, 8430)).toEqual(owned)
+})
+
+// One of a consumable to everyone in a room, every instance of it, each with their own box;
+// the boxes announced together. Only a consumable is taken: a skin would need an
+// "already owns" sweep the room gift doesn't do.
+it('gifts a consumable to everyone in a room', async () => {
+	await clearHub()
+	const inRoom = async (accountId: number, roomId: number, roomInstanceId: number) =>
+		setPresence(env.DB, {
+			accountId,
+			roomInstance: { roomId, roomInstanceId },
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 0,
+			platform: 4,
+			appVersion: 'test',
+		})
+	await inRoom(8490, 7740, 77401)
+	await inRoom(8491, 7740, 77402)
+	await inRoom(8492, 7741, 77403)
+	await seedCatalogRow('RoomGiftPizza', 91090, 'consumable', 'Room Pizza')
+	await seedCatalogRow('RoomGiftSkin', 91091, 'skin', 'Room Skin', 'Prefab')
+
+	const res = await devPost('/api/staff/rooms/7740/gift-consumable', 8110, {
+		itemId: 'RoomGiftPizza',
+		message: 'Pizza party',
+	})
+	expect(res.status).toBe(200)
+	expect(await res.json()).toEqual({
+		roomId: 7740,
+		consumableItemDesc: 'RoomGiftPizza',
+		name: 'Room Pizza',
+		paid: [8490, 8491],
+	})
+	for (const playerId of [8490, 8491]) {
+		expect(await getConsumables(env.DB, playerId)).toHaveLength(1)
+		const gifts = await getPendingGifts(env.DB, playerId)
+		expect(gifts).toHaveLength(1)
+		expect(gifts[0]).toMatchObject({
+			ConsumableItemDesc: 'RoomGiftPizza',
+			ConsumableCount: 1,
+			AvatarItemType: null,
+			Message: 'Pizza party',
+		})
+	}
+	expect(await getPendingGifts(env.DB, 8492)).toEqual([])
+	expect((await hubFrames()).map((f) => [f.playerId, f.notificationType])).toEqual([
+		[8490, 31],
+		[8491, 31],
+	])
+
+	expect(
+		(await devPost('/api/staff/rooms/7740/gift-consumable', 8110, { itemId: 'RoomGiftSkin' }))
+			.status
+	).toBe(400)
+	expect(
+		(await devPost('/api/staff/rooms/7799/gift-consumable', 8110, { itemId: 'RoomGiftPizza' }))
+			.status
+	).toBe(404)
 })
 
 // One id field, so the id decides the kind — and a UUID could be anything, so BOTH tables are
@@ -3434,7 +3999,7 @@ it('decodes a bot member read: roles, gone, halt and error', async () => {
 // ---- Studio upload access ---------------------------------------------------
 //
 // RecFlare Studio treats the JWT role `betastudio` as permission to upload. Staff
-// set the account's `hasStudio` flag here; auth stamps it onto the next login and
+// grant the account's `betastudio` role here; auth stamps it onto the next login and
 // the next refresh. A signed-in player can ask about themselves. They cannot see or
 // edit the list.
 
@@ -3460,8 +4025,8 @@ it('tells a signed-in player whether they can upload, and nobody else', async ()
 			headers: { authorization: `Bearer ${await tokenFor(8601, ['gameClient'])}` },
 		})
 		expect(await rolled.json()).toMatchObject({ granted: true, avatar: false, screenshare: false })
-		// The flag itself never moved; the staff list is still empty of this account.
-		expect((await getAccount(env.DB, 8601))?.hasStudio).not.toBe(true)
+		// The account's own role never moved; the staff list is still empty of this account.
+		expect(await holdsRole(8601, 'betastudio')).toBe(false)
 	} finally {
 		if (original === undefined) delete env.STUDIO_ROLLOUT
 		else env.STUDIO_ROLLOUT = original
@@ -3473,20 +4038,18 @@ it('lets staff add, list, and remove studio upload access', async () => {
 	await updateAccount(env.DB, 8602, { username: 'OtherFan' })
 	await updateAccount(env.DB, 8110, { username: 'Moderator' })
 
-	expect((await staffPost('/api/staff/studio-access', 8110, {})).status).toBe(400)
-	expect((await staffPost('/api/staff/studio-access', 8110, { username: 'Nobody' })).status).toBe(
-		404
-	)
+	expect((await devPost('/api/staff/studio-access', 8110, {})).status).toBe(400)
+	expect((await devPost('/api/staff/studio-access', 8110, { username: 'Nobody' })).status).toBe(404)
 	expect(
 		(
-			await staffPost('/api/staff/studio-access', 8110, {
+			await devPost('/api/staff/studio-access', 8110, {
 				username: 'StudioFan',
 				accountId: 8602,
 			})
 		).status
 	).toBe(400)
 
-	const added = await staffPost('/api/staff/studio-access', 8110, { username: '@StudioFan' })
+	const added = await devPost('/api/staff/studio-access', 8110, { username: '@StudioFan' })
 	expect(added.status).toBe(200)
 	expect(await added.json()).toEqual({
 		accountId: 8601,
@@ -3495,7 +4058,7 @@ it('lets staff add, list, and remove studio upload access', async () => {
 		alreadyGranted: false,
 	})
 
-	const again = await staffPost('/api/staff/studio-access', 8110, { accountId: 8601 })
+	const again = await devPost('/api/staff/studio-access', 8110, { accountId: 8601 })
 	expect(again.status).toBe(200)
 	expect(await again.json()).toMatchObject({ accountId: 8601, alreadyGranted: true })
 
@@ -3504,22 +4067,22 @@ it('lets staff add, list, and remove studio upload access', async () => {
 	})
 	expect(await mine.json()).toMatchObject({ granted: true, avatar: false, screenshare: false })
 
-	const list = await staffGet('/api/staff/studio-access', 8110)
+	const list = await devGet('/api/staff/studio-access', 8110)
 	expect(list.status).toBe(200)
 	const body = (await list.json()) as { accounts: Array<{ accountId: number }> }
 	expect(body.accounts).toEqual([
 		{ accountId: 8601, username: 'StudioFan', displayName: expect.any(String), enabled: true },
 	])
-	expect((await getAccount(env.DB, 8601))?.hasStudio).toBe(true)
+	expect(await holdsRole(8601, 'betastudio')).toBe(true)
 
-	expect((await staffDelete('/api/staff/studio-access/nope', 8110)).status).toBe(400)
-	expect((await staffDelete('/api/staff/studio-access/8609', 8110)).status).toBe(404)
+	expect((await devDelete('/api/staff/studio-access/nope', 8110)).status).toBe(400)
+	expect((await devDelete('/api/staff/studio-access/8609', 8110)).status).toBe(404)
 
-	const removed = await staffDelete('/api/staff/studio-access/8601', 8110)
+	const removed = await devDelete('/api/staff/studio-access/8601', 8110)
 	expect(removed.status).toBe(200)
 	expect(await removed.json()).toEqual({ accountId: 8601, granted: false, removed: true })
-	expect((await getAccount(env.DB, 8601))?.hasStudio).toBe(false)
-	const repeat = await staffDelete('/api/staff/studio-access/8601', 8110)
+	expect(await holdsRole(8601, 'betastudio')).toBe(false)
+	const repeat = await devDelete('/api/staff/studio-access/8601', 8110)
 	expect(await repeat.json()).toEqual({ accountId: 8601, granted: false, removed: false })
 
 	const after = await SELF.fetch('https://example.com/api/studio-access', {
@@ -3545,13 +4108,12 @@ it('lets staff add, list, and remove studio upload access', async () => {
 
 // ---- Sandbox opt-in ---------------------------------------------------------
 // `match` picks the Tachyon pool off the account's `isSandbox` flag. Staff flip their OWN
-// flag from the account page; the route never takes a player id, so nobody can be moved by
-// someone else here.
+// flag from the admin page; a developer sets anyone's from the account-flags list.
 
 it('lets staff opt themselves in and out of the sandbox pool, and only themselves', async () => {
 	await updateAccount(env.DB, 8120, { username: 'SandboxMod' })
 
-	const staffPut = (accountId: number, body: unknown, roles = ['moderator']) =>
+	const staffPut = (accountId: number, body: unknown, roles = ['developer']) =>
 		tokenFor(accountId, roles).then((token) =>
 			SELF.fetch('https://example.com/api/staff/sandbox', {
 				method: 'PUT',
@@ -3560,11 +4122,11 @@ it('lets staff opt themselves in and out of the sandbox pool, and only themselve
 			})
 		)
 
-	// Off until opted in, for a moderator and a developer alike.
-	let res = await staffGet('/api/staff/sandbox', 8120)
+	// Off until opted in.
+	let res = await devGet('/api/staff/sandbox', 8120)
 	expect(res.status).toBe(200)
 	expect(await res.json()).toEqual({ sandbox: false })
-	expect((await staffGet('/api/staff/sandbox', 8120, ['developer'])).status).toBe(200)
+	expect((await devGet('/api/staff/sandbox', 8120, ['developer'])).status).toBe(200)
 
 	// Not a boolean, not a body.
 	expect((await staffPut(8120, { sandbox: 'yes' })).status).toBe(400)
@@ -3574,7 +4136,7 @@ it('lets staff opt themselves in and out of the sandbox pool, and only themselve
 	expect(res.status).toBe(200)
 	expect(await res.json()).toEqual({ sandbox: true, changed: true })
 	expect((await getAccount(env.DB, 8120))?.isSandbox).toBe(true)
-	expect(await (await staffGet('/api/staff/sandbox', 8120)).json()).toEqual({ sandbox: true })
+	expect(await (await devGet('/api/staff/sandbox', 8120)).json()).toEqual({ sandbox: true })
 
 	// Idempotent: opting in again changes nothing and says so.
 	res = await staffPut(8120, { sandbox: true })
@@ -3602,8 +4164,186 @@ it('lets staff opt themselves in and out of the sandbox pool, and only themselve
 	])
 })
 
+it('lets a developer list and set moderators, influencers and sandbox players, a list each', async () => {
+	await updateAccount(env.DB, 8130, { username: 'FlagTester' })
+	const url = '/api/staff/account-flags'
+	const put = (body: unknown, roles = ['developer']) =>
+		tokenFor(8131, roles).then((token) =>
+			SELF.fetch(`https://example.com${url}`, {
+				method: 'PUT',
+				headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+		)
+	// Which of the three lists name the player.
+	const listedIn = async () => {
+		const on: string[] = []
+		for (const flag of ['isModerator', 'isInfluencer', 'isSandbox']) {
+			const res = await staffGet(`${url}?flag=${flag}`, 8131, ['developer'])
+			expect(res.status).toBe(200)
+			const { accounts } = (await res.json()) as { accounts: Array<{ accountId: number }> }
+			if (accounts.some((a) => a.accountId === 8130)) on.push(flag)
+		}
+		return on
+	}
+
+	// Moderators and players are refused, reading and writing; signed out is a 401.
+	expect((await staffGet(`${url}?flag=isSandbox`, 8131)).status).toBe(403)
+	expect((await put({ username: 'FlagTester', isSandbox: true }, ['moderator'])).status).toBe(403)
+	expect((await put({ username: 'FlagTester', isModerator: true }, [])).status).toBe(403)
+	expect((await SELF.fetch(`https://example.com${url}?flag=isSandbox`)).status).toBe(401)
+	expect(await listedIn()).toEqual([])
+	// A list names exactly one flag.
+	expect((await staffGet(url, 8131, ['developer'])).status).toBe(400)
+	expect((await staffGet(`${url}?flag=isDeveloper`, 8131, ['developer'])).status).toBe(400)
+
+	// Only the three flags, only booleans, at least one, and a player named.
+	expect((await put({ username: 'FlagTester', isSandbox: 'yes' })).status).toBe(400)
+	expect((await put({ username: 'FlagTester', isDeveloper: true })).status).toBe(400)
+	expect((await put({ username: 'FlagTester' })).status).toBe(400)
+	expect((await put({ isSandbox: true })).status).toBe(400)
+	expect(await holdsRole(8130, 'developer')).toBe(false)
+
+	// Unknown players are a 404, and no row is created for them.
+	expect((await put({ username: 'NobodyAtAll', isSandbox: true })).status).toBe(404)
+	expect((await put({ accountId: 999999, isSandbox: true })).status).toBe(404)
+	expect(await getAccount(env.DB, 999999)).toBeNull()
+
+	// Added by username (a leading @ is fine), and now on the list.
+	let res = await put({ username: '@FlagTester', isModerator: true, isSandbox: true })
+	expect(res.status).toBe(200)
+	expect(await res.json()).toEqual({
+		accountId: 8130,
+		username: 'FlagTester',
+		isModerator: true,
+		isInfluencer: false,
+		isSandbox: true,
+		isArtTeam: false,
+		changed: ['isModerator', 'isSandbox'],
+	})
+	expect(await listedIn()).toEqual(['isModerator', 'isSandbox'])
+	// The developer's own account is untouched.
+	expect((await getAccount(env.DB, 8131))?.isSandbox).not.toBe(true)
+
+	// Toggled by account id from the list; flags left out stay put.
+	res = await put({ accountId: 8130, isInfluencer: true, isModerator: true })
+	expect(await res.json()).toMatchObject({
+		isModerator: true,
+		isInfluencer: true,
+		isSandbox: true,
+		changed: ['isInfluencer'],
+	})
+
+	// With every flag off they drop off the list.
+	res = await put({ accountId: 8130, isModerator: false, isInfluencer: false, isSandbox: false })
+	expect(await res.json()).toMatchObject({ changed: ['isModerator', 'isInfluencer', 'isSandbox'] })
+	const account = await getAccount(env.DB, 8130)
+	expect(account?.isSandbox).toBe(false)
+	expect(await getAccountRoles(env.DB, 8130)).toEqual([])
+	expect(await listedIn()).toEqual([])
+
+	const audit = await env.DB.prepare(
+		"SELECT COUNT(*) AS n FROM audit_log WHERE action = 'set_account_flags'"
+	).first<{ n: number }>()
+	expect(audit?.n).toBe(3)
+})
+
+it('manages one staff role per player along the hierarchy: dev sets mod, admin sets dev, admin never web-set', async () => {
+	await updateAccount(env.DB, 8140, { username: 'RoleTarget' })
+	await updateAccount(env.DB, 8142, { username: 'RoleAdmin' })
+	await grantRole(env.DB, 8142, 'admin')
+	await grantRole(env.DB, 8142, 'developer')
+	const ADMIN = ['admin', 'developer', 'moderator']
+	const DEV = ['developer', 'moderator']
+	const MOD = ['moderator']
+	const rolePut = (body: unknown, roles: string[], target = 8140) =>
+		tokenFor(8141, roles).then((token) =>
+			SELF.fetch(`https://example.com/api/staff/players/${target}/staff-role`, {
+				method: 'PUT',
+				headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+		)
+	const flags = async (id = 8140) => {
+		const roles = await getAccountRoles(env.DB, id)
+		return ['admin', 'developer', 'moderator'].map((role) => roles.includes(role))
+	}
+	const roster = async (roles: string[]) => {
+		const res = await staffGet('/api/staff/staff-roles', 8141, roles)
+		const body = (await res.json()) as { accounts: Array<{ accountId: number; role: string }> }
+		return body.accounts.filter((a) => [8140, 8142].includes(a.accountId))
+	}
+
+	// Signed out is a 401; a moderator cannot see the roster or set anything (route gate).
+	expect((await SELF.fetch('https://example.com/api/staff/staff-roles')).status).toBe(401)
+	expect((await staffGet('/api/staff/staff-roles', 8141, MOD)).status).toBe(403)
+	expect((await rolePut({ role: 'moderator' }, MOD)).status).toBe(403)
+
+	// A developer may make a moderator, but NOT a developer or an admin.
+	expect((await rolePut({ role: 'developer' }, DEV)).status).toBe(403)
+	expect((await rolePut({ role: 'admin' }, DEV)).status).toBe(403)
+	expect((await rolePut({ role: 'nonsense' }, DEV)).status).toBe(400)
+	expect((await rolePut({}, DEV)).status).toBe(400)
+	expect(await flags()).toEqual([false, false, false])
+
+	const grantedMod = await rolePut({ role: 'moderator' }, DEV)
+	expect(grantedMod.status).toBe(200)
+	expect(await grantedMod.json()).toEqual({
+		accountId: 8140,
+		username: 'RoleTarget',
+		role: 'moderator',
+		previous: null,
+		changed: true,
+	})
+	expect(await flags()).toEqual([false, false, true])
+	expect(await (await rolePut({ role: 'moderator' }, DEV)).json()).toMatchObject({ changed: false })
+
+	// A developer cannot promote that moderator; an admin can, and the role REPLACES the old
+	// one — one role per player, so the moderator flag goes.
+	expect((await rolePut({ role: 'developer' }, DEV)).status).toBe(403)
+	expect((await rolePut({ role: 'developer' }, ADMIN)).status).toBe(200)
+	expect(await flags()).toEqual([false, true, false])
+
+	// One row per person, highest role first; the admin is listed with their top role.
+	expect(await roster(DEV)).toEqual([
+		expect.objectContaining({ accountId: 8142, role: 'admin' }),
+		expect.objectContaining({ accountId: 8140, role: 'developer' }),
+	])
+
+	// A developer can neither demote nor remove a developer — "make them a moderator" needs
+	// the permission for the role being taken away too.
+	expect((await rolePut({ role: 'moderator' }, DEV)).status).toBe(403)
+	expect((await rolePut({ role: null }, DEV)).status).toBe(403)
+	expect(await flags()).toEqual([false, true, false])
+
+	// Admin is never granted from the web, and an admin's role is never changed from it.
+	expect((await rolePut({ role: 'admin' }, ADMIN)).status).toBe(403)
+	expect((await rolePut({ role: 'moderator' }, ADMIN, 8142)).status).toBe(403)
+	expect((await rolePut({ role: null }, ADMIN, 8142)).status).toBe(403)
+	expect(await flags(8142)).toEqual([true, true, false])
+
+	// An admin demotes, then a developer may remove the resulting moderator.
+	expect((await rolePut({ role: 'moderator' }, ADMIN)).status).toBe(200)
+	expect(await flags()).toEqual([false, false, true])
+	const removed = await rolePut({ role: null }, DEV)
+	expect(await removed.json()).toMatchObject({ role: null, previous: 'moderator', changed: true })
+	expect(await flags()).toEqual([false, false, false])
+	expect(await roster(DEV)).toEqual([expect.objectContaining({ accountId: 8142 })])
+
+	// Unknown player is a 404 and creates no row.
+	expect((await rolePut({ role: 'moderator' }, ADMIN, 999998)).status).toBe(404)
+	expect(await getAccount(env.DB, 999998)).toBeNull()
+
+	// The changes are on the audit log as `set_staff_role`.
+	const audit = await env.DB.prepare(
+		"SELECT COUNT(*) AS n FROM audit_log WHERE action = 'set_staff_role'"
+	).first<{ n: number }>()
+	expect(audit?.n).toBeGreaterThanOrEqual(4)
+})
+
 it('manages Avatar Studio flags and screen sharing independently, with staff authorization', async () => {
-	await updateAccount(env.DB, 8611, { username: 'AvatarFan', hasStudio: true })
+	await updateAccount(env.DB, 8611, { username: 'AvatarFan' })
+	await grantRole(env.DB, 8611, 'betastudio')
 	await updateAccount(env.DB, 8612, { username: 'ScreenFan' })
 	const url = '/api/staff/studio-access'
 	for (const kind of ['avatar', 'screenshare']) {
@@ -3623,36 +4363,36 @@ it('manages Avatar Studio flags and screen sharing independently, with staff aut
 		})
 		expect(deniedDelete.status).toBe(403)
 	}
-	expect((await staffPost(url, 8110, { accountId: 8611, kind: 'unknown' })).status).toBe(400)
-	expect((await staffGet(`${url}?kind=unknown`, 8110)).status).toBe(400)
-	expect((await staffDelete(`${url}/8611?kind=unknown`, 8110)).status).toBe(400)
-	expect((await staffPost(url, 8110, { accountId: 99999999, kind: 'avatar' })).status).toBe(404)
+	expect((await devPost(url, 8110, { accountId: 8611, kind: 'unknown' })).status).toBe(400)
+	expect((await devGet(`${url}?kind=unknown`, 8110)).status).toBe(400)
+	expect((await devDelete(`${url}/8611?kind=unknown`, 8110)).status).toBe(400)
+	expect((await devPost(url, 8110, { accountId: 99999999, kind: 'avatar' })).status).toBe(404)
 	await env.DB.prepare('INSERT INTO avatar_studio_access VALUES (?, ?, ?, ?)')
 		.bind(8611, 9, 'before', 'before')
 		.run()
-	expect((await staffPost(url, 8110, { username: '@AvatarFan', kind: 'avatar' })).status).toBe(200)
+	expect((await devPost(url, 8110, { username: '@AvatarFan', kind: 'avatar' })).status).toBe(200)
 	expect(await avatarStudioFlags(env.DB, 8611)).toBe(15)
-	const repeated = await staffPost(url, 8110, { accountId: 8611, kind: 'avatar' })
+	const repeated = await devPost(url, 8110, { accountId: 8611, kind: 'avatar' })
 	expect(await repeated.json()).toMatchObject({ alreadyGranted: true })
-	const avatarList = await staffGet(`${url}?kind=avatar`, 8110)
+	const avatarList = await devGet(`${url}?kind=avatar`, 8110)
 	expect(await avatarList.json()).toMatchObject({ accounts: [{ accountId: 8611, enabled: true }] })
-	expect((await getAccount(env.DB, 8611))?.hasScreenshare).toBeUndefined()
-	await staffDelete(`${url}/8611?kind=avatar`, 8110)
+	expect(await holdsRole(8611, 'screenshare')).toBe(false)
+	await devDelete(`${url}/8611?kind=avatar`, 8110)
 	expect(await avatarStudioFlags(env.DB, 8611)).toBe(8)
-	expect((await getAccount(env.DB, 8611))?.hasStudio).toBe(true)
-	expect((await staffPost(url, 8110, { username: 'ScreenFan', kind: 'screenshare' })).status).toBe(
+	expect(await holdsRole(8611, 'betastudio')).toBe(true)
+	expect((await devPost(url, 8110, { username: 'ScreenFan', kind: 'screenshare' })).status).toBe(
 		200
 	)
-	expect((await getAccount(env.DB, 8612))?.hasScreenshare).toBe(true)
-	const screenList = await staffGet(`${url}?kind=screenshare`, 8110)
+	expect(await holdsRole(8612, 'screenshare')).toBe(true)
+	const screenList = await devGet(`${url}?kind=screenshare`, 8110)
 	expect(await screenList.json()).toMatchObject({ accounts: [{ accountId: 8612, enabled: true }] })
 	const status = await SELF.fetch('https://example.com/api/studio-access', {
 		headers: { authorization: `Bearer ${await tokenFor(8612)}` },
 	})
 	expect(await status.json()).toMatchObject({ granted: false, avatar: false, screenshare: true })
-	await staffDelete(`${url}/8612?kind=screenshare`, 8110)
-	expect((await getAccount(env.DB, 8612))?.hasScreenshare).toBe(false)
-	expect(await (await staffGet(`${url}?kind=screenshare`, 8110)).json()).toEqual({ accounts: [] })
+	await devDelete(`${url}/8612?kind=screenshare`, 8110)
+	expect(await holdsRole(8612, 'screenshare')).toBe(false)
+	expect(await (await devGet(`${url}?kind=screenshare`, 8110)).json()).toEqual({ accounts: [] })
 	expect(await auditRows('grant_avatar_access', 8611)).toHaveLength(2)
 	expect(await auditRows('revoke_screenshare_access', 8612)).toHaveLength(1)
 })
@@ -3667,9 +4407,8 @@ it('grants and revokes each Avatar Studio feature without changing other permiss
 	const url = '/api/staff/studio-access'
 	await updateAccount(env.DB, 8621, {
 		username: 'FeatureFan',
-		hasStudio: true,
-		hasScreenshare: false,
 	})
+	await grantRole(env.DB, 8621, 'betastudio')
 	await env.DB.prepare('INSERT INTO avatar_studio_access VALUES (?, ?, ?, ?)')
 		.bind(8621, 16, 'original', 'original')
 		.run()
@@ -3697,13 +4436,13 @@ it('grants and revokes each Avatar Studio feature without changing other permiss
 			headers: { authorization: `Bearer ${await tokenFor(8621)}` },
 		})
 		expect(deniedDelete.status).toBe(403)
-		expect((await staffPost(url, 8110, { username: '@FeatureFan', kind })).status).toBe(200)
+		expect((await devPost(url, 8110, { username: '@FeatureFan', kind })).status).toBe(200)
 		expected |= mask
 		expect(await avatarStudioFlags(env.DB, 8621)).toBe(expected)
-		const repeated = await staffPost(url, 8110, { accountId: 8621, kind })
+		const repeated = await devPost(url, 8110, { accountId: 8621, kind })
 		expect(await repeated.json()).toMatchObject({ alreadyGranted: true })
 		expect((await status())[kind]).toBe(true)
-		const list = await staffGet(`${url}?kind=${kind}`, 8110)
+		const list = await devGet(`${url}?kind=${kind}`, 8110)
 		expect(await list.json()).toMatchObject({
 			accounts: expect.arrayContaining([
 				expect.objectContaining({ accountId: 8621, enabled: true }),
@@ -3711,26 +4450,314 @@ it('grants and revokes each Avatar Studio feature without changing other permiss
 		})
 	}
 	for (const [kind, mask] of Object.entries(features)) {
-		expect((await staffDelete(`${url}/8621?kind=${kind}`, 8110)).status).toBe(200)
+		expect((await devDelete(`${url}/8621?kind=${kind}`, 8110)).status).toBe(200)
 		expected &= ~mask
 		expect(await avatarStudioFlags(env.DB, 8621)).toBe(expected)
 		expect((await status())[kind]).toBe(false)
 		for (const [otherKind, otherMask] of Object.entries(features)) {
 			expect((await status())[otherKind]).toBe((expected & otherMask) !== 0)
 		}
-		const list = await staffGet(`${url}?kind=${kind}`, 8110)
+		const list = await devGet(`${url}?kind=${kind}`, 8110)
 		const remaining = (await list.json()) as { accounts: Array<{ accountId: number }> }
 		expect(remaining.accounts.some((a) => a.accountId === 8621)).toBe(false)
-		const repeat = await staffDelete(`${url}/8621?kind=${kind}`, 8110)
+		const repeat = await devDelete(`${url}/8621?kind=${kind}`, 8110)
 		expect(await repeat.json()).toMatchObject({ removed: false })
 		expect(await auditRows(`grant_${kind}_access`, 8621)).toHaveLength(2)
 		expect(await auditRows(`revoke_${kind}_access`, 8621)).toHaveLength(2)
 	}
-	expect((await getAccount(env.DB, 8621))?.hasStudio).toBe(true)
-	expect((await getAccount(env.DB, 8621))?.hasScreenshare).toBe(false)
+	expect(await getAccountRoles(env.DB, 8621)).toEqual(['betastudio'])
 	expect(
 		await env.DB.prepare('SELECT created_at FROM avatar_studio_access WHERE account_id=8621').first(
 			'created_at'
 		)
 	).toBe('original')
+})
+
+// The hand-curated discovery rows are the Coach's lists of rooms that `lists` serves for
+// `/algorithmiclists/:slug` (`supporterpicks`, `staffpicks`, `inkshowcase`). Staff replace one whole, in order.
+it('lets staff set a curated row, in order', async () => {
+	for (const [id, name] of [
+		[97_301, 'PickOne'],
+		[97_302, 'PickTwo'],
+	] as const) {
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(JSON.stringify({ RoomId: id, Name: name, CreatorAccountId: 8401, Accessibility: 1 }))
+			.run()
+	}
+	const put = async (slug: string, body: unknown, roles = ['developer']) =>
+		SELF.fetch(`https://example.com/api/staff/lists/${slug}`, {
+			method: 'PUT',
+			headers: {
+				authorization: `Bearer ${await tokenFor(8400, roles)}`,
+				'content-type': 'application/json',
+			},
+			body: JSON.stringify(body),
+		})
+
+	// Not staff: refused either way.
+	expect((await devGet('/api/staff/lists', 8400, ['gameClient'])).status).toBe(403)
+	expect((await devGet('/api/staff/lists/staffpicks', 8400, ['gameClient'])).status).toBe(403)
+	expect((await put('staffpicks', { roomIds: [97_301] }, ['gameClient'])).status).toBe(403)
+
+	const rows = await devGet('/api/staff/lists', 8400)
+	expect(await rows.json()).toEqual({
+		rows: [
+			{ slug: 'supporterpicks', title: 'Supporter Showcase' },
+			{ slug: 'staffpicks', title: 'Featured This Week' },
+			{ slug: 'inkshowcase', title: 'Ink Showcase' },
+		],
+	})
+
+	// Only a registered row is editable — not just any list name.
+	expect((await devGet('/api/staff/lists/__SavedForLater_Rooms', 8400)).status).toBe(404)
+	expect((await put('__SavedForLater_Rooms', { roomIds: [97_301] })).status).toBe(404)
+
+	const empty = await devGet('/api/staff/lists/staffpicks', 8400)
+	expect(await empty.json()).toEqual({
+		rooms: [],
+		style: 'standard',
+	})
+
+	// An unknown room is refused, and nothing is written.
+	expect((await put('staffpicks', { roomIds: [97_301, 97_399] })).status).toBe(404)
+	expect((await put('staffpicks', { roomIds: ['97301'] })).status).toBe(400)
+	expect(await getPlayerList(env.DB, 1, 1, 'staffpicks')).toBeUndefined()
+
+	const set = await put('staffpicks', { roomIds: [97_302, 97_301, 97_302] })
+	expect(set.status).toBe(200)
+	const body = (await set.json()) as { rooms: Array<{ roomId: number; name: string }> }
+	expect(body.rooms.map((r) => [r.roomId, r.name])).toEqual([
+		[97_302, 'PickTwo'],
+		[97_301, 'PickOne'],
+	])
+	expect((await getPlayerList(env.DB, 1, 1, 'staffpicks'))?.ItemIds).toEqual(['97302', '97301'])
+
+	// Reorder and remove in one write.
+	await put('staffpicks', { roomIds: [97_301] })
+	expect((await getPlayerList(env.DB, 1, 1, 'staffpicks'))?.ItemIds).toEqual(['97301'])
+
+	// The homepage reads the same row without a token, and only its public rooms.
+	const featured = () => SELF.fetch('https://example.com/api/featured-rooms').then((r) => r.json())
+	expect(await featured()).toEqual({
+		title: 'Featured This Week',
+		rooms: [{ roomId: 97_301, name: 'PickOne', imageName: null }],
+	})
+	await env.DB.prepare(
+		`UPDATE room SET data = json_set(data, '$.Accessibility', 0) WHERE json_extract(data, '$.RoomId') = 97301`
+	).run()
+	expect(await featured()).toEqual({ title: 'Featured This Week', rooms: [] })
+
+	// Each row is its own list.
+	await put('inkshowcase', { roomIds: [97_302] })
+	expect((await getPlayerList(env.DB, 1, 1, 'inkshowcase'))?.ItemIds).toEqual(['97302'])
+	expect((await getPlayerList(env.DB, 1, 1, 'staffpicks'))?.ItemIds).toEqual(['97301'])
+
+	const audit = await env.DB.prepare(
+		`SELECT player_id, data FROM audit_log WHERE action = 'set_curated_row' ORDER BY rowid`
+	).all<{ player_id: number; data: string }>()
+	expect(audit.results.map((r) => [r.player_id, JSON.parse(r.data)])).toEqual([
+		[
+			8400,
+			{
+				row: 'staffpicks',
+				roomIds: [97_302, 97_301],
+				previous: [],
+				style: 'standard',
+				previousStyle: 'standard',
+			},
+		],
+		[
+			8400,
+			{
+				row: 'staffpicks',
+				roomIds: [97_301],
+				previous: [97_302, 97_301],
+				style: 'standard',
+				previousStyle: 'standard',
+			},
+		],
+		[
+			8400,
+			{
+				row: 'inkshowcase',
+				roomIds: [97_302],
+				previous: [],
+				style: 'standard',
+				previousStyle: 'standard',
+			},
+		],
+	])
+})
+
+it('saves curated list presentation with rooms and validates banner limits', async () => {
+	for (const id of [97_601, 97_602])
+		await env.DB.prepare('INSERT INTO room(data) VALUES(?1)')
+			.bind(JSON.stringify({ RoomId: id, Name: `Curated${id}`, Accessibility: 1 }))
+			.run()
+	const put = (body: unknown) =>
+		tokenFor(8400, ['developer']).then((token) =>
+			SELF.fetch('https://example.com/api/staff/lists/supporterpicks', {
+				method: 'PUT',
+				headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+		)
+	for (const style of [
+		'large',
+		'portrait',
+		'small',
+		'banner',
+		'standard',
+		'scale100',
+		'fit4',
+		'fit5',
+		'fit6',
+	]) {
+		const response = await put({ roomIds: [97_601], style })
+		expect(response.status).toBe(200)
+		expect(((await response.json()) as { style: string }).style).toBe(style)
+		expect(
+			((await (await devGet('/api/staff/lists/supporterpicks', 8400)).json()) as { style: string })
+				.style
+		).toBe(style)
+	}
+	expect((await put({ roomIds: [97_601, 97_602], style: 'banner' })).status).toBe(400)
+	expect((await put({ roomIds: [97_601], style: 'invalid' })).status).toBe(400)
+	await put({ roomIds: [97_601], style: 'portrait' })
+	expect(((await (await put({ roomIds: [] })).json()) as { style: string }).style).toBe('portrait')
+})
+
+// A player's profile showcase: up to five public rooms they CREATED, set from the account
+// page and read back by the game (and the page) from `rooms`' `GET /showcase/:playerId`.
+it('lets a player turn Roomie on and back off', async () => {
+	const roomie = async (accountId: number | null, body?: unknown) =>
+		SELF.fetch('https://example.com/api/account/roomie', {
+			method: body === undefined ? 'GET' : 'PUT',
+			headers: {
+				...(accountId === null ? {} : { authorization: `Bearer ${await tokenFor(accountId)}` }),
+				'content-type': 'application/json',
+			},
+			body: body === undefined ? undefined : JSON.stringify(body),
+		})
+	const stored = () =>
+		env.RECFLARE_PLAYER_SETTINGS.get<Record<string, string>>('player:8460', 'json')
+
+	expect((await roomie(null)).status).toBe(401)
+	expect((await roomie(null, { enabled: false })).status).toBe(401)
+	expect((await roomie(8460, { enabled: 'false' })).status).toBe(400)
+
+	// Off until turned on, and reading it stores nothing.
+	expect(await (await roomie(8460)).json()).toEqual({ enabled: false })
+	expect(await stored()).toBeNull()
+
+	// The switch merges into the player's settings, leaving the game's own alone.
+	await env.RECFLARE_PLAYER_SETTINGS.put('player:8460', JSON.stringify({ 'Recroom.OOBE': '77' }))
+	expect(await (await roomie(8460, { enabled: true })).json()).toEqual({ enabled: true })
+	expect(await stored()).toEqual({ 'Recroom.OOBE': '77', 'Recflare.Roomie.Enabled': 'true' })
+	expect(await (await roomie(8460)).json()).toEqual({ enabled: true })
+
+	expect(await (await roomie(8460, { enabled: false })).json()).toEqual({ enabled: false })
+	expect(await (await roomie(8460)).json()).toEqual({ enabled: false })
+})
+
+it('lets a player set their own room showcase', async () => {
+	for (const room of [
+		{ RoomId: 97_401, Name: 'MineA', CreatorAccountId: 8450, Accessibility: 1 },
+		{ RoomId: 97_402, Name: 'MineB', CreatorAccountId: 8450, Accessibility: 1 },
+		{ RoomId: 97_403, Name: 'MinePrivate', CreatorAccountId: 8450, Accessibility: 0 },
+		{ RoomId: 97_404, Name: 'MyDorm', CreatorAccountId: 8450, Accessibility: 1, IsDorm: true },
+		{
+			RoomId: 97_405,
+			Name: 'CoOwned',
+			CreatorAccountId: 8451,
+			Accessibility: 1,
+			Roles: [{ AccountId: 8450, Role: 30, InvitedRole: 0 }],
+		},
+		...[97_406, 97_407, 97_408, 97_409].map((id) => ({
+			RoomId: id,
+			Name: `Extra${id}`,
+			CreatorAccountId: 8450,
+			Accessibility: 1,
+		})),
+	]) {
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)').bind(JSON.stringify(room)).run()
+	}
+	const put = async (body: unknown, accountId: number | null = 8450) =>
+		SELF.fetch('https://example.com/api/account/showcase', {
+			method: 'PUT',
+			headers: {
+				...(accountId === null ? {} : { authorization: `Bearer ${await tokenFor(accountId)}` }),
+				'content-type': 'application/json',
+			},
+			body: JSON.stringify(body),
+		})
+	const stored = async () =>
+		(await getPlayerList(env.DB, 8450, 1, '__Showcase_Rooms'))?.ItemIds ?? []
+
+	expect((await put({ roomIds: [97_401] }, null)).status).toBe(401)
+	expect((await put({ roomIds: '97401' })).status).toBe(400)
+	expect((await put({ roomIds: ['97401'] })).status).toBe(400)
+	// Six rooms is one too many.
+	expect((await put({ roomIds: [97_401, 97_402, 97_406, 97_407, 97_408, 97_409] })).status).toBe(
+		400
+	)
+	// Not theirs (co-owned or someone else's), not public, a dorm, or no such room.
+	for (const id of [97_405, 97_403, 97_404, 97_499]) {
+		expect((await put({ roomIds: [97_401, id] })).status).toBe(403)
+	}
+	expect((await put({ roomIds: [97_401] }, 8451)).status).toBe(403)
+	expect(await stored()).toEqual([])
+
+	const set = await put({ roomIds: [97_402, 97_401, 97_402] })
+	expect(set.status).toBe(200)
+	expect(await set.json()).toEqual({ roomIds: [97_402, 97_401] })
+	expect(await stored()).toEqual(['97402', '97401'])
+
+	// Reorder, remove and clear are each one write.
+	await put({ roomIds: [97_401] })
+	expect(await stored()).toEqual(['97401'])
+	await put({ roomIds: [] })
+	expect(await stored()).toEqual([])
+})
+
+it('lets developers grant, list and revoke Art Team access with an audit trail', async () => {
+	await updateAccount(env.DB, 8195, { username: 'ArtTeamTarget' })
+	await grantRole(env.DB, 8195, 'influencer')
+	const url = 'https://example.com/api/staff/account-flags'
+	const put = async (body: unknown, roles = ['developer']) =>
+		SELF.fetch(url, {
+			method: 'PUT',
+			headers: {
+				authorization: 'Bearer ' + (await tokenFor(8196, roles)),
+				'content-type': 'application/json',
+			},
+			body: JSON.stringify(body),
+		})
+	for (const roles of [[], ['moderator'], ['artteam']]) {
+		expect((await put({ accountId: 8195, isArtTeam: true }, roles)).status).toBe(403)
+		expect((await staffGet('/api/staff/account-flags?flag=isArtTeam', 8196, roles)).status).toBe(
+			403
+		)
+	}
+	expect((await put({ accountId: 8195, isArtTeam: 'true' })).status).toBe(400)
+	const granted = await put({ username: '@ArtTeamTarget', isArtTeam: true })
+	expect(granted.status).toBe(200)
+	expect(await granted.json()).toMatchObject({ isArtTeam: true, changed: ['isArtTeam'] })
+	const listed = await staffGet('/api/staff/account-flags?flag=isArtTeam', 8196, ['developer'])
+	expect(await listed.json()).toMatchObject({ accounts: [{ accountId: 8195 }] })
+	expect(await (await put({ accountId: 8195, isArtTeam: true })).json()).toMatchObject({
+		changed: [],
+	})
+	expect(await (await put({ accountId: 8195, isArtTeam: false }, ['admin'])).json()).toMatchObject({
+		isArtTeam: false,
+		changed: ['isArtTeam'],
+	})
+	expect(await getAccountRoles(env.DB, 8195)).toEqual(['influencer'])
+	expect(
+		await (await staffGet('/api/staff/account-flags?flag=isArtTeam', 8196, ['developer'])).json()
+	).toEqual({ accounts: [] })
+	const audit = await env.DB.prepare(
+		"SELECT player_id,data FROM audit_log WHERE action='set_account_flags' AND player_id=8196 ORDER BY audit_log_id"
+	).all<{ player_id: number; data: string }>()
+	expect(audit.results.map((r) => JSON.parse(r.data).isArtTeam)).toEqual([true, true, false])
 })

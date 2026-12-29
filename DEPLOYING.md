@@ -53,6 +53,7 @@ services but would require small code changes.
 - **For 2023:** A Photon Cloud Realtime and Voice account OR a custom Photon server (Luxon, OpenPhoton)
 - **For 2025:** A Photon Cloud Realtime account AND a Tachyon server, which is a custom fork of Dissonance voice that Rec Room developed. See https://discord.com/channels/1524485206550118460/1544055485336915979
   If you don't provide a Tachyon server address during deployment, your server will still work but without voice.
+- **For 2026:** A Tachyon server is required (`RECFLARE_TACHYON_HOST_PORT` in `.env`).
 
 Cloudflare's free plan is good enough for testing (100k worker requests/day) but the
 Rec Room client is very chatty. Frequent testing may exhaust that quota. The $5/month
@@ -140,6 +141,16 @@ wrangler secrets-store secret create <store-id> --name META_APP_SECRET --scopes 
 > with `wrangler secrets-store secret update` — no redeploy needed, the worker reads
 > the secret per request.
 
+`auth` also binds `STEAM_WEB_API_KEY`, a Steam Web API key (steamcommunity.com/dev/apikey).
+It asks Steam when a Steam account was made, so a new account can't be created from a
+Steam account younger than 30 days (`RECFLARE_MIN_PLATFORM_ACCOUNT_AGE_DAYS`). Same rule:
+it must exist for `auth` to deploy. Any value that isn't a 32-hex-digit key, such as
+`off`, leaves the Steam half of that check off. The Discord half needs no key.
+
+```bash
+wrangler secrets-store secret create <store-id> --name STEAM_WEB_API_KEY --scopes workers --remote
+```
+
 The `studio` worker binds one more, `CLOUD_BUILD_KEY`: the credential the Rec Room
 Studio cloud-building host ([recflare/cloud-building](https://github.com/recflare/cloud-building),
 its `STUDIO_WORKER_KEY`) presents to claim queued builds. Same rule — it must exist for
@@ -150,6 +161,33 @@ string.
 ```bash
 wrangler secrets-store secret create <store-id> --name CLOUD_BUILD_KEY --scopes workers --remote
 ```
+
+The `ai` worker binds `ROOMIE_KEY_ENCRYPTION_KEY`, the key that seals each player's own
+OpenAI API key for Roomie (saved from the account page; Roomie's voice conversation then
+runs on it, billed to that player). Only `ai` binds it, so no other worker holds the key at
+runtime, and a copy of the database alone reveals nothing usable. That is a convention of
+the worker configs, not an access control: the secret sits in the store every worker
+already binds, so any worker given the binding could open a stored key — don't add it to
+another. Same rule — it must exist for `ai` to deploy. Give it 32 random bytes,
+base64-encoded:
+
+```bash
+openssl rand -base64 32   # the value to paste
+wrangler secrets-store secret create <store-id> --name ROOMIE_KEY_ENCRYPTION_KEY --scopes workers --remote
+```
+
+Any value that is not 32 base64 bytes (the literal `off`, say) switches the feature off:
+players can't save keys and Roomie stays in its companion mode, with nothing else affected.
+
+The value is a keyring, `<version>:<base64>` entries separated by commas, the first being
+the one new keys are sealed with; a bare base64 value is version 1. To rotate it (after a
+suspected leak, say), put a new entry FIRST and keep the old ones — `2:<new>,1:<old>` —
+then drop the old entry once every stored key has been re-sealed: each is re-sealed under
+the current version the next time its player starts Roomie. Losing an entry while rows
+still use it makes those keys unreadable; their players just save them again.
+
+The OpenAI Realtime model is not configured here: the game names it in each session
+request, and the session token is minted for that model.
 
 **Enable Email Sending** for the domain, so the workers can send the two emails they have:
 `auth`'s password-recovery code ("Forgot password" in the game sends a six-digit code to
@@ -176,6 +214,51 @@ Then apply the schema. `just migrate` will set up the database and populate it w
 just migrate                 # migrate every worker that owns migrations
 just migrate -F rooms        # or scope to one worker
 ```
+
+### Using Turso instead of D1
+
+The workers can run on a [Turso](https://turso.tech) (libSQL) database instead of D1,
+with nothing else changing: same schema, same migrations, same workers. D1 stays the
+default, so this is a switch, not a migration of the code. While it is on, `just deploy`
+leaves the D1 binding off the workers — only the Turso database is attached, and the D1
+database sits untouched in your account until you switch back or delete it. The
+switch is two settings — the URL in `.env`, and the auth token in `.env.local`:
+
+```bash
+turso db create recflare
+turso db show recflare --url          # -> .env:       RECFLARE_LIBSQL_DB_URL=libsql://...
+turso db tokens create recflare       # -> .env.local: RECFLARE_LIBSQL_DB_AUTH_TOKEN=...
+```
+
+The token is a secret and `.env` is not the place for one: `.env.local` sits beside it at
+the repo root, is gitignored, is read after `.env`, and stays on your machine when `.env`
+is passed around (in CI, export the token as a secret instead). Whoever runs
+`just deploy`, `just migrate` or a `--remote` operator command needs it.
+
+With both set, `just migrate` applies the workers' migrations to that database (with
+the same per-worker history tables wrangler keeps on D1), `just deploy` hands every
+worker the URL as a var and the token as an encrypted worker secret, and the
+`--remote` operator commands (`just admin`, `just catalog`) act on it. Local dev and
+the tests keep using the local D1 regardless.
+
+To carry an existing D1 database across, export it and load the dump before the
+first `just migrate` — the dump includes the migration history, so nothing is
+re-applied:
+
+```bash
+wrangler d1 export recflare --remote --output recflare.sql   # from any D1-backed app dir
+turso db shell recflare < recflare.sql
+```
+
+To go back to D1, unset (or comment out) the URL and run `just deploy`, which binds D1
+again (`RECFLARE_D1` must still be set). D1 holds whatever it held when you left it:
+anything written to Turso since has to be carried back the same way it came. The
+token secret is left on the workers and ignored without a URL; remove it with
+`wrangler secret delete LIBSQL_DB_AUTH_TOKEN` per worker if you want it gone.
+
+> ⚠️ The URL is one switch for the whole deployment. Deploy every worker after
+> changing it: a worker left on the old database would be reading and writing
+> different data from the rest.
 
 ### R2 and Durable Objects
 
@@ -230,17 +313,19 @@ the same `.env` you already created. `.env.example` carries each one commented o
 its built-in default: copy the lines you want to change into your `.env`, uncomment them,
 edit the value, then re-deploy the worker that reads them.
 
-| `.env` variable                         | Read by   | Default    | What it does                                                   |
-| --------------------------------------- | --------- | ---------- | -------------------------------------------------------------- |
-| `RECFLARE_MAX_ACCOUNTS_PER_PLATFORM_ID` | `auth`    | `3`        | Accounts one Steam-verified identity may create. `0` disables. |
-| `RECFLARE_MAX_ACCOUNTS_PER_IP`          | `auth`    | `3`        | Accounts one signup IP may create. `0` disables.               |
-| `RECFLARE_STARTING_TOKENS`              | `econ`    | `10000`    | RecCenterTokens a new player is granted.                       |
-| `RECFLARE_MAX_UPLOAD_BYTES`             | `storage` | `67108864` | Maximum binary upload size; larger files receive HTTP 413.     |
-| `RECFLARE_ROOM_REDIRECTS`               | `match`   | unset      | Rooms to switch out on matchmake, e.g. `2=MyHub`.              |
-| `RECFLARE_PHOTON_REALTIME_APP_ID`       | `match`   | empty      | Your Photon Realtime app id. No app ships with recflare.       |
-| `RECFLARE_PHOTON_VOICE_APP_ID`          | `match`   | empty      | Your Photon Voice app id.                                      |
-| `RECFLARE_PHOTON_CHAT_APP_ID`           | `match`   | empty      | Your Photon Chat app id.                                       |
-| `RECFLARE_PHOTON_REGION`                | `match`   | `us`       | Photon region every session is pinned to.                      |
+| `.env` variable                          | Read by   | Default    | What it does                                                                 |
+| ---------------------------------------- | --------- | ---------- | ---------------------------------------------------------------------------- |
+| `RECFLARE_MAX_ACCOUNTS_PER_PLATFORM_ID`  | `auth`    | `3`        | Accounts one Steam-verified identity may create. `0` disables.               |
+| `RECFLARE_MAX_ACCOUNTS_PER_IP`           | `auth`    | `3`        | Accounts one signup IP may create. `0` disables.                             |
+| `RECFLARE_MIN_PLATFORM_ACCOUNT_AGE_DAYS` | `auth`    | `30`       | Minimum age of the Steam/Discord account behind a new account. `0` disables. |
+| `RECFLARE_STEAM_PRIVATE_PROFILE_SIGNUP`  | `auth`    | `off`      | Whether a private Steam profile (no visible age) may sign up.                |
+| `RECFLARE_STARTING_TOKENS`               | `econ`    | `10000`    | RecCenterTokens a new player is granted.                                     |
+| `RECFLARE_MAX_UPLOAD_BYTES`              | `storage` | `67108864` | Maximum binary upload size; larger files receive HTTP 413.                   |
+| `RECFLARE_ROOM_REDIRECTS`                | `match`   | unset      | Rooms to switch out on matchmake, e.g. `2=MyHub`.                            |
+| `RECFLARE_PHOTON_REALTIME_APP_ID`        | `match`   | empty      | Your Photon Realtime app id. No app ships with recflare.                     |
+| `RECFLARE_PHOTON_VOICE_APP_ID`           | `match`   | empty      | Your Photon Voice app id.                                                    |
+| `RECFLARE_PHOTON_CHAT_APP_ID`            | `match`   | empty      | Your Photon Chat app id.                                                     |
+| `RECFLARE_PHOTON_REGION`                 | `match`   | `us`       | Photon region every session is pinned to.                                    |
 
 Then deploy just the worker that reads it:
 

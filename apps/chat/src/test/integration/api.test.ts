@@ -3,6 +3,7 @@ import { beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import '../../chat.app'
 
+import { SCHEMA_DDL as REPORT_SCHEMA_DDL } from '../../../../api/src/reports-db'
 import { NotificationType } from '../../../../notify/src/notification-types'
 import {
 	ChatModerationState,
@@ -15,11 +16,11 @@ import {
 	addThreadMember,
 	ChatThreadType,
 	createThread,
-	joinedChatContents,
 	findThreadWithMembers,
 	getThreadForPlayer,
 	getThreadsForPlayer,
 	isThreadMember,
+	joinedChatContents,
 	leftChatContents,
 	markThreadRead,
 	postMessage,
@@ -71,6 +72,8 @@ beforeAll(async () => {
 	await adminSecretsStore(env.JWT_SECRET).create(TEST_SECRET)
 	for (const stmt of SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of THREAD_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// The ban check reads the `api` worker's report table.
+	for (const stmt of REPORT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 })
 
 describe('chat endpoints', () => {
@@ -1997,6 +2000,97 @@ describe('POST /thread/:id/member/:playerId', () => {
 	})
 })
 
+describe('POST /thread/:id/joinpartychat', () => {
+	async function openParty(host: number): Promise<number> {
+		return createThread(env.DB, [host], null, undefined, ChatThreadType.Party)
+	}
+
+	async function join(chatThreadId: number, player: number): Promise<unknown> {
+		const res = await SELF.fetch(`${ORIGIN}/thread/${chatThreadId}/joinpartychat`, {
+			method: 'POST',
+			headers: await bearer(player),
+		})
+		expect(res.status).toBe(200)
+		return res.json()
+	}
+
+	async function currentParty(player: number): Promise<number> {
+		const res = await SELF.fetch(`${ORIGIN}/thread/party`, { headers: await bearer(player) })
+		return ((await res.json()) as { ChatThreadId: number }).ChatThreadId
+	}
+
+	it('joins the caller, answering a bare 0 and posting the notice', async () => {
+		const party = await openParty(886001)
+		expect(await join(party, 886002)).toBe(0)
+
+		const thread = await getThreadForPlayer(env.DB, party, 886001)
+		expect(thread?.playerIds).toEqual([886001, 886002])
+		expect(thread?.latestMessage?.contents).toContain('<@U886002> joined')
+		expect(
+			await env.RECFLARE_PLAYER_SETTINGS.get<Record<string, string>>('player:886002', 'json')
+		).toEqual({ LatestPartyChat: String(party) })
+	})
+
+	it('answers 4 for a caller already on the party, without a second notice', async () => {
+		const party = await openParty(886003)
+		expect(await join(party, 886003)).toBe(4)
+		expect((await getThreadForPlayer(env.DB, party, 886003))?.latestMessage).toBeNull()
+	})
+
+	it('leaves a newer party, which would otherwise shadow the joined one', async () => {
+		const older = await openParty(886004)
+		const own = await openParty(886005)
+		expect(await join(older, 886005)).toBe(0)
+		expect(await isThreadMember(env.DB, own, 886005)).toBe(false)
+		expect(await currentParty(886005)).toBe(older)
+	})
+
+	it('answers 2 for a missing or expired party, joining nobody', async () => {
+		expect(await join(99999999, 886006)).toBe(2)
+
+		const party = await openParty(886007)
+		await env.DB.prepare('UPDATE message_thread SET created_at = ?2 WHERE chat_thread_id = ?1')
+			.bind(party, new Date(Date.now() - 61 * 60_000).toISOString())
+			.run()
+		expect(await join(party, 886006)).toBe(2)
+		expect(await isThreadMember(env.DB, party, 886006)).toBe(false)
+	})
+
+	it('answers 13 for a thread that isn’t a party', async () => {
+		const dm = await createThread(env.DB, [886008, 886009])
+		expect(await join(dm, 886010)).toBe(13)
+		expect(await isThreadMember(env.DB, dm, 886010)).toBe(false)
+	})
+
+	it('answers 8 for a full party', async () => {
+		const party = await createThread(
+			env.DB,
+			Array.from({ length: 50 }, (_, i) => 886100 + i),
+			null,
+			undefined,
+			ChatThreadType.Party
+		)
+		expect(await join(party, 886011)).toBe(8)
+		expect(await isThreadMember(env.DB, party, 886011)).toBe(false)
+	})
+
+	it('answers 14 for a banned caller', async () => {
+		const party = await openParty(886012)
+		await env.DB.prepare(
+			'INSERT INTO report (reporter_player_id, reported_player_id, banned, created_at) VALUES (?1, ?2, 1, ?3)'
+		)
+			.bind(886012, 886013, new Date().toISOString())
+			.run()
+		expect(await join(party, 886013)).toBe(14)
+		expect(await isThreadMember(env.DB, party, 886013)).toBe(false)
+	})
+
+	it('401s without a token', async () => {
+		const res = await SELF.fetch(`${ORIGIN}/thread/1/joinpartychat`, { method: 'POST' })
+		expect(res.status).toBe(401)
+	})
+})
+
 describe('renaming and leaving a thread', () => {
 	async function post(caller: number, path: string, body?: string, method = 'POST') {
 		return SELF.fetch(`${ORIGIN}${path}`, {
@@ -2248,6 +2342,7 @@ describe('openapi', () => {
 			'POST /thread/withmembers',
 			'POST /thread/{id}',
 			'POST /thread/{id}/favorite',
+			'POST /thread/{id}/joinpartychat',
 			'POST /thread/{id}/leave',
 			'POST /thread/{id}/member/{playerId}',
 			'POST /thread/{id}/message',
@@ -2268,5 +2363,95 @@ describe('openapi', () => {
 		for (const ops of Object.values(spec.paths)) {
 			for (const op of Object.values(ops)) expect(op.summary).toBeTruthy()
 		}
+	})
+})
+
+describe('website access', () => {
+	it('answers the browser preflight the website sends', async () => {
+		const res = await SELF.fetch(`${ORIGIN}/thread`, {
+			method: 'OPTIONS',
+			headers: {
+				Origin: 'https://www.example.com',
+				'Access-Control-Request-Method': 'GET',
+				'Access-Control-Request-Headers': 'authorization',
+			},
+		})
+		expect(res.status).toBe(204)
+		expect(res.headers.get('access-control-allow-origin')).toBe('*')
+	})
+
+	it('refuses a banned player’s messages and thread names', async () => {
+		const banned = 9001
+		const threadId = await createThread(env.DB, [banned, 9002], null, banned)
+		await env.DB.prepare(
+			'INSERT INTO report (reporter_player_id, reported_player_id, banned, created_at) VALUES (?1, ?2, 1, ?3)'
+		)
+			.bind(9002, banned, new Date().toISOString())
+			.run()
+		const before = await getThreadMessages(env.DB, threadId, { limit: 50 })
+		const headers = {
+			...(await bearer(banned)),
+			'content-type': 'application/x-www-form-urlencoded',
+		}
+		const body = new URLSearchParams({
+			messageContents: JSON.stringify({ Type: 0, Version: 1, Data: 'hi' }),
+		}).toString()
+
+		const sent = await SELF.fetch(`${ORIGIN}/thread/${threadId}`, { method: 'POST', headers, body })
+		expect(await sent.json()).toMatchObject({ ChatResult: 14, chatResult: 14, ChatMessage: null })
+
+		const opened = await SELF.fetch(`${ORIGIN}/thread`, {
+			method: 'POST',
+			headers,
+			body: `ids=9002&${body}`,
+		})
+		expect(await opened.json()).toMatchObject({
+			chatResult: 14,
+			chatThread: { chatThreadId: threadId },
+		})
+
+		// Naming someone new opens nothing, on either route that could.
+		const fresh = await SELF.fetch(`${ORIGIN}/thread`, {
+			method: 'POST',
+			headers,
+			body: `ids=9003&${body}`,
+		})
+		expect(await fresh.json()).toEqual({ chatThread: null, chatResult: 14 })
+
+		const withMembers = await SELF.fetch(`${ORIGIN}/thread/withmembers`, {
+			method: 'POST',
+			headers,
+			body: 'ids=9003',
+		})
+		expect(withMembers.status).toBe(403)
+		expect(await findThreadWithMembers(env.DB, [banned, 9003])).toBeNull()
+
+		// A conversation they already share still opens.
+		const reopened = await SELF.fetch(`${ORIGIN}/thread/withmembers`, {
+			method: 'POST',
+			headers,
+			body: 'ids=9002',
+		})
+		expect(await reopened.json()).toMatchObject({ chatThreadId: threadId })
+
+		const added = await SELF.fetch(`${ORIGIN}/thread/${threadId}/member/9003`, {
+			method: 'POST',
+			headers,
+		})
+		expect(await added.json()).toBe(14)
+		expect(await isThreadMember(env.DB, threadId, 9003)).toBe(false)
+
+		const renamed = await SELF.fetch(`${ORIGIN}/thread/${threadId}/rename`, {
+			method: 'PUT',
+			headers,
+			body: 'name=hello',
+		})
+		expect(await renamed.json()).toBe(14)
+
+		// Nothing new was stored on the existing thread.
+		const after = await getThreadMessages(env.DB, threadId, { limit: 50 })
+		expect(after.filter((m) => m.senderPlayerId === banned)).toEqual(
+			before.filter((m) => m.senderPlayerId === banned)
+		)
 	})
 })

@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 
 import {
+	accountHasRole,
 	AVATAR_STUDIO_SLOTS,
 	avatarItemAccessBit,
 	avatarStudioFlags,
@@ -16,11 +17,14 @@ import {
 	studioBundleR2Key,
 } from '@repo/domain'
 import {
+	can,
 	generateStudioBuildValidationToken,
+	PERMISSIONS,
 	validateAndGetAccountId,
 	validateAndGetRoles,
 } from '@repo/jwt'
 
+import { cleanupUploads, multipartArtifacts } from './artifact-multipart'
 import { parseMultipart } from './multipart'
 
 import type { Context } from 'hono'
@@ -30,8 +34,10 @@ export const CLOUD_JOB_SCHEMA = `CREATE TABLE IF NOT EXISTS studio_cloud_build_j
  cloud_build_id TEXT PRIMARY KEY, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
  lease_token TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
 )`
-interface Job {
+export interface Job {
 	kind?: 'avatar'
+	/** Signed artteam operator building a Coach-owned item. */
+	firstParty?: boolean
 	avatarItemId?: string
 	avatar?: {
 		itemId: string
@@ -75,7 +81,7 @@ const fail = (error: string) => ({ success: false, error, value: null })
 const ID = /^[1-9]\d*$/
 const guid = () => crypto.randomUUID()
 const textField = (value: unknown, fallback = '') => (typeof value === 'string' ? value : fallback)
-interface Artifact {
+export interface Artifact {
 	field: string
 	unityAssetId: string
 	target: number
@@ -92,6 +98,32 @@ function isArtifact(value: unknown): value is Artifact {
 		typeof entry.kind === 'string' &&
 		typeof entry.version === 'number'
 	)
+}
+function artifactAllowed(job: Job, entry: Artifact) {
+	return (
+		[job.unityAssetId, ...job.exports.map((item) => item.u)].includes(entry.unityAssetId) &&
+		job.targets.includes(entry.target) &&
+		(job.kind === 'avatar' ? ['main', 'stripped', 'material'] : ['main', 'stripped']).includes(
+			entry.kind
+		) &&
+		entry.version === (job.kind === 'avatar' && entry.kind === 'material' ? 6 : 5)
+	)
+}
+function artifactLocation(job: Job, leaseToken: string, entry: Artifact) {
+	const base = publicStudioBundleFilename(
+		job.roomId,
+		entry.unityAssetId,
+		entry.target === 2 ? 'android' : 'windows',
+		entry.kind
+	)
+	const filename =
+		job.kind === 'avatar'
+			? `${entry.target === 2 ? 'quest/' : ''}studio-avatar/${job.avatarItemId}/${entry.unityAssetId}/${leaseToken}.${entry.kind}.assetbundle`
+			: base.replace('.assetbundle', `.${leaseToken}.assetbundle`)
+	return {
+		filename,
+		key: job.kind === 'avatar' ? `avatar/${filename}` : studioBundleR2Key(filename),
+	}
 }
 function numericId() {
 	return (
@@ -166,7 +198,15 @@ const app = new Hono<App>()
 		const id = await validateAndGetAccountId(c.req.raw, await c.env.JWT_SECRET.get())
 		if (id === null) return c.body(null, 401)
 		const item = await avatarStudioItem(c.env.DB, c.req.param('itemId'))
-		if (!item || item.CreatorAccountId !== id) return c.body(null, 403)
+		if (
+			!item ||
+			(item.CreatorAccountId !== id &&
+				!(
+					item.CreatorAccountId === 1 &&
+					(await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get()))?.includes('artteam')
+				))
+		)
+			return c.body(null, 403)
 		const skip = Math.max(0, Number(c.req.query('skip')) || 0),
 			take = Math.min(10000, Math.max(1, Number(c.req.query('take')) || 100))
 		const { results } = await c.env.DB.prepare(
@@ -376,6 +416,7 @@ const app = new Hono<App>()
 		return next()
 	})
 	.post('/internal/cloud-builds/claim', async (c) => {
+		await cleanupUploads(c.env)
 		const now = new Date().toISOString()
 		await c.env.DB.batch([
 			c.env.DB.prepare(
@@ -416,6 +457,40 @@ const app = new Hono<App>()
 			.run()
 		return c.json(result.meta.changes > 0 ? { active: true, leaseUntil } : { active: false })
 	})
+	.route('/internal/cloud-builds', multipartArtifacts(artifactAllowed, artifactLocation))
+	.post('/internal/cloud-builds/:id/artifacts', async (c) => {
+		const lease = await c.env.DB.prepare(
+			"SELECT payload,lease_token,lease_until FROM studio_cloud_build_job WHERE cloud_build_id=? AND lease_token=? AND status='building' AND lease_until>?"
+		)
+			.bind(c.req.param('id'), c.req.header('X-Studio-Lease'), new Date().toISOString())
+			.first<Lease>()
+		if (!lease) return c.json(fail('Build lease expired or cancelled.'), 409)
+		const job = JSON.parse(lease.payload) as Job
+		let entry: unknown
+		try {
+			entry = JSON.parse(c.req.header('X-Studio-Artifact') ?? 'null')
+		} catch {
+			entry = null
+		}
+		if (!isArtifact(entry) || !artifactAllowed(job, entry))
+			return c.json(fail('Invalid build artifact.'), 400)
+		// Bound each upload independently of the total size of a multi-target build.
+		const length = Number(c.req.header('Content-Length'))
+		if (!Number.isSafeInteger(length) || length < 8 || length > 64 * 1024 * 1024)
+			return c.json(
+				fail('Artifact upload requires a Content-Length between 8 bytes and 64 MiB.'),
+				413
+			)
+		const bytes = await c.req.arrayBuffer()
+		if (bytes.byteLength !== length || new TextDecoder().decode(bytes.slice(0, 8)) !== 'UnityFS\0')
+			return c.json(fail('Artifact is not a UnityFS asset bundle.'), 400)
+		const hash = btoa(
+			String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+		)
+		const { key } = artifactLocation(job, lease.lease_token, entry)
+		await c.env.CDN_ASSETS.put(key, bytes, { customMetadata: { studioHash: hash } })
+		return c.json(ok(null))
+	})
 	.post('/internal/cloud-builds/:id/finish', async (c) => {
 		const form = await parseMultipart(c.req.raw)
 		const id = c.req.param('id')
@@ -444,8 +519,14 @@ const app = new Hono<App>()
 			if (
 				!item ||
 				!save ||
-				item.CreatorAccountId !== job.accountId ||
-				!((await avatarStudioFlags(c.env.DB, job.accountId)) & avatarItemAccessBit(item.OutfitType))
+				(job.firstParty
+					? item.CreatorAccountId !== 1 ||
+						!(await accountHasRole(c.env.DB, job.accountId, 'artteam'))
+					: item.CreatorAccountId !== job.accountId ||
+						!(
+							(await avatarStudioFlags(c.env.DB, job.accountId)) &
+							avatarItemAccessBit(item.OutfitType)
+						))
 			) {
 				await c.env.DB.batch([
 					c.env.DB.prepare(
@@ -473,9 +554,18 @@ const app = new Hono<App>()
 		)
 			return c.json(fail('Missing build artifacts.'), 400)
 		const seen = new Set<string>()
+		const staged = form.staged === 'true'
+		const stagedHashes = new Map<string, string>()
 		for (const entry of entries) {
 			const file = form[entry.field]
 			const key = `${entry.unityAssetId}:${entry.target}:${entry.kind}`
+			if (staged && artifactAllowed(job, entry)) {
+				const object = await c.env.CDN_ASSETS.head(
+					artifactLocation(job, lease.lease_token, entry).key
+				)
+				if (object?.size && object.customMetadata?.studioHash)
+					stagedHashes.set(key, object.customMetadata.studioHash)
+			}
 			if (
 				!assets.has(entry.unityAssetId) ||
 				!job.targets.includes(entry.target) ||
@@ -483,8 +573,7 @@ const app = new Hono<App>()
 					entry.kind
 				) ||
 				entry.version !== (job.kind === 'avatar' && entry.kind === 'material' ? 6 : 5) ||
-				!(file instanceof File) ||
-				file.size === 0 ||
+				(staged ? !stagedHashes.has(key) : !(file instanceof File) || file.size === 0) ||
 				seen.has(key)
 			)
 				return c.json(fail('Invalid build artifact.'), 400)
@@ -500,7 +589,7 @@ const app = new Hono<App>()
 		)
 			return c.json(fail('An avatar material bundle is missing.'), 400)
 		const writes: D1PreparedStatement[] = []
-		for (const entry of entries) {
+		for (const entry of staged ? [] : entries) {
 			const file = form[entry.field] as File
 			if (new TextDecoder().decode(await file.slice(0, 8).arrayBuffer()) !== 'UnityFS\0')
 				return c.json(fail('Artifact is not a UnityFS asset bundle.'), 400)
@@ -514,23 +603,15 @@ const app = new Hono<App>()
 		const keys: string[] = []
 		try {
 			for (const entry of entries) {
-				const file = form[entry.field] as File
-				const bytes = await file.arrayBuffer()
-				const hash = btoa(
-					String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
-				)
-				const baseFilename = publicStudioBundleFilename(
-					job.roomId,
-					entry.unityAssetId,
-					entry.target === 2 ? 'android' : 'windows',
-					entry.kind
-				)
-				const filename =
-					job.kind === 'avatar'
-						? `${entry.target === 2 ? 'quest/' : ''}studio-avatar/${job.avatarItemId}/${entry.unityAssetId}/${lease.lease_token}.${entry.kind}.assetbundle`
-						: baseFilename.replace('.assetbundle', `.${lease.lease_token}.assetbundle`)
-				const key = job.kind === 'avatar' ? `avatar/${filename}` : studioBundleR2Key(filename)
-				await c.env.CDN_ASSETS.put(key, bytes)
+				const { filename, key } = artifactLocation(job, lease.lease_token, entry)
+				let hash = stagedHashes.get(`${entry.unityAssetId}:${entry.target}:${entry.kind}`)!
+				if (!staged) {
+					const bytes = await (form[entry.field] as File).arrayBuffer()
+					hash = btoa(
+						String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+					)
+					await c.env.CDN_ASSETS.put(key, bytes)
+				}
 				keys.push(key)
 				writes.push(
 					c.env.DB.prepare(
@@ -619,7 +700,13 @@ const app = new Hono<App>()
 				roomRow && canManageRoom(JSON.parse(roomRow.data), job.accountId) ? roomRow.data : null
 			const targetExists =
 				job.kind === 'avatar'
-					? `SELECT 1 FROM avatar_studio_save s JOIN custom_avatar_item i ON i.custom_avatar_item_id=s.item_id
+					? job.firstParty
+						? `SELECT 1 FROM avatar_studio_save s JOIN custom_avatar_item i ON i.custom_avatar_item_id=s.item_id
+						 JOIN account_role a ON a.account_id=?
+						 JOIN role r ON r.role_id=a.role_id
+						 WHERE s.id=? AND s.item_id=? AND s.unity_asset_id=?
+						 AND json_extract(i.data,'$.CreatorAccountId')=1 AND r.name='artteam'`
+						: `SELECT 1 FROM avatar_studio_save s JOIN custom_avatar_item i ON i.custom_avatar_item_id=s.item_id
 				 JOIN avatar_studio_access a ON a.account_id=json_extract(i.data,'$.CreatorAccountId')
 				 WHERE s.id=? AND s.item_id=? AND s.unity_asset_id=? AND a.account_id=? AND (a.flags & ?)<>0`
 					: `SELECT 1 FROM subroom_save s JOIN subroom r ON r.sub_room_id=s.sub_room_id
@@ -627,13 +714,15 @@ const app = new Hono<App>()
 				 WHERE s.sub_room_data_save_id=? AND s.sub_room_id=? AND r.room_id=? AND room.data=?`
 			const targetBindings =
 				job.kind === 'avatar'
-					? [
-							job.saveId,
-							job.avatarItemId!,
-							job.unityAssetId,
-							job.accountId,
-							avatarItemAccessBit(job.avatar!.outfitType),
-						]
+					? job.firstParty
+						? [job.accountId, job.saveId, job.avatarItemId!, job.unityAssetId]
+						: [
+								job.saveId,
+								job.avatarItemId!,
+								job.unityAssetId,
+								job.accountId,
+								avatarItemAccessBit(job.avatar!.outfitType),
+							]
 					: [job.saveId, job.subRoomId, job.roomId, authorizedRoom]
 			const results = await c.env.DB.batch([
 				c.env.DB.prepare(
@@ -692,10 +781,12 @@ async function enqueueAvatar(
 	if (item.OutfitType === 1000)
 		return c.json(fail('Badge images publish directly and do not require a Unity build.'), 400)
 	const roles = await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get())
+	const firstParty = item.CreatorAccountId === 1 && roles?.includes('artteam') === true
 	if (
-		item.CreatorAccountId !== accountId ||
-		!roles?.includes('betastudio') ||
-		!((await avatarStudioFlags(c.env.DB, accountId)) & avatarItemAccessBit(item.OutfitType))
+		!firstParty &&
+		(item.CreatorAccountId !== accountId ||
+			!roles?.includes('betastudio') ||
+			!((await avatarStudioFlags(c.env.DB, accountId)) & avatarItemAccessBit(item.OutfitType)))
 	)
 		return c.body(null, 403)
 	if (!(await cloudBuildKey(c.env))) return c.json(fail('Cloud building is not configured.'), 503)
@@ -746,13 +837,15 @@ async function enqueueAvatar(
 	if (!targets.length || targets.some((t) => t !== 0 && t !== 2))
 		return c.json(fail('Invalid build targets.'), 503)
 	const access = await avatarStudioFlags(c.env.DB, accountId)
+	const isDev = roles?.includes('artteam') || (await can(roles, PERMISSIONS.AVATAR_DEV_SLOTS))
 	const permittedItemTypes = AVATAR_STUDIO_SLOTS.filter(
 		(slot) =>
-			(access & avatarItemAccessBit(slot)) !== 0 &&
-			(![104, 203].includes(slot) || roles.includes('developer'))
+			(roles?.includes('artteam') || (access & avatarItemAccessBit(slot)) !== 0) &&
+			(![104, 203].includes(slot) || isDev)
 	)
 	const job: Job = {
 		kind: 'avatar',
+		firstParty,
 		avatarItemId: itemId,
 		avatar: {
 			itemId,
@@ -762,8 +855,8 @@ async function enqueueAvatar(
 			name: String(item.Name ?? ''),
 			createdAt: save.created_at,
 			price: Number(item.Price ?? 0),
-			creatorAccountId: accountId,
-			canCreateRoomieEquipment: roles.includes('developer'),
+			creatorAccountId: item.CreatorAccountId,
+			canCreateRoomieEquipment: isDev,
 			permittedItemTypes,
 		},
 		buildId: numericId(),

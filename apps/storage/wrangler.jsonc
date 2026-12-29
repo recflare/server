@@ -5,6 +5,19 @@
 	"compatibility_date": "2026-06-16",
 	"compatibility_flags": ["nodejs_compat"],
 	"routes": [],
+	// Shared D1 database. The storage worker owns the `file` table (who uploaded each
+	// file that came through it); its own migrations_table keeps that
+	// history separate from the other workers' migrations on the shared database. The "local"
+	// placeholder is replaced with RECFLARE_D1 at deploy time.
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "recflare",
+			"database_id": "local",
+			"migrations_dir": "migrations",
+			"migrations_table": "d1_migrations_storage"
+		}
+	],
 	// Shared CDN R2 bucket (owned by the `cdn` worker). Uploads land here under a
 	// per-FileType subfolder; the `cdn` worker serves them back.
 	"r2_buckets": [
@@ -21,6 +34,28 @@
 			"binding": "JWT_SECRET",
 			"store_id": "local",
 			"secret_name": "JWT_SECRET"
+		},
+		// The R2 API token that signs the developer video upload (src/video-upload.ts): create one
+		// in the dashboard (R2 → Manage API tokens, Object Read & Write on recflare-cdn), then
+		//
+		//   wrangler secrets-store secret create <store-id> --name R2_ACCESS_KEY_ID \
+		//     --scopes workers --remote
+		//   wrangler secrets-store secret create <store-id> --name R2_SECRET_ACCESS_KEY \
+		//     --scopes workers --remote
+		//
+		// plus RECFLARE_R2_ACCOUNT_ID in `.env`, and a CORS rule on the bucket allowing PUT from
+		// the www origin (the browser uploads to R2 directly; the exact rule is in README.md). The bindings have to resolve for the
+		// deploy: an operator who wants no video uploads creates both with any placeholder value,
+		// and `POST /upload/video` answers 503.
+		{
+			"binding": "R2_ACCESS_KEY_ID",
+			"store_id": "local",
+			"secret_name": "R2_ACCESS_KEY_ID"
+		},
+		{
+			"binding": "R2_SECRET_ACCESS_KEY",
+			"store_id": "local",
+			"secret_name": "R2_SECRET_ACCESS_KEY"
 		}
 	],
 	"upload_source_maps": true,

@@ -31,7 +31,8 @@ import { COACH_ACCOUNT_ID, TOKENS_CURRENCY_TYPE } from './custom-avatar-items-lo
 
 /**
  * Schema DDL (mirror of migrations/0022_custom_avatar_item_json.sql and
- * 0035_custom_avatar_item_badge_room.sql; 0036 is a data backfill with no DDL).
+ * 0035_custom_avatar_item_badge_room.sql and 0038_custom_avatar_item_store_index.sql; 0036 is a
+ * data backfill with no DDL).
  */
 export const SCHEMA_DDL: string[] = [
 	`CREATE TABLE IF NOT EXISTS custom_avatar_item (
@@ -51,6 +52,16 @@ export const SCHEMA_DDL: string[] = [
 	// The room-badge lookup (`attachBadges`, packages/domain/src/rooms-db.ts) runs on every room
 	// page; partial over the badge rows, keyed by the badge's room (migrations/0035).
 	`CREATE INDEX IF NOT EXISTS idx_custom_avatar_item_badge_room ON custom_avatar_item (json_extract(data, '$.CustomBadgeMetadata.RoomId')) WHERE outfit_type = 1000`,
+	// The store rows' random draw (`randomCustomAvatarItemIds`, apps/lists/src/lists.app.ts):
+	// partial over what the store can sell, the id last so the index alone answers it
+	// (migrations/0038).
+	`CREATE INDEX IF NOT EXISTS idx_custom_avatar_item_store ON custom_avatar_item (creator_account_id, outfit_type, custom_avatar_item_id) WHERE accessibility <> 0 AND price > 0`,
+	// The token store's listings (search, hot, featured) in the order they page, partial over
+	// `accessibility <> 0` and TOKEN_PURCHASABLE — both literals in those queries (migrations/0039).
+	`CREATE INDEX IF NOT EXISTS idx_custom_avatar_item_token_store ON custom_avatar_item (created_at DESC, custom_avatar_item_id, outfit_type) WHERE accessibility <> 0 AND json_extract(data, '$.PurchaseCurrencyType') = 2`,
+	// The store's Community row, the same draw over the players' studio items: partial over its
+	// whole filter, literals there too (migrations/0043).
+	`CREATE INDEX IF NOT EXISTS idx_custom_avatar_item_community ON custom_avatar_item (creator_account_id, outfit_type, custom_avatar_item_id) WHERE creator_account_id <> 1 AND accessibility <> 0 AND price > 0 AND outfit_type <> 105 AND outfit_type <> 1000`,
 ]
 
 /**
@@ -137,6 +148,9 @@ export interface CustomAvatarItem {
  * item by: priced in tokens. Read off the JSON rather than a generated column, so it adds no
  * row reads — it filters rows each listing scans anyway (D1 bills rows read) — and needs no
  * schema change; migrations/0036 backfilled the field onto the rows that lacked it.
+ *
+ * `idx_custom_avatar_item_token_store` (migrations/0039) is a partial index over this term as
+ * written: keep it a literal, never a bind, or the listings go back to full scans.
  */
 export const TOKEN_PURCHASABLE = `json_extract(data, '$.PurchaseCurrencyType') = ${TOKENS_CURRENCY_TYPE}`
 
@@ -145,7 +159,8 @@ export const TOKEN_PURCHASABLE = `json_extract(data, '$.PurchaseCurrencyType') =
  * avatar item the client can make. The enum (unobfuscated in the client) is banded by body
  * region: head None -1, Hat 0, Hair 2, Ear 3, Eye 10, Beard 20; torso Shoulder 100, Shirt 101,
  * Waist 102, Neck 103, TeamJersey 104, CustomShirt 105; arms Wrist 200, TeamWrist 203; legs
- * Legs 300, Feet 301; Roomie_Hat 500, Roomie_Waist 501, Roomie_Eye 502. It reaches the search
+ * Legs 300, Feet 301; Roomie 500–512 (Hat, Waist, Eye, Mouth, Equipment, Face, Wrist, Topper,
+ * Ear, Hair, Mask, Wings, Nose, in that order). It reaches the search
  * as a bare `IEnumerable<int>` — nothing on the wire ties 105 to the name.
  *
  * This is what the store's user-generated-content tab searches for, ALONE
@@ -159,6 +174,9 @@ export const TOKEN_PURCHASABLE = `json_extract(data, '$.PurchaseCurrencyType') =
  * `outfitTypes=105`; the outfit type is the filter, and the two are never cross-mapped.
  */
 export const OUTFIT_TYPE_CUSTOM_SHIRT = 105
+
+/** `OutfitType.Shirt` — the slot of a first-party shirt; see {@link OUTFIT_TYPE_CUSTOM_SHIRT}. */
+export const OUTFIT_TYPE_SHIRT = 101
 
 /**
  * The most tokens a PLAYER-MADE item may sell for, inclusive. Enforced on the create and
@@ -458,11 +476,10 @@ export interface CustomAvatarItemSearch {
 	 */
 	outfitTypes?: number[]
 	/**
-	 * WHICH SIDE of the catalog to serve, not whether to add one to the other: `true` is the
-	 * Coach's stock content ONLY, `false` is player-made content ONLY, and undefined is both.
-	 * The client browses the store's two tabs with this — its storefront call says `True`
-	 * and its user-generated-content call says `False` — so "include" reads as a toggle
-	 * between them, never as a superset.
+	 * Whether the Coach's stock content is INCLUDED alongside the players': `false` leaves it
+	 * out (player-made content only); `true` and undefined both serve everything. It never
+	 * narrows to the Coach alone — the client sends `True` with `outfitTypes=105`, a slot only
+	 * players author, and read as "Coach only" that search came back empty.
 	 */
 	includeCoachItems?: boolean
 	/**
@@ -472,6 +489,13 @@ export interface CustomAvatarItemSearch {
 	 * matches nothing, as the two conditions read.
 	 */
 	creatorAccountId?: number
+	/**
+	 * Only items this account OWNS (`isOwned=True`, with the caller's id): what they bought —
+	 * a row in `inventory_custom`, the table the `econ` worker writes at purchase — or made,
+	 * the same two halves `econ`'s owned read serves. One more AND, so it is still published,
+	 * token-priced items only.
+	 */
+	ownedByAccountId?: number
 	/** Lowest price to include, inclusive. */
 	minPrice?: number
 	/** Highest price to include, inclusive. */
@@ -501,10 +525,16 @@ export const SEARCH_MAX_TAKE = 200
  * how an empty IN () clause reads in SQL: the client sends every type it can render, so treating
  * an absent parameter as "match nothing" would empty the store.
  *
- * `includeCoachItems` SPLITS the catalog by author rather than widening it: `true` is the Coach's
- * items alone, `false` everyone else's alone, absent both. The client's storefront tab sends
- * `True` and its user-generated-content tab sends `False`, and the two must not overlap — read
- * as "stock plus players'", the storefront would show every player's item too.
+ * A TEXT search that asks for shirts (101) finds custom shirts (105) too. The storefront's search
+ * box sends its dozen first-party slots, never 105, so without this no player-made item could be
+ * found from it. Only with a `searchQuery`: the same slots with no text are the storefront's
+ * browse shelf, which newest-first would fill with player shirts.
+ *
+ * `includeCoachItems` WIDENS, as it is named: `false` drops the Coach's items and leaves the
+ * players', `true` (and absent) serves both. It was once read as a toggle between two sides —
+ * `true` the Coach's alone — and the client's `outfitTypes=105&includeCoachItems=True` search
+ * returned nothing, every custom shirt being a player's. What keeps the storefront tab to its
+ * own shelf is the `outfitTypes` it sends, not this flag.
  *
  * `creatorAccountId` narrows to one author. It was ignored until it was noticed that a player's
  * creations list (which sends it) was serving the whole player-made catalog under every name.
@@ -543,17 +573,29 @@ export async function searchCustomAvatarItems(
 		)
 	}
 
-	const outfitTypes = search.outfitTypes ?? []
+	const outfitTypes = [...(search.outfitTypes ?? [])]
+	if (
+		needle !== '' &&
+		outfitTypes.includes(OUTFIT_TYPE_SHIRT) &&
+		!outfitTypes.includes(OUTFIT_TYPE_CUSTOM_SHIRT)
+	) {
+		outfitTypes.push(OUTFIT_TYPE_CUSTOM_SHIRT)
+	}
 	if (outfitTypes.length > 0) {
 		where.push(`outfit_type IN (${outfitTypes.map((t) => bind(t)).join(', ')})`)
 	}
-	if (search.includeCoachItems === true) {
-		where.push(`creator_account_id = ${bind(COACH_ACCOUNT_ID)}`)
-	} else if (search.includeCoachItems === false) {
+	if (search.includeCoachItems === false) {
 		where.push(`creator_account_id != ${bind(COACH_ACCOUNT_ID)}`)
 	}
 	if (search.creatorAccountId !== undefined) {
 		where.push(`creator_account_id = ${bind(search.creatorAccountId)}`)
+	}
+	if (search.ownedByAccountId !== undefined) {
+		const owner = bind(search.ownedByAccountId)
+		where.push(
+			`(creator_account_id = ${owner} OR custom_avatar_item_id IN` +
+				` (SELECT custom_avatar_item_id FROM inventory_custom WHERE account_id = ${owner}))`
+		)
 	}
 	if (search.minPrice !== undefined) where.push(`price >= ${bind(search.minPrice)}`)
 	if (search.maxPrice !== undefined) where.push(`price <= ${bind(search.maxPrice)}`)
@@ -571,12 +613,19 @@ export async function searchCustomAvatarItems(
 	return results.map(toDto)
 }
 
+/** The most rows `fromCreator` returns: the newest of a shelf longer than this. */
+export const FROM_CREATOR_MAX = 1000
+
 /**
  * What an account has authored (`GET /api/customAvatarItems/v2/fromCreator/:id`), newest
  * first, with the total for the client's paginated envelope. `includeUnpublished` is for
  * the creator looking at their own shelf: it adds the `Accessibility` 0 items everyone
  * else is not shown. Paging is not applied yet (the client sends none), so `TotalResults`
  * always equals the list length.
+ *
+ * Capped at {@link FROM_CREATOR_MAX}: `data` is the whole record and is what the route
+ * serves, so the only bound on the D1 result is the row count — and the Coach (account 1)
+ * authors every first-party import, each carrying its `CurrentSaves`.
  */
 export async function listCustomAvatarItemsByCreator(
 	db: D1Database,
@@ -587,9 +636,9 @@ export async function listCustomAvatarItemsByCreator(
 		.prepare(
 			`SELECT data FROM custom_avatar_item
 			 WHERE creator_account_id = ?1 AND (accessibility != 0 OR ?2)
-			 ORDER BY created_at DESC, custom_avatar_item_id`
+			 ORDER BY created_at DESC, custom_avatar_item_id LIMIT ?3`
 		)
-		.bind(creatorAccountId, includeUnpublished ? 1 : 0)
+		.bind(creatorAccountId, includeUnpublished ? 1 : 0, FROM_CREATOR_MAX)
 		.all<Row>()
 	const items = results.map(toDto)
 	return { Results: items, TotalResults: items.length }

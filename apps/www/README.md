@@ -163,7 +163,7 @@ is what the account can be recovered through (a password is not required — a p
 account sets one in game). The row decides, not the page; `/api/benefits/status` serves the
 same flag (`hasEmail`, beside `discordLinked`) so the panel can say so first. Afterwards that
 Discord opens no account — signing in with it makes a new one — and the once-only guard lets
-it claim elsewhere. **The grants go with the link**: `hasPlus` and `hasStudio` are both
+it claim elsewhere. **The grants go with the link**: `hasPlus` and the `betastudio` role are both
 cleared, whoever set them (an operator's grant too — nothing on the row says which wrote
 it), and the panel warns before the confirm; both reach the game on the next token. What the
 account does keep is that it claimed: removing a link with roles recorded stamps

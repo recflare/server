@@ -6,15 +6,18 @@ import {
 	getOutfit,
 	getOutfits,
 	getOutfitsByAccounts,
+	getOwnedInventionIds,
 	inventionDescriptionRejection,
 	inventionLongDescriptionRejection,
 	inventionNameRejection,
 	inventionTagRejection,
 	MAX_BULK_OUTFIT_ACCOUNTS,
+	removeOwnedInvention,
 	setOutfit,
 	writeAuditLog,
 } from '@repo/domain'
 import { SNIFFED_IMAGE_FORMATS, sniffImage } from '@repo/hono-helpers'
+import { can, PERMISSIONS } from '@repo/jwt'
 
 import {
 	COACH_ACCOUNT_ID,
@@ -32,20 +35,32 @@ import {
 	toQuestCustomAvatarItem,
 	updateCustomAvatarItem,
 } from '../custom-avatar-items-db'
-import { authedId, authedPlus, authedStaff, unauthorized } from '../http'
 import {
+	authedFromWeb,
+	authedId,
+	authedPlus,
+	authedRoles,
+	authedStaff,
+	unauthorized,
+} from '../http'
+import {
+	addInventionVersion,
 	createInvention,
 	deleteInvention,
+	getDormSkinIds,
 	getFeaturedInventions,
 	getInventionById,
+	getInventionRecord,
 	getInventionsByCreators,
 	getInventionsByIds,
 	getInventionsByRoom,
 	getInventionTagFilters,
 	getInventionTags,
 	getInventionVersion,
+	getInventionVersions,
 	getMyInventions,
 	getTopInventions,
+	INVENTION_ACCESSIBILITY,
 	INVENTION_TAG_RESULT,
 	inventionDeleteResult,
 	inventionSaveV9Failure,
@@ -56,6 +71,7 @@ import {
 	parsePermissionLevel,
 	publishInvention,
 	searchInventions,
+	setInventionAccessibility,
 	setInventionCheer,
 	setInventionPrice,
 	setInventionTags,
@@ -66,6 +82,7 @@ import {
 	withClientInvention,
 } from '../inventions-db'
 import {
+	AddInventionVersionRequest,
 	AUTHED,
 	BareBoolean,
 	BareInteger,
@@ -87,12 +104,14 @@ import {
 	InventionDeleteResult,
 	InventionDetails,
 	InventionDto,
+	InventionIdList,
 	InventionPersonalDetails,
 	InventionReportRequest,
 	InventionSaveResult,
 	InventionSaveV9Result,
 	InventionV9Dto,
 	InventionVersionDto,
+	InventionVersionList,
 	json,
 	JsonArray,
 	jsonBody,
@@ -107,8 +126,10 @@ import {
 	PublishInventionRequest,
 	SaveInventionRequest,
 	SaveInventionV9Request,
+	SetAccessibilityRequest,
 	SetTagsRequest,
 	SetTagsResponse,
+	SpecialTagsDto,
 	stringParam,
 	stringQuery,
 	SuccessErrorEnvelope,
@@ -149,6 +170,28 @@ const EMPTY_GUID = '00000000-0000-0000-0000-000000000000'
  * player whose Plus lapsed can still take theirs off sale.
  */
 const INVENTION_PRICE_NEEDS_PLUS = 'Rec Room Plus is required to sell an invention'
+
+/**
+ * The rules for a price a player sends to `v1/updateprice` and `v2/updateprice`: 0 to
+ * {@link MAX_INVENTION_PRICE}, and Rec Room Plus above 0. Returns the refusal (with the
+ * status `v1` answers it with) or null when the price may be set.
+ */
+async function updatePriceRefusal(
+	c: Context<App>,
+	price: number
+): Promise<{ error: string; status: 400 | 403 } | null> {
+	if (Number.isNaN(price) || price < 0) return { error: 'Price must be >= 0', status: 400 }
+	if (!Number.isInteger(price)) return { error: 'Price must be a whole number', status: 400 }
+	if (price > MAX_INVENTION_PRICE)
+		return { error: `Price must be <= ${MAX_INVENTION_PRICE}`, status: 400 }
+	if (price > 0 && !(await authedPlus(c))) return { error: INVENTION_PRICE_NEEDS_PLUS, status: 403 }
+	return null
+}
+
+/** Bounds on what `v8/addversion` accepts, so one body can't store an unbounded record. */
+const ADDVERSION_MAX_FILENAME = 256
+const ADDVERSION_MAX_REFERENCES = 1000
+const ADDVERSION_MAX_ASSET_ID = 64
 
 /** The same refusal for a custom avatar item — selling one for tokens is a Plus perk too. */
 const CUSTOM_ITEM_PRICE_NEEDS_PLUS = 'Rec Room Plus is required to sell a custom avatar item'
@@ -253,12 +296,15 @@ async function creatorsInventionResult(
 	if (playerId === null) return { rejection: 'Unauthorized', status: 401 }
 	if (Number.isNaN(inventionId)) return { rejection: 'inventionId is required', status: 400 }
 
-	const invention = await getInventionById(c.env.DB, inventionId)
-	if (invention === null) return { rejection: 'No such invention', status: 404 }
+	const found = await getInventionRecord(c.env.DB, inventionId)
+	if (found === null) return { rejection: 'No such invention', status: 404 }
+	const { invention, deleted } = found
 	if (invention.CreatorPlayerId !== playerId) {
 		if (allowStaff && (await authedStaff(c))) return { invention, playerId, byStaff: true }
 		return { rejection: 'Not your invention', status: 403 }
 	}
+	// Kept only for the players who bought it; its creator deleted it.
+	if (deleted) return { rejection: 'No such invention', status: 404 }
 	return { invention, playerId, byStaff: false }
 }
 
@@ -388,6 +434,23 @@ async function createInventionFromBody(
 }
 
 /**
+ * The client's `UgcAccessibility` as it may arrive: the number, the number as a string, or
+ * the member name in any case. Undefined for anything else.
+ */
+function parseAccessibility(value: unknown): number | undefined {
+	const byName: Record<string, number> = INVENTION_ACCESSIBILITY
+	const isValue = (n: number): boolean => Object.values(byName).includes(n)
+	if (typeof value === 'string') {
+		const key = value.trim().toLowerCase()
+		if (Object.hasOwn(byName, key)) return byName[key]
+		const numeric = /^\d+$/.test(key) ? Number(key) : Number.NaN
+		return isValue(numeric) ? numeric : undefined
+	}
+	if (typeof value === 'number' && isValue(value)) return value
+	return undefined
+}
+
+/**
  * The `?id=1&id=2` list the invention batch endpoints take. `id` repeats, and each
  * value may itself be a comma-separated list; anything non-numeric is dropped.
  */
@@ -427,10 +490,18 @@ function parseInventionIds(raw: string[]): number[] {
 async function visibleInventions(c: Context<App>, ids: number[]): Promise<ListedInvention[]> {
 	if (ids.length === 0) return []
 	const playerId = await authedId(c)
+	const staff = await authedStaff(c)
 	const inventions = await getInventionsByIds(c.env.DB, ids)
-	return inventions
-		.filter((i) => i.IsPublished || (playerId !== null && i.CreatorPlayerId === playerId))
-		.map(withClientInvention)
+	const visible = (i: SavedInvention) =>
+		i.IsPublished || staff || (playerId !== null && i.CreatorPlayerId === playerId)
+	// A buyer keeps what they bought after it is unpublished or its creator deletes it. Only
+	// looked up when something would otherwise be left out.
+	const owned = new Set(
+		playerId === null || inventions.every(visible)
+			? []
+			: await getOwnedInventionIds(c.env.DB, playerId)
+	)
+	return inventions.filter((i) => visible(i) || owned.has(i.InventionId)).map(withClientInvention)
 }
 
 // ---- Avatar gifts ----------------------------------------------------------
@@ -888,14 +959,18 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				'substring; `%` and `_` in it are literal.',
 				'`outfitTypes` may repeat and acts as a whitelist; sending none means no filter',
 				'rather than no results, since the client sends every type it can render.',
+				'With a `searchQuery`, asking for 101 (`Shirt`) also matches 105 (`CustomShirt`), so the',
+				'storefront’s search box finds player-made shirts.',
 				'`minPrice`/`maxPrice` bound the price, inclusive.',
 				'`skip`/`take` page the results, `take` capped at 200.',
-				'`includeCoachItems` picks a SIDE of the catalog: `true` serves only the Coach’s',
-				'stock content (account 1), `false` only player-made items, and leaving it out serves',
-				'both. The client’s storefront tab sends `True` and its user-generated-content tab',
-				'`False`, so the two never overlap.',
+				'`includeCoachItems` says whether the Coach’s stock content (account 1) is included:',
+				'`false` serves only player-made items, while `true` and leaving it out both serve',
+				'player-made AND Coach items together — it never narrows to the Coach alone.',
 				'`creatorAccountId` narrows to one author’s items — what a player’s creations list',
 				'sends (`creatorAccountId=<id>&includeCoachItems=False`); still published items only.',
+				'`isOwned=True` narrows to what the CALLER owns — bought or made — and is the one',
+				'parameter that reads the Bearer token: without a valid one it matches nothing.',
+				'Any other value, or none, is no filter.',
 				'`outfitTypes` values are `RecRoom.Avatars.OutfitType` ordinals; the user-generated-',
 				'content tab sends 105 (`CustomShirt`) alone, the storefront tab a dozen slots.',
 				'`itemTypes` (a separate enum: All -1, None 0, Shirt 1 — not the outfit type),',
@@ -956,7 +1031,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 					in: 'query',
 					required: false,
 					description:
-						'true: only the Coach’s stock items; false: only player-made items; absent: both',
+						'false: only player-made items; true or absent: player-made and Coach items both',
 					schema: { type: 'boolean' },
 				},
 				{
@@ -965,6 +1040,14 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 					required: false,
 					description: 'Only items this account made',
 					schema: { type: 'integer' },
+				},
+				{
+					name: 'isOwned',
+					in: 'query',
+					required: false,
+					description:
+						'true: only items the caller (by Bearer token) bought or made; otherwise no filter',
+					schema: { type: 'boolean' },
 				},
 				{
 					name: 'unityAssetTarget',
@@ -987,7 +1070,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				?.map((v) => Number.parseInt(v, 10))
 				.filter((n) => Number.isInteger(n))
 
-			// Three-way: `True` is the Coach's side of the store, `False` the players', absent both.
+			// `False` is the players' items alone; `True` and absent are both sides together.
 			// The client capitalises its booleans (`includeCoachItems=True`), so this is folded
 			// before comparing; anything that isn't recognisably true or false is treated as absent.
 			const coach = c.req.query('includeCoachItems')?.toLowerCase()
@@ -1000,10 +1083,21 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				return Number.isInteger(n) ? n : undefined
 			}
 
+			// `isOwned=True` is about the caller, so it is the one filter that needs a token. The
+			// search is otherwise anonymous and stays so: no token means nobody's shelf, which is
+			// empty, rather than a 401 on a browse call or the whole catalog passed off as owned.
+			let ownedByAccountId: number | undefined
+			if (c.req.query('isOwned')?.toLowerCase() === 'true') {
+				const callerId = await authedId(c)
+				if (callerId === null) return c.json([])
+				ownedByAccountId = callerId
+			}
+
 			const items = await searchCustomAvatarItems(c.env.DB, {
 				searchQuery: c.req.query('searchQuery'),
 				outfitTypes,
 				includeCoachItems,
+				ownedByAccountId,
 				creatorAccountId: int('creatorAccountId'),
 				minPrice: int('minPrice'),
 				maxPrice: int('maxPrice'),
@@ -1068,8 +1162,8 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				'filtered array alone.\n\n' +
 				'A miss is not an error: unknown ids are simply absent from the response, and the ' +
 				'client reads the items it got back rather than the ids it asked for. Unpublished ' +
-				'items (`Accessibility` 0) miss for everyone but their creator, the same rule the ' +
-				'feeds and the creator shelf apply.\n\n' +
+				'items (`Accessibility` 0) are included only for their creator or a developer/admin ' +
+				'using Studio item management.\n\n' +
 				'Ids ride as repeated `customAvatarItemIds` form fields; a comma-separated value ' +
 				'and the same spelling on the query string are both accepted, since the client’s ' +
 				'exact encoding here has not been pinned down.\n\n' +
@@ -1099,11 +1193,11 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			if (ids.length > BULK_CUSTOM_AVATAR_ITEM_CAP) return c.json([])
 
 			const items = await getCustomAvatarItems(c.env.DB, ids)
-			// Unpublished items are held back from everyone but their creator — the same rule
-			// the featured/hot feeds and the creator shelf apply, so an item can't be surfaced
-			// through this route that the feeds hide.
+			// Developers can load private items added by ID in Studio. Other callers
+			// see only published items and their own drafts.
+			const managesItems = await can(await authedRoles(c), PERMISSIONS.AVATAR_ITEMS_MANAGE)
 			const visible = items.filter(
-				(item) => item.Accessibility !== 0 || item.CreatorAccountId === id
+				(item) => item.Accessibility !== 0 || item.CreatorAccountId === id || managesItems
 			)
 			// A Quest can't load the PC assetbundles the saves name; its builds sit beside them
 			// under `quest/`, so the names are pointed there for a caller asking for that target.
@@ -1128,7 +1222,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				'`econ` worker’s `customAvatarItems/v1/owned`. Published items only — unless the ' +
 				'bearer token is the creator’s, in which case their unpublished (`Accessibility` 0) ' +
 				'items are included too. Paging is not applied (the client sends none), so ' +
-				'`TotalResults` is the length of `Results`.',
+				'`TotalResults` is the length of `Results` — the newest 1000 at most.',
 			security: OPTIONAL_AUTHED,
 			parameters: [idParam('accountId', 'Creator account id')],
 			responses: { 200: json(CustomAvatarItemsPage, 'The creator’s items') },
@@ -1420,7 +1514,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 	// A batch of inventions by id (`?id=1&id=2`, and each `id` may itself be a
 	// comma-separated list). Unknown ids are dropped rather than 404ing, and an empty
 	// request is an empty list. Auth is optional and only widens what you see: an
-	// unpublished invention comes back only to its creator. Bare array.
+	// unpublished invention comes back only to its creator, its buyers or staff. Bare array.
 	.get(
 		'/api/inventions/v2/batch',
 		describeRoute({
@@ -1429,7 +1523,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			description:
 				'Look up several inventions at once. Unknown ids are dropped rather than 404ing, ' +
 				'and an empty request is an empty list. Auth is optional and only widens what you ' +
-				'see: an unpublished invention comes back only to its creator.',
+				'see: an unpublished invention comes back only to its creator, its buyers or staff.',
 			parameters: [intQuery('id', 'Repeatable; each value may be a comma-separated list of ids')],
 			responses: {
 				200: json(
@@ -1451,7 +1545,8 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			description:
 				'`GET /api/inventions/v2/batch` with the repeated `id` posted as a form instead of ' +
 				'the query string. Unknown ids are dropped, including official-game ids that have ' +
-				'no local invention; auth is optional and only adds the caller’s unpublished ones.',
+				'no local invention; auth is optional and adds unpublished inventions for their ' +
+				'creator, their buyers or staff.',
 			requestBody: form(InventionBatchRequest, 'The invention ids to resolve'),
 			responses: {
 				200: json(
@@ -1544,12 +1639,13 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 
 	// A single version of an invention (`?inventionId=…&version=…`) — the bare
 	// RRInventionVersion, which carries the blob name the client downloads and the
-	// SHA-256 of that blob. Public. Only the current version exists (nothing writes
-	// version history yet), so any other version number 404s rather than naming a
-	// blob that isn't there — except `version=0`, which means "whichever is current"
-	// rather than a number to match. Nothing has a version 0, so a caller sending it
-	// doesn't know which version it wants, and matching it literally 404s an invention
-	// that exists.
+	// SHA-256 of that blob. Public, history included: any version `v8/addversion` archived
+	// is served to anyone, whatever the invention's visibility. A number that is neither
+	// the current version nor an archived one (never existed, or pruned past the newest
+	// 100) 404s rather than naming a blob that isn't there — except `version=0`, which
+	// means "whichever is current" rather than a number to match. Nothing has a version 0,
+	// so a caller sending it doesn't know which version it wants, and matching it
+	// literally 404s an invention that exists.
 	.get(
 		'/api/inventions/v1/version',
 		describeRoute({
@@ -1558,9 +1654,10 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			description:
 				'The bare `RRInventionVersion`, which carries the blob name the client downloads ' +
 				'and `BlobHash`, the base64 SHA-256 of that blob (null when the named blob was ' +
-				'never uploaded). Only the current version exists — nothing writes version ' +
-				'history yet — so any other version number 404s rather than naming a blob that ' +
-				'is not there.\n\n' +
+				'never uploaded). The current version and the ones `v8/addversion` archived are ' +
+				'served — to anyone, whatever the invention’s visibility — so a number that is ' +
+				'neither (it never existed, or was pruned past the newest 100) 404s rather than ' +
+				'naming a blob that is not there.\n\n' +
 				'`version=0` is the exception: it means “whichever is current” rather than a ' +
 				'number to match, and gets the current version. No invention has a version 0 — a ' +
 				'fresh save is version 1 — so a caller sending it does not know which version it ' +
@@ -1572,7 +1669,7 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			responses: {
 				200: json(InventionVersionDto, 'The version'),
 				400: json(ErrorResponse, 'Missing inventionId or version'),
-				404: { description: 'No such invention, or a version number that is not the current one' },
+				404: { description: 'No such invention, or a version number it has no record of' },
 			},
 		}),
 		async (c) => {
@@ -1588,6 +1685,78 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				versionNumber
 			)
 			return version === null ? c.notFound() : c.json(version)
+		}
+	)
+
+	// The tags the client treats specially. `AutoTags` are ones it derives itself and a
+	// player may not type; `AGOnlyTags` are staff-only. Nothing here reserves any yet, so
+	// both lists are empty — the client then lets every tag through its own check, which
+	// `v1/settags`' rules still police.
+	.get(
+		'/api/inventions/v1/specialTags',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Reserved invention tags',
+			description:
+				'`{ AutoTags, AGOnlyTags }` — tags players may not set themselves. None are ' +
+				'reserved yet, so both lists are empty.',
+			responses: { 200: json(SpecialTagsDto, 'The reserved tag lists') },
+		}),
+		(c) => c.json({ AutoTags: [], AGOnlyTags: [] })
+	)
+
+	// Which of the given inventions are dorm skins (`?ids=1&ids=2`, or comma-separated) —
+	// the ones tagged `dormskin`. A bare array of ids. Read on both verbs, query or form.
+	// Tags are public data, and this route does not filter by visibility.
+	.on(
+		['GET', 'POST'],
+		'/api/inventions/v1/dormskinsfromids',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Which inventions are dorm skins',
+			description:
+				'The subset of `ids` (repeated or comma-separated, in the query or a form body) ' +
+				'that are tagged `dormskin`, in the order asked. A bare array of ids.',
+			responses: { 200: json(InventionIdList, 'The dorm-skin ids') },
+		}),
+		async (c) => {
+			const raw = [...(c.req.queries('ids') ?? [])]
+			if (c.req.method === 'POST') {
+				const body = await c.req
+					.parseBody({ all: true })
+					.catch(() => ({}) as Record<string, unknown>)
+				for (const value of [body.ids].flat()) if (typeof value === 'string') raw.push(value)
+			}
+			return c.json(await getDormSkinIds(c.env.DB, parseInventionIds(raw).slice(0, 500)))
+		}
+	)
+
+	// Every version of an invention, oldest first: the archived ones `v8/addversion` moved
+	// past, then the current one (at most the newest 100, plus version 1). Public, like
+	// `v1/version`, whatever the invention's visibility — the blobs it names are served to
+	// anyone who spawns the invention.
+	.get(
+		'/api/inventions/v1/versions',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Every version of an invention',
+			description:
+				'The `RRInventionVersion` list, oldest first: the versions `v8/addversion` ' +
+				'archived, then the current one. An invention never updated has one entry. At most ' +
+				'100 versions are kept (version 1 and the newest). Public, whatever the ' +
+				'invention’s visibility.',
+			parameters: [intQuery('inventionId', 'Invention id; required')],
+			responses: {
+				200: json(InventionVersionList, 'The versions, oldest first'),
+				400: json(ErrorResponse, 'Missing inventionId'),
+				404: { description: 'No such invention' },
+			},
+		}),
+		async (c) => {
+			const inventionId = Number.parseInt(c.req.query('inventionId') ?? '', 10)
+			if (Number.isNaN(inventionId)) return c.json({ error: 'inventionId is required' }, 400)
+			const versions = await getInventionVersions(c.env.DB, inventionId)
+			return versions === null ? c.notFound() : c.json(versions)
 		}
 	)
 
@@ -1751,14 +1920,103 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 			if ('response' in gate) return gate.response
 
 			const price = typeof body.Price === 'number' ? body.Price : Number.NaN
-			if (Number.isNaN(price) || price < 0) return c.json({ error: 'Price must be >= 0' }, 400)
-			if (price > MAX_INVENTION_PRICE)
-				return c.json({ error: `Price must be <= ${MAX_INVENTION_PRICE}` }, 400)
-			if (price > 0 && !(await authedPlus(c)))
-				return c.json({ error: INVENTION_PRICE_NEEDS_PLUS }, 403)
+			const refusal = await updatePriceRefusal(c, price)
+			if (refusal !== null) return c.json({ error: refusal.error }, refusal.status)
 
 			const updated = await setInventionPrice(c.env.DB, gate.invention.InventionId, price)
 			return updated === null ? c.notFound() : c.json(toSaveResult(updated))
+		}
+	)
+
+	// Set who can find an invention: `{ InventionId, VersionNumber, NewAccessibility }`,
+	// with `NewAccessibility` the client's `UgcAccessibility` (Private 0, Public 1,
+	// Unlisted 2) as a number or its name. It applies to the invention — versions here
+	// share one accessibility — so `VersionNumber` is accepted and unused. Private on a
+	// published invention unpublishes it. Answers the v9 envelope, refusals included.
+	.post(
+		'/api/inventions/v2/accessibility',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Set an invention’s accessibility',
+			description:
+				'Public lists it in the store; Unlisted keeps it off the feeds but reachable by id ' +
+				'and on the creator’s profile; Private on a published invention unpublishes it. ' +
+				'`NewAccessibility` may be the number or the name. Creator only. Answers the v9 ' +
+				'save envelope; a refusal is `Success: false` with `Error`.',
+			security: AUTHED,
+			requestBody: jsonBody(SetAccessibilityRequest, 'The invention and its new accessibility'),
+			responses: {
+				200: json(InventionSaveV9Result, 'The updated invention, or the refusal'),
+				401: json(InventionSaveV9Result, 'The same envelope, refused'),
+			},
+		}),
+		async (c) => {
+			const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+			if (body === null) return c.json(inventionSaveV9Failure('Invalid request body'))
+
+			const inventionId = typeof body.InventionId === 'number' ? body.InventionId : Number.NaN
+			const gate = await creatorsInventionResult(c, inventionId)
+			if ('rejection' in gate) {
+				return c.json(inventionSaveV9Failure(gate.rejection), gate.status === 401 ? 401 : 200)
+			}
+
+			const accessibility = parseAccessibility(body.NewAccessibility)
+			if (accessibility === undefined)
+				return c.json(
+					inventionSaveV9Failure('NewAccessibility must be Private, Public or Unlisted')
+				)
+
+			const updated = await setInventionAccessibility(
+				c.env.DB,
+				gate.invention.InventionId,
+				accessibility
+			)
+			return c.json(
+				updated === null
+					? inventionSaveV9Failure('No such invention')
+					: toSaveResultV9(updated, updated.Tags ?? [])
+			)
+		}
+	)
+
+	// `v1/updateprice` as the newer client sends it: the same `{ InventionId, Price }` body
+	// and rules, answered in the v9 envelope (`{ Value, Success, Error, error_id }`) the
+	// client reads `Success` off. A refusal is a 200 with `Success: false`, like `v9/save`.
+	.post(
+		'/api/inventions/v2/updateprice',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Set an invention’s price (v2)',
+			description:
+				'`v1/updateprice`’s body and rules (0–1000 tokens; above 0 needs Rec Room Plus), ' +
+				'answered in the v9 save envelope. A refusal is `Success: false` with `Error`.',
+			security: AUTHED,
+			requestBody: jsonBody(UpdatePriceRequest, 'The invention and its new price'),
+			responses: {
+				200: json(InventionSaveV9Result, 'The repriced invention, or the refusal'),
+				401: json(InventionSaveV9Result, 'The same envelope, refused'),
+			},
+		}),
+		async (c) => {
+			const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+			if (body === null) return c.json(inventionSaveV9Failure('Invalid request body'))
+
+			const inventionId = typeof body.InventionId === 'number' ? body.InventionId : Number.NaN
+			const gate = await creatorsInventionResult(c, inventionId)
+			if ('rejection' in gate) {
+				return c.json(inventionSaveV9Failure(gate.rejection), gate.status === 401 ? 401 : 200)
+			}
+
+			const price = typeof body.Price === 'number' ? body.Price : Number.NaN
+			const refusal = await updatePriceRefusal(c, price)
+			if (refusal !== null) return c.json(inventionSaveV9Failure(refusal.error))
+
+			const updated = await setInventionPrice(c.env.DB, gate.invention.InventionId, price)
+			return c.json(
+				updated === null
+					? inventionSaveV9Failure('No such invention')
+					: toSaveResultV9(updated, updated.Tags ?? [])
+			)
 		}
 	)
 
@@ -2324,6 +2582,127 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 		}
 	)
 
+	// Update an invention in game: a new data blob for an invention the caller owns. The
+	// client uploads the blob through `storage`, posts this, then sends name/description/
+	// tags through `v2/metadata`. The old version is archived (`v1/versions`), the new one
+	// becomes current, and the id, price, published state and counters stay — players who
+	// own or spawn it get the new build. Answers the `v9/save` envelope, refusals included.
+	.post(
+		'/api/inventions/v8/addversion',
+		describeRoute({
+			tags: ['Inventions'],
+			summary: 'Add a new version to an invention',
+			description:
+				'Uploads replace the invention’s data: the current version is archived and a new ' +
+				'one, numbered one higher, becomes current. Creator only. Costs omitted from the ' +
+				'body keep the previous version’s; `referencedInventions`/' +
+				'`referencedUnityAssetIds` replace the stored lists when sent; `tagsRequest` ' +
+				'replaces the tags when sent. Costs must be whole numbers of at least 0; ' +
+				'`inventionDataFilename` is at most 256 characters, `referencedInventions` and ' +
+				'`referencedUnityAssetIds` at most 1000 entries, and each asset id at most 64 ' +
+				'characters. A body that breaks one is refused.\n\n' +
+				'An invention keeps at most 100 versions: past that, old versions beyond the ' +
+				'newest 100 are dropped (version 1 is kept), and `CurrentVersionNumber` keeps ' +
+				'counting up. A version that was dropped 404s from `v1/version`.\n\n' +
+				'The reply is the `v9/save` envelope. A refusal is a 200 with `Success: false` ' +
+				'and `Error` — the client dereferences `Value` whenever `Success` is true.',
+			security: AUTHED,
+			requestBody: jsonBody(AddInventionVersionRequest, 'The new version (camelCase)'),
+			responses: {
+				200: json(
+					InventionSaveV9Result,
+					'The invention with its new current version, or the refusal'
+				),
+				401: json(InventionSaveV9Result, 'The same envelope, refused — not an empty body'),
+			},
+		}),
+		async (c) => {
+			const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+			if (body === null) return c.json(inventionSaveV9Failure('Invalid request body'))
+
+			// The client's formatter reads both casings; take either, camelCase first.
+			const field = (name: string): unknown =>
+				body[name] ?? body[name.charAt(0).toUpperCase() + name.slice(1)]
+			const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined)
+			const num = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined)
+			const bool = (v: unknown): boolean | undefined => (typeof v === 'boolean' ? v : undefined)
+			const list = <T>(v: unknown, is: (x: unknown) => x is T): T[] | undefined =>
+				Array.isArray(v) ? v.filter(is) : undefined
+			const isString = (v: unknown): v is string => typeof v === 'string'
+			const isNumber = (v: unknown): v is number => typeof v === 'number'
+
+			const gate = await creatorsInventionResult(c, num(field('inventionId')) ?? Number.NaN)
+			if ('rejection' in gate) {
+				return c.json(inventionSaveV9Failure(gate.rejection), gate.status === 401 ? 401 : 200)
+			}
+
+			const inventionDataFilename = str(field('inventionDataFilename'))?.trim()
+			if (!inventionDataFilename)
+				return c.json(inventionSaveV9Failure('inventionDataFilename is required'))
+
+			if (inventionDataFilename.length > ADDVERSION_MAX_FILENAME)
+				return c.json(
+					inventionSaveV9Failure(
+						`inventionDataFilename must be at most ${ADDVERSION_MAX_FILENAME} characters`
+					)
+				)
+
+			// Costs are whole numbers of at least 0, as a price is.
+			const costs = ['instantiationCost', 'lightsCost', 'chipsCost', 'cloudVariablesCost', 'aiCost']
+			for (const name of costs) {
+				const cost = num(field(name))
+				if (cost !== undefined && (!Number.isInteger(cost) || cost < 0))
+					return c.json(inventionSaveV9Failure(`${name} must be a whole number >= 0`))
+			}
+
+			const referencedInventions = list(field('referencedInventions'), isNumber)
+			const referencedUnityAssetIds = list(field('referencedUnityAssetIds'), isString)
+			if (
+				(referencedInventions?.length ?? 0) > ADDVERSION_MAX_REFERENCES ||
+				(referencedUnityAssetIds?.length ?? 0) > ADDVERSION_MAX_REFERENCES
+			)
+				return c.json(
+					inventionSaveV9Failure(`At most ${ADDVERSION_MAX_REFERENCES} references may be listed`)
+				)
+			if (referencedUnityAssetIds?.some((id) => id.length > ADDVERSION_MAX_ASSET_ID))
+				return c.json(
+					inventionSaveV9Failure(
+						`referencedUnityAssetIds entries must be at most ${ADDVERSION_MAX_ASSET_ID} characters`
+					)
+				)
+			// A refused tag list costs the tags, not the version — and keeps the stored ones
+			// rather than wiping them.
+			const requested = requestedTags(field('tagsRequest'))
+			const tags =
+				requested?.tagResult === INVENTION_TAG_RESULT.success ? requested.tags : undefined
+
+			const result = await addInventionVersion(c.env.DB, c.env.CDN_ASSETS, gate.invention, {
+				inventionDataFilename,
+				instantiationCost: num(field('instantiationCost')),
+				lightsCost: num(field('lightsCost')),
+				chipsCost: num(field('chipsCost')),
+				cloudVariablesCost: num(field('cloudVariablesCost')),
+				aiCost: num(field('aiCost')),
+				hasBetaContent: bool(field('hasBetaContent')),
+				ugcVersion: num(field('ugcVersion')),
+				referencedInventions,
+				referencedUnityAssetIds,
+				tags,
+			})
+			if ('refused' in result) {
+				return c.json(inventionSaveV9Failure('The invention changed while saving, try again'))
+			}
+			const updated = result.invention
+			return c.json(
+				toSaveResultV9(
+					updated,
+					updated.Tags ?? [],
+					requested?.tagResult ?? INVENTION_TAG_RESULT.success
+				)
+			)
+		}
+	)
+
 	// Edit an invention's metadata, as the newer client sends it: one PUT with a PascalCase
 	// body where every field but the id is nullable, and NULL means "leave this alone" —
 	// the client sends the whole shape every time and marks the fields it isn't touching.
@@ -2649,27 +3028,28 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 	)
 
 	// Delete an invention. The newer client's shape: a POST with a PascalCase body
-	// carrying nothing but the id. Auth-gated, creator only — the only thing that may
-	// remove an invention is the account that made it, not a co-owner and not a buyer.
+	// carrying nothing but the id. Creator and buyer post the same id, so who is asking
+	// decides what goes: the creator deletes the invention, a buyer only drops it from
+	// their own inventory.
 	//
-	// The record and everything inside it (versions, tags, referenced-invention lists)
-	// go in one DELETE; the data blob in R2 and the `inventory_invention` rows of
-	// players who bought it are left alone. See `deleteInvention` for why.
+	// Deletes are soft. The creator's leaves the invention with the players who bought it;
+	// a staff takedown takes it from them too. See `deleteInvention`.
 	.post(
 		'/api/inventions/v2/delete',
 		describeRoute({
 			tags: ['Inventions'],
 			summary: 'Delete an invention',
 			description:
-				'Creator only — a buyer or a co-owner cannot delete someone else’s invention — ' +
-				'except staff (a `moderator`/`developer` token), whose takedown is audit-logged. ' +
-				'The record goes entirely: its versions, tags and referenced-invention lists live ' +
-				'in the same row.\n\n' +
-				'What survives is deliberate. The data blob stays in storage, because nothing ' +
-				'here knows whether another record still points at that filename. The ownership ' +
-				'rows of players who bought it stay too — a delete must not rewrite what someone ' +
-				'else paid for — and they fall out of every list on their own, since an owned id ' +
-				'with no invention row behind it is skipped.\n\n' +
+				'What goes depends on the caller. A player who BOUGHT the invention only drops it ' +
+				'from their own inventory: the invention and every other owner are untouched, and ' +
+				'getting it back means buying it again. The creator deletes the invention itself, ' +
+				'as do staff (a `moderator`/`developer` token), whose takedown is audit-logged — ' +
+				'except that staff who own a copy drop just the copy when asking from the game ' +
+				'rather than the website. Anyone else is refused.\n\n' +
+				'The creator’s delete unpublishes it and takes it off their own shelf for good, but ' +
+				'the players who bought it KEEP it: it stays in their `v2/mine`, loadable and ' +
+				'usable. One nobody bought is simply gone. A staff takedown is gone for everyone, ' +
+				'buyers included. The row is kept either way, so an id is never reused.\n\n' +
 				'Answers the `{ Value, Success, Error, error_id }` envelope the other v2+ ' +
 				'invention routes use, with `Value` NULL: the invention is gone, so there is ' +
 				'nothing to redraw from and the client reads only `Success`. Refusals — an ' +
@@ -2693,6 +3073,22 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 				typeof body.InventionId === 'number' ? body.InventionId : Number.NaN,
 				true
 			)
+
+			// Not the caller's own invention: if they bought it, "delete" means their copy.
+			// Staff on the website mean the takedown even when they own one; in the game the
+			// button is on their own shelf.
+			const notCreator =
+				'rejection' in gate ? gate.status === 403 : gate.byStaff && !(await authedFromWeb(c))
+			if (notCreator) {
+				const playerId = await authedId(c)
+				if (
+					playerId !== null &&
+					(await removeOwnedInvention(c.env.DB, playerId, body.InventionId as number))
+				) {
+					return c.json(inventionDeleteResult())
+				}
+			}
+
 			// As on those two: only a missing token is a transport failure. An unknown
 			// invention or someone else's is a domain answer the client reads out of the
 			// envelope, where the message reaches a human.
@@ -2702,10 +3098,10 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 					: c.json(inventionDeleteResult(gate.rejection))
 			}
 
-			// The gate already loaded the row, so a null here is a race — someone deleted it
+			// The gate already loaded the row, so a false here is a race — someone deleted it
 			// between the two reads — and lands where the client would put it anyway: gone.
-			const deleted = await deleteInvention(c.env.DB, gate.invention.InventionId)
-			if (deleted !== null && gate.byStaff) {
+			const deleted = await deleteInvention(c.env.DB, gate.invention.InventionId, gate.byStaff)
+			if (deleted && gate.byStaff) {
 				await writeAuditLog(c.env.DB, {
 					playerId: gate.playerId,
 					action: 'delete_invention',
@@ -2716,8 +3112,6 @@ export const avatarRoutes = new Hono<App>({ strict: false })
 					},
 				})
 			}
-			return c.json(
-				deleted === null ? inventionDeleteResult('No such invention') : inventionDeleteResult()
-			)
+			return c.json(deleted ? inventionDeleteResult() : inventionDeleteResult('No such invention'))
 		}
 	)

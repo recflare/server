@@ -150,8 +150,9 @@ export async function getBalance(
  * Add `amount` to a balance (a faucet: rewards, gifts, refunds), creating the row when
  * the account has none. Returns the new balance.
  *
- * `amount` must be positive — spending goes through `spendCurrency`, which is the only
- * path that checks funds. A negative amount here would silently overdraw.
+ * `amount` must be positive — spending goes through `spendCurrency`, which checks
+ * funds, or `debitCurrency`, which deliberately doesn't. A negative amount here would
+ * silently overdraw.
  */
 export async function creditCurrency(
 	db: D1Database,
@@ -200,6 +201,34 @@ export async function spendCurrency(
 		.bind(accountId, currencyType, amount)
 		.run()
 	return meta.changes > 0
+}
+
+/**
+ * Take `amount` of a currency WITHOUT checking funds, so the balance may go negative.
+ * Returns the new balance. For staff taking tokens back only: anything a player buys goes
+ * through `spendCurrency`, whose guard also refuses every purchase until a negative balance
+ * is earned back.
+ */
+export async function debitCurrency(
+	db: D1Database,
+	accountId: number,
+	currencyType: number,
+	amount: number,
+	startingTokens: number
+): Promise<number> {
+	if (!Number.isInteger(amount) || amount <= 0) {
+		throw new Error(`debitCurrency: amount must be a positive integer, got ${amount}`)
+	}
+	// Seeded first, so a never-touched balance is debited from its signup grant.
+	await ensureStartingBalances(db, accountId, startingTokens)
+	await db
+		.prepare(
+			`INSERT INTO balance (account_id, currency_type, amount) VALUES (?1, ?2, -?3)
+			 ON CONFLICT (account_id, currency_type) DO UPDATE SET amount = amount - ?3`
+		)
+		.bind(accountId, currencyType, amount)
+		.run()
+	return getBalance(db, accountId, currencyType, startingTokens)
 }
 
 /** One token box to hand over: whose, how many, and the stored box. See {@link payTokenGifts}. */

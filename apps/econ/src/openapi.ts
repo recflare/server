@@ -206,9 +206,8 @@ export const ChecklistEntry = z.object({
 })
 
 /**
- * `POST /api/CampusCard/v1/UpdateAndGetSubscription` — the caller's subscription, or `{}`
- * when they have none (which is everyone without the `developer` role). `{}` rather than a
- * `Subscription: null` envelope: an absent key is how the client reads "not subscribed".
+ * `POST /api/CampusCard/v1/UpdateAndGetSubscription` — the caller's subscription, or the same
+ * envelope with `Subscription: null` when they have none (everyone without `rn.plus`).
  */
 export const SubscriptionResponse = z.union([
 	z.object({
@@ -217,7 +216,12 @@ export const SubscriptionResponse = z.union([
 			.null()
 			.describe('The platform account holding the sub, when it is shared. Never set here'),
 	}),
-	z.object({}).describe('`{}` — no subscription'),
+	z
+		.object({
+			Subscription: z.null(),
+			PlatformAccountSubscribedPlayerId: z.null(),
+		})
+		.describe('No subscription'),
 ])
 
 /**
@@ -240,7 +244,7 @@ export const RRPlusSignUpBonus = z.object({
 export const InfluencerIdsResponse = z.object({
 	InfluencerIds: z
 		.array(z.int())
-		.describe('Account ids in the partner program — every account flagged `isInfluencer`'),
+		.describe('Account ids in the partner program — every account holding the `influencer` role'),
 	ContinuationToken: z
 		.null()
 		.describe('Paging cursor for the next page. Always null — the list is served whole'),
@@ -262,7 +266,7 @@ export const SupportedInfluencerResponse = z
 export const SupportInfluencerBody = z.object({
 	influencerAccountId: z
 		.int()
-		.describe('The account id of the influencer to support. Must be flagged `isInfluencer`'),
+		.describe('The account id of the influencer to support. Must hold the `influencer` role'),
 })
 
 /** `POST /api/influencerpartnerprogram/remove` — the influencer the caller stops supporting. */
@@ -282,6 +286,26 @@ export const SupportInfluencerResponse = z.object({
 	Success: z.boolean().describe('Always true — every refusal is an empty 400 instead'),
 	Error: z.null().describe('Always null'),
 	error_id: z.null().describe('Always null. Present as a key, and lowercase'),
+})
+
+/** Friend-o-tron's multi-recipient request and the RecNetResult its client decodes. */
+export const SendFreeGiftsRequest = z.object({
+	ToPlayerIds: z.array(z.number().int().positive()).min(1).max(2),
+	// The client's note field stops at 250 characters.
+	Message: z.string().max(250).nullish(),
+	GiftContext: z.literal(1300).optional(),
+})
+
+export const SendFreeGiftsResponse = z.object({
+	Success: z.literal(true),
+	Error: z.null(),
+	error_id: z.null(),
+})
+
+export const SendFreeGiftsErrorResponse = z.object({
+	Success: z.literal(false),
+	Error: z.string(),
+	error_id: z.literal('FreeGiftRateLimited'),
 })
 
 /**
@@ -609,17 +633,21 @@ export const UgcPurchasableItemList = z.array(UgcPurchasableItemDto)
 /**
  * `GET /api/ugcPurchasables/v1/items/room/{roomId}` — one line of a room's shop. The same
  * 10 keys as the bulk lookup's item, with `ItemType` naming the kind (0 room key, 1 room
- * consumable, 3 currency purchase offer) and `ImageName` nullable, as a key or consumable
+ * consumable, 2 currency purchase offer, 5 room offer) and `ImageName` nullable, as a key or consumable
  * without art is served everywhere else.
  */
 export const RoomPurchasableDto = UgcPurchasableItemDto.extend({
 	ItemType: z
 		.number()
 		.int()
-		.describe('0 RoomKey, 1 RoomConsumable, 3 RoomCurrencyItem (a currency pack for tokens)'),
+		.describe(
+			'0 RoomKey, 1 RoomConsumable, 2 RoomCurrencyPurchaseOffer (a currency pack for tokens), 5 RoomOffer'
+		),
 	ItemId: z
 		.string()
-		.describe('A bare GUID — the key’s ReplicationId, the consumable’s or offer’s id'),
+		.describe(
+			'A bare GUID — the key’s ReplicationId, the consumable’s or currency offer’s id, the room offer’s OriginId'
+		),
 	ImageName: z.string().nullable().describe('Null for a listing with no art'),
 	PurchaseCurrencyId: z
 		.string()
@@ -746,6 +774,29 @@ export const RoomCurrencyDto = z.object({
  */
 export const RoomCurrencyEnvelope = z.object({
 	Value: RoomCurrencyDto.nullable().describe('The currency, or null on a failure'),
+	Success: z.boolean(),
+	Error: z.string().nullable().describe('Null on success; the failure message otherwise'),
+	error_id: z.null().describe('Always null. Present as a key, and lowercase'),
+})
+
+/**
+ * `GET /api/roomEarningsDistributions/v1/earningsDistribution/{roomId}` — how a room splits
+ * what it earns, in the same mixed-case envelope as {@link RoomCurrencyEnvelope}. A room
+ * with nothing set answers `Success: true` with an empty mapping and method 0, not a null
+ * `Value`.
+ */
+export const RoomEarningsDistributionDto = z.object({
+	RoomId: z.int(),
+	EarningsDistributionMapping: z
+		.record(z.string(), z.number())
+		.describe('Account id → percentage share, e.g. `{ "1": 60, "205": 40 }`'),
+	EarningsDistributionMethod: z.int().describe('0 when nothing is set'),
+	ShouldDistributeToRoomBalance: z.boolean(),
+	RoomBalanceTokenLimit: z.int(),
+})
+
+export const RoomEarningsDistributionEnvelope = z.object({
+	Value: RoomEarningsDistributionDto.nullable().describe('The distribution, or null on a failure'),
 	Success: z.boolean(),
 	Error: z.string().nullable().describe('Null on success; the failure message otherwise'),
 	error_id: z.null().describe('Always null. Present as a key, and lowercase'),
@@ -938,6 +989,43 @@ export const WishlistItemDto = z.object({
 export const WishlistItemList = z.array(WishlistItemDto)
 
 /**
+ * `GET /api/purchasePromotions/v2/promotion` — the promotion the client shows against an
+ * item it is about to sell, or the literal `null` for none. `Type` picks which ONE of the
+ * four sub-objects is filled; the rest are null. The element types of the id lists and the
+ * exact nullable number types inside the sub-objects are unresolved.
+ */
+export const PurchasePromotion = z
+	.object({
+		Type: z
+			.int()
+			.describe(
+				'0 = StarterPack; 1 = FreeItemsWithRRPlus; 2 = LimitedTimeDiscount; 3 = PurchaseCampaign'
+			),
+		StarterPackPromotion: z
+			.object({ PurchaseReminderId: z.unknown(), BonusItemIds: z.array(z.unknown()) })
+			.nullable(),
+		FreeItemsWithRRPlusPromotion: z
+			.object({ RRPlusSignUpBonusId: z.unknown(), BonusItemIds: z.array(z.unknown()) })
+			.nullable(),
+		LimitedTimeDiscountPromotion: z
+			.object({
+				Type: z.int().describe('0 = PercentOff; 1 = SetPrice'),
+				PercentOff: z.number().nullable(),
+				SetPrice: z.number().nullable(),
+				DurationInMinutes: z.number().nullable(),
+				EndsAt: z.string().nullable(),
+			})
+			.nullable(),
+		PurchaseCampaignPromotion: z
+			.object({
+				PurchaseCampaignId: z.unknown(),
+				BonusSelectableGrantableIds: z.array(z.unknown()),
+			})
+			.nullable(),
+	})
+	.nullable()
+
+/**
  * The envelope `wishlist/add` and `wishlist/remove` answer in — the same `{ Value, Success,
  * Error, error_id }` the room-currency writes use. The client reads `add`’s `Value` and
  * discards `remove`’s, but parses both as this shape: a bare entry or a 204 fails the same
@@ -1024,6 +1112,243 @@ export const RoomConsumableDto = z.object({
 		.int()
 		.describe('How many may be bought at once. Stored and served; nothing buys one yet'),
 })
+
+/** A room's inventory item tag — the client's `RoomInventoryItemTagDTO`, in its key order. */
+export const RoomInventoryItemTagDto = z.object({
+	TagId: z.int().describe('Autoincrement — the client’s model has a long here'),
+	Name: z.string(),
+	Properties: z.string().nullable().describe('A JSON blob AS A STRING, served verbatim'),
+})
+
+/**
+ * A room inventory item's definition — the client's `RoomInventoryItemDTO`, its 12 keys in
+ * order. NOT a room consumable, and nothing to do with the `room_inventory` table.
+ */
+export const RoomInventoryItemDto = z.object({
+	OriginId: z.string().describe('GUID — how the client names this item afterwards'),
+	RoomId: z.int(),
+	Name: z.string(),
+	Description: z.string(),
+	ImageName: z.string().nullable(),
+	CreatedAt: z.string().describe('ISO-8601 UTC'),
+	ModifiedAt: z.string().describe('ISO-8601 UTC'),
+	Properties: z.string().nullable().describe('A JSON blob AS A STRING, served verbatim'),
+	TagIds: z.array(z.int()).describe('The room’s tags this item carries'),
+	NewTags: z
+		.array(RoomInventoryItemTagDto)
+		.describe('The tags the write created, on its own response; `[]` on a list read'),
+	IconShape: z.int().describe('A byte in the client’s model'),
+	IconColor: z.int(),
+})
+
+/**
+ * `POST /econ/roomInventory/room/{roomId}` — JSON. The body has NOT been observed: it is
+ * assumed to be the `RoomInventoryItemDTO` the response carries, minus what the server mints.
+ */
+export const CreateRoomInventoryItemRequest = z.object({
+	OriginId: z
+		.string()
+		.nullable()
+		.optional()
+		.describe(
+			'Absent, null or the all-zero GUID mints one; an existing item of this room is replaced'
+		),
+	Name: z.string(),
+	Description: z.string().optional().describe('Defaults to empty'),
+	ImageName: z.string().nullable().optional(),
+	Properties: z.string().nullable().optional().describe('A JSON blob AS A STRING'),
+	TagIds: z.array(z.int()).optional().describe('Ids that are not this room’s tags are dropped'),
+	NewTags: z
+		.array(z.object({ Name: z.string(), Properties: z.string().nullable().optional() }))
+		.optional()
+		.describe('Tags to create in the room (or resolve by name) and attach'),
+	IconShape: z.int().optional(),
+	IconColor: z.int().optional(),
+})
+
+/**
+ * `PUT /econ/roomInventory/items/{roomId}/{originId}` — JSON, "the updated fields". Not
+ * observed, so every key is optional and the body is MERGED onto the stored item.
+ */
+export const UpdateRoomInventoryItemRequest = CreateRoomInventoryItemRequest.omit({
+	OriginId: true,
+}).partial()
+
+/** The envelope the item create and update answer in — `RecNetResultObject<RoomInventoryItemDTO>`. */
+export const RoomInventoryItemEnvelope = z.object({
+	Value: RoomInventoryItemDto.nullable(),
+	Success: z.boolean(),
+	Error: z.string().nullable(),
+	error_id: z.null(),
+})
+
+/** One thing a room offer gives. */
+export const RoomOfferItemMappingDto = z.object({
+	ItemType: z.int().describe('1: `ItemOriginId` is a room inventory item. The only type accepted'),
+	ItemOriginId: z.string().describe('GUID — a `room_inventory_item` of the offer’s room'),
+	Count: z.int().describe('How many of the item the offer gives; at least 1'),
+})
+
+/** `POST /econ/roomOffer/room/{roomId}` — JSON, as the live client sends it. */
+export const CreateRoomOfferRequest = z.object({
+	Name: z.string().describe('1–40 characters'),
+	Description: z.string().optional().describe('At most 180 characters; defaults to empty'),
+	ImageName: z.string().nullable().optional(),
+	Price: z.int().describe('At least 0'),
+	HasDynamicPrice: z.boolean().optional(),
+	MinimumDynamicPrice: z.int().nullable().optional(),
+	MaximumDynamicPrice: z.int().nullable().optional(),
+	MaxNumPurchasesPerPlayer: z.int().nullable().optional().describe('Null: no limit'),
+	MaxCountPerPurchase: z.int().optional().describe('Defaults to 1'),
+	ItemMappings: z
+		.array(RoomOfferItemMappingDto)
+		.nullable()
+		.optional()
+		.describe('May be empty; absent or null is empty'),
+	PriceUnitId: z.unknown().optional().describe('Only seen null; stored and served as sent'),
+	OriginId: z
+		.string()
+		.nullable()
+		.optional()
+		.describe(
+			'Null, absent or the all-zero GUID mints one; an existing offer of this room is replaced'
+		),
+	AllowRename: z.boolean().optional(),
+	Visibility: z.int().optional(),
+	IsGiftable: z.boolean().optional(),
+})
+
+/**
+ * The client's `RoomOfferDTO`, 18 keys in its formatter's order. Not the create request's
+ * shape: no `AllowRename`, `PriceUnitOriginId` rather than `PriceUnitId`, and a `Version`.
+ */
+export const RoomOfferDto = z.object({
+	OriginId: z.string().describe('GUID'),
+	RoomId: z.int(),
+	Name: z.string(),
+	Description: z.string(),
+	ImageName: z.string().nullable(),
+	Price: z.int(),
+	IsGiftable: z.boolean(),
+	Visibility: z.int(),
+	HasDynamicPrice: z.boolean(),
+	MinimumDynamicPrice: z.int().nullable(),
+	MaximumDynamicPrice: z.int().nullable(),
+	PriceUnitOriginId: z.string().nullable().describe('A room currency id; null for tokens'),
+	Version: z
+		.int()
+		.describe('1 on create, +1 on each replace; the purchase’s `ExpectedRoomOfferVersion`'),
+	MaxNumPurchasesPerPlayer: z.int().nullable().describe('Null: no limit'),
+	MaxCountPerPurchase: z.int(),
+	ItemMappings: z.array(RoomOfferItemMappingDto),
+	CreatedAt: z.string().describe('ISO-8601 UTC'),
+	ModifiedAt: z.string().describe('ISO-8601 UTC'),
+})
+
+/** The offer create's envelope, as observed, carrying the `RoomOfferDTO`. */
+export const RoomOfferEnvelope = z.object({
+	Value: RoomOfferDto.nullable(),
+	Success: z.boolean(),
+	Error: z.string().nullable(),
+	error_id: z.null(),
+})
+
+/**
+ * `DELETE /econ/roomInventory/items/{roomId}/{originId}` — the status envelope with NO
+ * `Value` key, as observed from the live server: `{"Success":true,"Error":null,"error_id":null}`.
+ */
+export const DeleteRoomInventoryItemResponse = z.object({
+	Success: z.boolean(),
+	Error: z.string().nullable(),
+	error_id: z.null().describe('Always null. Present as a key, and lowercase'),
+})
+
+/** The room-offer delete's answer: the client's valueless `RecNetResult`, like the item delete's. */
+export const DeleteRoomOfferResponse = z.object({
+	Success: z.boolean(),
+	Error: z.string().nullable().describe('Why it was refused; null on success'),
+	error_id: z.null(),
+})
+
+/** What a player holds of one room inventory item — `PlayerRoomInventoryItemDTO`. */
+export const PlayerRoomInventoryItemDto = z.object({
+	RoomId: z.int(),
+	RoomInventoryItemOriginId: z.string().describe('The item’s `OriginId`'),
+	Count: z.int(),
+	ConcurrencyCode: z.string().describe('GUID'),
+	CreatedAt: z.string().describe('ISO-8601 UTC'),
+	ModifiedAt: z.string().describe('ISO-8601 UTC'),
+})
+
+/** `POST /econ/roomOffer/{roomId}/{originId}/purchase` — JSON, as the live client sends it. */
+export const PurchaseRoomOfferRequest = z.object({
+	NumOffersPurchased: z.int().describe('At least 1, at most the offer’s `MaxCountPerPurchase`'),
+	TransactionId: z.string().optional().describe('GUID. Accepted, not checked'),
+	ExpectedTotalPrice: z
+		.int()
+		.describe('`Price` × `NumOffersPurchased`; 0 from the room’s creator or a co-owner'),
+	ExpectedPriceUnitOriginId: z
+		.string()
+		.nullable()
+		.optional()
+		.describe('The offer’s `PriceUnitId`: null for tokens, else a room currency id'),
+	ExpectedRoomOfferVersion: z.int().optional().describe('Accepted, not checked'),
+	ConcurrencyCodeByItemOriginIdMap: z
+		.record(z.string(), z.string().nullable())
+		.optional()
+		.describe('Accepted, not checked'),
+	GiftRecipientAccountId: z
+		.int()
+		.nullable()
+		.optional()
+		.describe('Who gets the items; null is the buyer. Only an `IsGiftable` offer'),
+})
+
+/** The purchase's answer, as observed from the live client. */
+export const PurchaseRoomOfferResponse = z.object({
+	OperationResult: z.int().describe('0 on success; 1 on a refusal (assumed — not observed)'),
+	BalanceUpdateResult: z
+		.int()
+		.describe(
+			'An UpdateResponse: 0 OK, 2 NotEnoughCredit, 4 NoItemAvailable, ' +
+				'6 RequestedPriceDoesNotMatch, 7 RequestedAmountNotAllowed, 8 PlayerNotEligible'
+		),
+	TokenBalanceResponse: z
+		.object({
+			Balance: z.int().describe('The BUYER’s resulting token total'),
+			CurrencyType: z.int().describe('2: tokens'),
+			Platform: z.int().describe('-2: the one bucket this server uses'),
+		})
+		.describe('What the buyer now holds of tokens, whatever the offer was priced in'),
+	PlayerRoomInventoryItems: z
+		.array(PlayerRoomInventoryItemDto)
+		.describe('The RECIPIENT’s holdings of the offer’s items, `Count` the resulting total'),
+})
+
+/** `POST /econ/roomInventory/v2/award` — a BARE JSON ARRAY, as the live client sends it. */
+export const AwardRoomInventoryItemsRequest = z.array(
+	z.object({
+		RoomId: z.int().describe('The room that defines the item'),
+		RoomInventoryItemOriginId: z.string().describe('The item’s `OriginId`'),
+		Quantity: z.int().describe('How many to give; negative takes away, floored at zero'),
+		ConcurrencyCodes: z
+			.object({
+				CurrentConcurrencyCode: z.string().nullable().describe('Accepted, not checked'),
+				NewConcurrencyCode: z.string().describe('GUID — stored and served back'),
+			})
+			.optional(),
+	})
+)
+
+/** The award's answer — a bare array, one `{ Result, PlayerRoomInventoryItem }` per entry. */
+export const AwardRoomInventoryItemResultList = z.array(
+	z.object({
+		Result: z.int().describe('0 on success; 1 on a refusal (assumed — not observed)'),
+		PlayerRoomInventoryItem: PlayerRoomInventoryItemDto.nullable().describe(
+			'The holding as it now stands, `Count` the resulting total; null on a refusal'
+		),
+	})
+)
 
 /**
  * `PUT /api/roomconsumables/v1/roomConsumable` — JSON, creating a listing or replacing one.
@@ -1196,6 +1521,19 @@ export const ConsumeRoomConsumableResponse = z.object({
 	InventoryItem: RoomConsumableInventoryItemDto.nullable().describe(
 		'What the caller holds afterwards (`Count` the resulting total, 0 included); null on a refusal'
 	),
+})
+
+/**
+ * The delete's answer: the client's bare `RoomConsumableOperationResult`. The client reads
+ * `Status` (a `RoomConsumableResult`, 0 Success) and drops `Consumable`.
+ */
+export const DeleteRoomConsumableResponse = z.object({
+	Status: z
+		.int()
+		.describe(
+			'0 Success; 4 RoomConsumableNotFound, 7 PlayerDoesntHavePermission, 36 RoomNotFound. Always sent'
+		),
+	Consumable: RoomConsumableDto.nullable().describe('The removed listing; null on a refusal'),
 })
 
 /**
@@ -1446,6 +1784,16 @@ export const BulkPurchaseRequest = z.object({
 export const ConsumeConsumableRequest = z.object({
 	Id: z.int().describe('The consumable row id to spend from'),
 	DeltaCount: z.int().optional().describe('How many to spend; defaults to 1'),
+	IsRRO: z.boolean().optional().describe('Sent by the 2026 client; ignored'),
+	RequestId: z
+		.string()
+		.optional()
+		.describe('2026: a fresh GUID per consume. A Room Boost request is recorded once per id'),
+	RoomId: z
+		.int()
+		.nullable()
+		.optional()
+		.describe('2026: the room of the caller’s instance; where a Room Boost is spent'),
 })
 
 /**
