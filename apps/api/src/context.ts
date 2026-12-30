@@ -10,6 +10,12 @@ export type Env = SharedHonoEnv & {
 	// signed by `auth` verify here.
 	JWT_SECRET: SecretsStoreSecret
 	/**
+	 * The `econ` worker, over a service binding. `POST /api/avatar/v2/gifts/generate` (the quest
+	 * podium's box) is called on this host but granted by `econ`, which owns the inventory and
+	 * the gift boxes — so it is forwarded there. Unbound, the route answers its old token gift.
+	 */
+	ECON?: Fetcher
+	/**
 	 * Base domain the share-link URL is derived from, e.g. `rec.example.com`.
 	 * Injected at deploy time via `--var DOMAIN`; defaults in `wrangler.jsonc`
 	 * for local dev and tests.

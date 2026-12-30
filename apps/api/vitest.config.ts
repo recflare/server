@@ -68,6 +68,26 @@ export default defineConfig({
 							export default { fetch() { return new Response('ok') } }
 						`,
 					},
+					// The ECON service binding (the quest podium's gifts/generate is forwarded there).
+					// A stub that echoes what it was sent, so a test can see the forward happened.
+					{
+						name: 'econ',
+						modules: true,
+						compatibilityDate: '2026-06-16',
+						script: `
+							export default {
+								async fetch(request) {
+									return Response.json({
+										forwardedTo: 'econ',
+										method: request.method,
+										path: new URL(request.url).pathname,
+										authorization: request.headers.get('authorization'),
+										body: await request.text(),
+									})
+								},
+							}
+						`,
+					},
 				],
 			},
 		}),

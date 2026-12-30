@@ -12,6 +12,9 @@
 	// spliced out at deploy time. The `api` worker owns the `relationships` table
 	// (schema/migration here); its own migrations_table keeps history separate from
 	// the other workers' migrations on the shared database.
+	// The `econ` worker. The quest podium's gift (`POST /api/avatar/v2/gifts/generate`) is called
+	// on this host but granted by econ, which owns inventory and gift boxes; see routes/avatar.ts.
+	"services": [{ "binding": "ECON", "service": "econ" }],
 	"d1_databases": [
 		{
 			"binding": "DB",

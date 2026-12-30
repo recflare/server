@@ -51,7 +51,7 @@ missing/invalid). `~` = optional auth: served to anyone, personalised for a vali
 | GET      | `/api/storefronts/v1/adcarouselitems`                |      | Ad-carousel items (static)              |
 | GET      | `/api/challenge/v2/getCurrent`                       | ~    | Weekly rotation + the caller's progress |
 | POST     | `/api/challenge/v2/updateProgress`                   | ✓    | Report challenge progress               |
-| GET      | `/api/gamerewards/v1/pending`                        |      | Pending game rewards (stub `[]`)        |
+| GET      | `/api/gamerewards/v1/pending`                        |      | Open reward selections                  |
 | POST     | `/api/gamerewards/v1/request`                        | ✓    | Claim a game reward → 10 XP + gift box  |
 | GET      | `/api/roomkeys/v1/mine`                              | ✓    | The player's held room keys             |
 | GET      | `/api/roomkeys/v1/room`                              |      | The keys a room has listed              |
@@ -578,14 +578,17 @@ it, which is what "levelling does nothing" looks like from the game. `api`'s
 `GET /api/players/v1/progression/:id` pushes the same frame on read, as the reference does,
 so a client that just connected gets its bar right.
 
-**Not ported:** the reference's `request` doesn't grant at all — it offers **three** drops,
-pushes a `RewardSelectionReceived` frame and waits for `POST /api/gamerewards/v1/select` to
-grant the one the player picked. We grant on request instead, so there is no selection state
-and no `/select`. It also caps activity XP per day (`daily_xp_ledgers`); the hourly cooldown
-is our cap.
+**Items are a pick of three.** First Game of the Day, and an activity with items in
+`static/quest-rewards.json`, store a selection in `reward_selection`, push it as
+`RewardSelectionReceived`, and grant the option `POST /api/gamerewards/v1/select` names.
+`GET /api/gamerewards/v1/pending` lists the open ones.
 
-`GET /api/gamerewards/v1/pending` stays `[]`: with rewards claimed on request, nothing sits
-waiting to be collected.
+- **Activity selections are capped** at 5 per player per rolling 24 h, whatever the activity.
+  First Game of the Day's is on top, and is the only one with a Rec Room Plus option.
+- **An activity offers only its own items**, so it can offer fewer than three, or none.
+- **No option repeats** an item the player owns or has on offer in another open selection. One
+  they got after it was offered is swapped for a roll of the same rarity when they pick it.
+- **Quests offer no pick.** Their item comes from the podium (`gifts/generate`).
 
 ## Discord supporter gift (`src/discord-role-gift.ts`)
 

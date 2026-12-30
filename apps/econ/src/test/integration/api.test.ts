@@ -121,6 +121,7 @@ import {
 	legacyGrantStatements,
 } from '../../legacy-avatar-item-grants'
 import { REWARD_STATUS_SCHEMA_DDL } from '../../reward-db'
+import { REWARD_SELECTION_SCHEMA_DDL } from '../../reward-selection-db'
 import {
 	ROOM_CONSUMABLE_SCHEMA_DDL,
 	ROOM_INVENTORY_SCHEMA_DDL,
@@ -237,6 +238,7 @@ beforeAll(async () => {
 	for (const stmt of CHALLENGE_GIFT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of PROGRESSION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of REWARD_STATUS_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of REWARD_SELECTION_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of INVENTORY_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of CONSUMABLE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of EQUIPMENT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
@@ -8001,12 +8003,20 @@ describe('econ endpoints', () => {
 	 * test sees what was actually pushed.
 	 */
 	const drainFrames = async (): Promise<
-		Array<{ accountId: number; notificationType: number; payload: Record<string, unknown> }>
+		Array<{
+			accountId: number
+			notificationType: number | string
+			payload: Record<string, unknown>
+		}>
 	> =>
 		(
 			env.RECFLARE_NOTIFICATIONS_HUB.getByName('global') as unknown as {
 				drainFrames(): Promise<
-					Array<{ accountId: number; notificationType: number; payload: Record<string, unknown> }>
+					Array<{
+						accountId: number
+						notificationType: number | string
+						payload: Record<string, unknown>
+					}>
 				>
 			}
 		).drainFrames()
@@ -8812,6 +8822,36 @@ describe('econ endpoints', () => {
 	}
 
 	/** A player's unopened gift boxes, as the client reads them back. */
+	/** The player's open reward selections, as `GET /api/gamerewards/v1/pending` lists them. */
+	async function pendingSelections(sub: string) {
+		const res = await exports.default.fetch(`${ORIGIN}/api/gamerewards/v1/pending`, {
+			headers: await bearer(sub),
+		})
+		expect(res.status).toBe(200)
+		return (await res.json()) as Array<{
+			RewardSelectionId: number
+			RewardType: number
+			Message: string
+			GiftContext: number
+			GiftDrop1: Record<string, unknown> | null
+			GiftDrop2: Record<string, unknown> | null
+			GiftDrop3: Record<string, unknown> | null
+			Subscriber_GiftDrop3: Record<string, unknown> | null
+			CreatedAt: string
+		}>
+	}
+
+	/** Pick an option: `POST /api/gamerewards/v1/select`, as the client posts it. */
+	async function selectReward(sub: string, rewardSelectionId: unknown, giftDropId: unknown) {
+		const res = await exports.default.fetch(`${ORIGIN}/api/gamerewards/v1/select`, {
+			method: 'POST',
+			headers: { ...(await bearer(sub)), 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: `rewardSelectionId=${String(rewardSelectionId)}&giftDropId=${String(giftDropId)}`,
+		})
+		expect(res.status).toBe(200)
+		return (await res.json()) as { Success: boolean; Error: string | null; error_id: null }
+	}
+
 	async function giftBoxes(sub: string) {
 		const res = await exports.default.fetch(`${ORIGIN}/api/avatar/v2/gifts`, {
 			headers: await bearer(sub),
@@ -9146,11 +9186,12 @@ describe('econ endpoints', () => {
 				.run()
 		/** The reward's own boxes — not the token box (GiftContext 51) each claim also pays. */
 		const rewardBoxes = async () => (await giftBoxes('82')).filter((b) => b.GiftContext !== 51)
-		/** Frames bar the token payout's balance update and box. */
+		/** Frames bar the token payout's balance update and box, and the item selection. */
 		const rewardFrames = async () =>
 			(await drainFrames()).filter(
 				(f) =>
 					f.notificationType !== NotificationType.StorefrontBalanceUpdate &&
+					f.notificationType !== NotificationType.RewardSelectionReceived &&
 					(f.payload as { GiftContext?: number }).GiftContext !== 51
 			)
 
@@ -9237,7 +9278,7 @@ describe('econ endpoints', () => {
 		expect(held.map((cons) => cons.ConsumableItemDesc)).toContain(consumableBox?.ConsumableItemDesc)
 	})
 
-	test('a giftContext naming a quest-rewards.json key pays one of that activity’s rewards', async () => {
+	test('a giftContext naming a quest-rewards.json key offers a pick of three of that activity’s rewards', async () => {
 		const request = async (body: string) =>
 			exports.default.fetch(`${ORIGIN}/api/gamerewards/v1/request`, {
 				method: 'POST',
@@ -9249,37 +9290,94 @@ describe('econ endpoints', () => {
 			})
 		await drainFrames()
 
-		// Quest_Goblin_S: forty avatar-item rewards, all at the goblin quest's S-rank context.
+		// Paintball_River: nine avatar-item rewards, all at the river map's context. The claim no
+		// longer hands one over: it OFFERS three as a selection.
 		const goblin = await request(
-			'rewardType=PostGameActivity&Message=Quest%20complete&giftContext=Quest_Goblin_S'
+			'rewardType=PostGameActivity&Message=Quest%20complete&giftContext=Paintball_River'
 		)
 		expect(goblin.status).toBe(200)
 		expect(await goblin.json()).toEqual([])
-		// Three boxes: the quest reward, the PostGameActivity tokens (covered below), and — 10 XP
-		// being level 1's whole cost — the level-2 box.
+		// Three boxes: the XP (in its own GameRewards box), the PostGameActivity tokens (covered
+		// below), and — 10 XP being level 1's whole cost — the level-2 box. No item box yet.
 		const boxes = await giftBoxes('83')
 		expect(boxes).toHaveLength(3)
-		const box = boxes[0]
-		expect(box).toMatchObject({ Xp: 10, Message: 'Quest complete', GiftContext: 4003 })
+		expect(boxes[0]).toMatchObject({ Xp: 10, Message: 'Quest complete', GiftContext: 50 })
+		expect(boxes[0]?.AvatarItemDesc).toBe('')
 		expect(boxes[1]).toMatchObject({ GiftContext: 51, Currency: 250 })
 		expect(boxes[2]?.Message).toBe('Level 2!')
-		expect(box?.AvatarItemDesc).not.toBe('')
-		const row = questRewards.Quest_Goblin_S.find((r) => r.AvatarItemDesc === box?.AvatarItemDesc)
-		expect(row).toBeDefined()
-		expect(box?.GiftRarity).toBe(row?.GiftRarity)
-		// …and the item is in the inventory, not just on the box.
-		const items = await exports.default.fetch(`${ORIGIN}/api/avatar/v4/items`, {
-			headers: await bearer('83'),
-		})
-		const owned = (await items.json()) as Array<{ avatarItemDesc: string }>
-		expect(owned.map((i) => i.avatarItemDesc)).toContain(box?.AvatarItemDesc)
-		// The box announces the activity's context, not the generic GameRewards one.
+
+		// The selection: announced on RewardSelectionReceived, and listed by `pending`.
 		const frames = await drainFrames()
-		expect(frames[0]?.notificationType).toBe(NotificationType.GiftPackageReceivedImmediate)
-		expect(frames[0]?.payload).toMatchObject({
-			GiftContext: 4003,
-			AvatarItemDesc: box?.AvatarItemDesc,
+		const offered = frames.find(
+			(f) => f.notificationType === NotificationType.RewardSelectionReceived
+		)
+		expect(offered?.accountId).toBe(83)
+		const [selection] = await pendingSelections('83')
+		expect(offered?.payload).toEqual(selection)
+		expect(selection).toMatchObject({
+			RewardType: 2,
+			Message: 'Quest complete',
+			GiftContext: 2003,
+			Subscriber_GiftDrop3: null,
 		})
+		const options = [selection?.GiftDrop1, selection?.GiftDrop2, selection?.GiftDrop3]
+		const descs = options.map((o) => o?.AvatarItemDesc as string)
+		// Three DIFFERENT items of the activity's own table, each with its own GiftDropId.
+		expect(new Set(descs).size).toBe(3)
+		for (const option of options) {
+			const row = questRewards.Paintball_River.find(
+				(r) => r.AvatarItemDesc === option?.AvatarItemDesc
+			)
+			expect(row).toBeDefined()
+			expect(option).toMatchObject({ GiftDropId: row?.Id, Rarity: row?.GiftRarity, Context: 2003 })
+			expect(option).not.toHaveProperty('Xp')
+		}
+		const owned = async () => {
+			const items = await exports.default.fetch(`${ORIGIN}/api/avatar/v4/items`, {
+				headers: await bearer('83'),
+			})
+			return ((await items.json()) as Array<{ avatarItemDesc: string }>).map(
+				(i) => i.avatarItemDesc
+			)
+		}
+		for (const desc of descs) expect(await owned()).not.toContain(desc)
+
+		// An id that isn't one of the options is refused, and the selection stays open.
+		expect(await selectReward('83', selection?.RewardSelectionId, 12345)).toMatchObject({
+			Success: false,
+		})
+		// So is somebody else's selection.
+		expect(
+			await selectReward('84', selection?.RewardSelectionId, selection?.GiftDrop2?.GiftDropId)
+		).toMatchObject({ Success: false })
+		expect(await pendingSelections('83')).toHaveLength(1)
+
+		// Picking option 2 grants THAT item, in a box carrying the quest's context, announced on
+		// GiftPackageRewardSelectionReceived — and closes the selection.
+		expect(
+			await selectReward('83', selection?.RewardSelectionId, selection?.GiftDrop2?.GiftDropId)
+		).toEqual({ Success: true, Error: null, error_id: null })
+		expect(await owned()).toContain(descs[1])
+		expect(await owned()).not.toContain(descs[0])
+		const picked = (await giftBoxes('83')).at(-1)
+		expect(picked).toMatchObject({
+			AvatarItemDesc: descs[1],
+			GiftContext: 2003,
+			Message: 'Quest complete',
+		})
+		const pickFrames = await drainFrames()
+		expect(pickFrames.map((f) => f.notificationType)).toEqual([
+			NotificationType.GiftPackageRewardSelectionReceived,
+		])
+		expect(pickFrames[0]?.payload).toMatchObject({ AvatarItemDesc: descs[1], GiftContext: 2003 })
+		expect(await pendingSelections('83')).toEqual([])
+		// A second pick of the same selection pays nothing.
+		const boxCount = (await giftBoxes('83')).length
+		expect(
+			await selectReward('83', selection?.RewardSelectionId, selection?.GiftDrop1?.GiftDropId)
+		).toMatchObject({ Success: false })
+		expect(await giftBoxes('83')).toHaveLength(boxCount)
+		expect(await owned()).not.toContain(descs[0])
 
 		// Lasertag's single reward is 50 Laser Tag tickets: credited to the balance, no item.
 		const before = await getBalance(
@@ -9305,6 +9403,10 @@ describe('econ endpoints', () => {
 		expect(ticketFrames.map((f) => f.notificationType)).toContain(
 			NotificationType.StorefrontBalanceUpdate
 		)
+		// A currency-only table offers no selection: its payout stays direct.
+		expect(ticketFrames.map((f) => f.notificationType)).not.toContain(
+			NotificationType.RewardSelectionReceived
+		)
 
 		// An activity the table doesn't know pays the plain XP box, as before — the last
 		// GameRewards box, behind Bowling's own tokens.
@@ -9312,23 +9414,355 @@ describe('econ endpoints', () => {
 		const plain = (await giftBoxes('83')).findLast((b) => b.GiftContext === 50)
 		expect(plain).toMatchObject({ Xp: 10, AvatarItemDesc: '', Currency: 0, GiftContext: 50 })
 
-		// A reward the player already owns is never drawn again: Dodgeball has three rows, so
-		// three claims hand over all three, and a fourth — nothing left to give — pays the
-		// plain XP box rather than a duplicate.
+		// A reward the player already owns is never offered again: Dodgeball has three rows, so the
+		// first selection offers all three. Once one is picked, the next offers the other two and
+		// leaves the third slot empty — never a duplicate, and nothing from outside the table.
 		const dodgeball = questRewards.Dodgeball.map((r) => r.AvatarItemDesc)
-		const handed: string[] = []
-		for (let i = 0; i < 4; i++) {
+		const claimDodgeball = async () => {
 			await env.DB.prepare(
 				"DELETE FROM reward_status WHERE account_id = 83 AND gift_context = 'Dodgeball'"
 			).run()
 			expect((await request('rewardType=PostGameActivity&giftContext=Dodgeball')).status).toBe(200)
-			const latest = (await giftBoxes('83')).findLast(
-				(b) => b.GiftContext === 8000 || b.GiftContext === 50
-			)
-			if (i < 3) handed.push(latest?.AvatarItemDesc as string)
-			else expect(latest).toMatchObject({ AvatarItemDesc: '', GiftContext: 50 })
+			const offer = (await pendingSelections('83')).at(-1)
+			const opts = [offer?.GiftDrop1, offer?.GiftDrop2, offer?.GiftDrop3]
+			return { offer, opts, descs: opts.map((o) => o?.AvatarItemDesc) }
 		}
-		expect(handed.toSorted()).toEqual(dodgeball.toSorted())
+		const first = await claimDodgeball()
+		expect(first.descs.toSorted()).toEqual(dodgeball.toSorted())
+		expect(first.offer?.GiftContext).toBe(8000)
+		// While that one is open all three are spoken for, so another claim offers nothing new —
+		// and doesn't hand an item over directly instead.
+		const itemBoxes = async () =>
+			(await giftBoxes('83')).filter((b) => dodgeball.includes(b.AvatarItemDesc))
+		expect((await claimDodgeball()).offer?.RewardSelectionId).toBe(first.offer?.RewardSelectionId)
+		expect(await pendingSelections('83')).toHaveLength(1)
+		expect(await itemBoxes()).toEqual([])
+		expect(
+			await selectReward('83', first.offer?.RewardSelectionId, first.opts[0]?.GiftDropId)
+		).toMatchObject({ Success: true })
+		const second = await claimDodgeball()
+		expect(second.opts[2]).toBeNull()
+		expect(second.descs.slice(0, 2).toSorted()).toEqual(first.descs.slice(1).toSorted())
+		// Every option of one selection has its own GiftDropId.
+		expect(new Set(second.opts.slice(0, 2).map((o) => o?.GiftDropId)).size).toBe(2)
+	})
+
+	/** `POST /api/gamerewards/v1/request` with a form body, as the client posts it. */
+	async function requestReward(auth: Record<string, string>, body: string) {
+		const res = await exports.default.fetch(`${ORIGIN}/api/gamerewards/v1/request`, {
+			method: 'POST',
+			headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
+			body,
+		})
+		expect(res.status).toBe(200)
+	}
+
+	test('activity selections stop at five a day, and only known reward types pay', async () => {
+		const auth = await bearer('192')
+		// A type the client's enum doesn't have: no claim is recorded and nothing is paid.
+		for (const type of ['Made_Up', '$podium', 'toString', 'postgameactivity']) {
+			await requestReward(auth, `rewardType=${encodeURIComponent(type)}&giftContext=Soccer`)
+		}
+		expect(await giftBoxes('192')).toEqual([])
+		expect(
+			await env.DB.prepare('SELECT COUNT(*) AS n FROM reward_status WHERE account_id = 192').first()
+		).toEqual({ n: 0 })
+		// A real type that doesn't follow an activity offers none of the activity's items.
+		await requestReward(auth, 'rewardType=Levelup&giftContext=Soccer')
+		expect(await pendingSelections('192')).toEqual([])
+
+		const activities = [
+			'Dodgeball',
+			'Discgolf_Lake',
+			'Charades',
+			'Paintball_Dam',
+			'Paintball_River',
+		]
+		for (const activity of activities) {
+			await requestReward(auth, `rewardType=PostGameActivity&giftContext=${activity}`)
+		}
+		expect(await pendingSelections('192')).toHaveLength(5)
+		// The sixth, under either type, offers nothing and hands no item over directly.
+		for (const type of ['PostGameActivity', 'PostQuestActivity']) {
+			await requestReward(auth, `rewardType=${type}&giftContext=Soccer`)
+		}
+		expect(await pendingSelections('192')).toHaveLength(5)
+		const soccer = questRewards.Soccer.map((r) => r.AvatarItemDesc)
+		for (const box of await giftBoxes('192')) expect(soccer).not.toContain(box.AvatarItemDesc)
+		// First Game of the Day is on top of the cap, and nothing is on offer twice.
+		await requestReward(auth, 'rewardType=FirstActivityOfDay')
+		const open = await pendingSelections('192')
+		expect(open).toHaveLength(6)
+		const offered = open
+			.flatMap((s) => [s.GiftDrop1, s.GiftDrop2, s.GiftDrop3])
+			.flatMap((o) => (o === null ? [] : [o.AvatarItemDesc || o.EquipmentModificationGuid]))
+		expect(new Set(offered).size).toBe(offered.length)
+
+		// A day later the allowance is back.
+		await env.DB.prepare(
+			"UPDATE reward_status SET granted_at = ?1 WHERE account_id = 192 AND reward_type = '$selections'"
+		)
+			.bind(new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString())
+			.run()
+		await requestReward(auth, 'rewardType=PostGameActivity&giftContext=Paintball_Quarry')
+		expect(await pendingSelections('192')).toHaveLength(7)
+	})
+
+	test('an activity short of items leaves slots empty, with no Plus option in them', async () => {
+		// Paddleball has two items. The 5-star Plus option is First Game of the Day's only.
+		await requestReward(
+			await plusBearer('193'),
+			'rewardType=PostGameActivity&giftContext=Paddleball'
+		)
+		const [offer] = await pendingSelections('193')
+		expect([offer?.GiftDrop1?.AvatarItemDesc, offer?.GiftDrop2?.AvatarItemDesc].toSorted()).toEqual(
+			questRewards.Paddleball.map((r) => r.AvatarItemDesc).toSorted()
+		)
+		expect(offer).toMatchObject({ GiftDrop3: null, Subscriber_GiftDrop3: null })
+	})
+
+	test('picking an item got elsewhere since it was offered gives another of its rarity', async () => {
+		await requestReward(await bearer('194'), 'rewardType=PostGameActivity&giftContext=Soccer')
+		const [offer] = await pendingSelections('194')
+		const desc = offer?.GiftDrop1?.AvatarItemDesc as string
+		await env.DB.prepare(
+			'INSERT INTO inventory (account_id, avatar_item_desc, data) VALUES (194, ?1, ?2)'
+		)
+			.bind(desc, JSON.stringify({ AvatarItemDesc: desc, FriendlyName: 'already mine' }))
+			.run()
+		expect(
+			await selectReward('194', offer?.RewardSelectionId, offer?.GiftDrop1?.GiftDropId)
+		).toMatchObject({ Success: true })
+		const box = (await giftBoxes('194')).at(-1)
+		expect(box?.AvatarItemDesc).not.toBe('')
+		expect(box?.AvatarItemDesc).not.toBe(desc)
+		expect(box?.GiftRarity).toBe(offer?.GiftDrop1?.Rarity)
+		// The one they had is untouched, and the new one is theirs.
+		const { results } = await env.DB.prepare(
+			'SELECT avatar_item_desc AS d, data FROM inventory WHERE account_id = 194'
+		).all<{ d: string; data: string }>()
+		expect(results.find((r) => r.d === desc)?.data).toContain('already mine')
+		expect(results.map((r) => r.d)).toContain(box?.AvatarItemDesc)
+	})
+
+	test('a podium grant that fails gives the hour back; one that landed does not', async () => {
+		const generate = async () =>
+			exports.default.fetch(`${ORIGIN}/api/avatar/v3/gifts/generate`, {
+				method: 'POST',
+				headers: {
+					...(await bearer('195')),
+					'Content-Type': 'application/x-www-form-urlencoded',
+				},
+				body: 'GiftContext=4003&Message=S',
+			})
+		const items = async () =>
+			(
+				await env.DB.prepare('SELECT COUNT(*) AS n FROM inventory WHERE account_id = 195').first<{
+					n: number
+				}>()
+			)?.n
+		const failInserts = (table: string) =>
+			env.DB.prepare(
+				`CREATE TRIGGER fail_195 BEFORE INSERT ON ${table} WHEN NEW.account_id = 195
+				 BEGIN SELECT RAISE(ABORT, 'test failure'); END`
+			).run()
+		const heal = () => env.DB.prepare('DROP TRIGGER IF EXISTS fail_195').run()
+		try {
+			await failInserts('inventory')
+			expect((await generate()).status).toBe(500)
+			expect(await items()).toBe(0)
+			await heal()
+			// The retry is paid at once, as a stored box.
+			const retry = (await (await generate()).json()) as { Id: number; AvatarItemDesc: string }
+			expect(retry.Id).toBeGreaterThan(0)
+			expect(retry.AvatarItemDesc).not.toBe('')
+			expect(await items()).toBe(1)
+
+			// The item lands but its box fails: the claim stands, so a retry gives no second item.
+			await env.DB.prepare(
+				"DELETE FROM reward_status WHERE account_id = 195 AND reward_type = '$podium'"
+			).run()
+			await failInserts('received_gift')
+			expect((await generate()).status).toBe(500)
+			await heal()
+			expect(await items()).toBe(2)
+			expect(await (await generate()).json()).toMatchObject({ Id: 0, AvatarItemDesc: '' })
+			expect(await items()).toBe(2)
+		} finally {
+			await heal()
+		}
+	})
+
+	test('First Game of the Day offers three rolled items; Rec Room Plus gets a 5-star extra option', async () => {
+		const claimDaily = async (auth: Record<string, string>) =>
+			exports.default.fetch(`${ORIGIN}/api/gamerewards/v1/request`, {
+				method: 'POST',
+				headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
+				body: 'rewardType=FirstActivityOfDay&Message=First%20Game%20of%20the%20Day&giftContext=Soccer',
+			})
+		await drainFrames()
+
+		// Not a subscriber: three different avatar items rolled from the catalog at 1-3 stars,
+		// none of them owned, under the generic GameRewards context — and no Plus option.
+		expect((await claimDaily(await bearer('87'))).status).toBe(200)
+		const [daily] = await pendingSelections('87')
+		expect(daily).toMatchObject({
+			RewardType: 0,
+			Message: 'First Game of the Day',
+			GiftContext: 50,
+			Subscriber_GiftDrop3: null,
+		})
+		const options = [daily?.GiftDrop1, daily?.GiftDrop2, daily?.GiftDrop3]
+		expect(new Set(options.map((o) => o?.AvatarItemDesc)).size).toBe(3)
+		expect(new Set(options.map((o) => o?.GiftDropId)).size).toBe(3)
+		for (const option of options) {
+			expect(option?.AvatarItemDesc).not.toBe('')
+			expect(option?.EquipmentModificationGuid).toBe('')
+			expect([10, 20, 30]).toContain(option?.Rarity)
+		}
+		expect((await drainFrames()).map((f) => f.notificationType)).toContain(
+			NotificationType.RewardSelectionReceived
+		)
+
+		// A subscriber gets a fourth, 5-star option, and may pick it.
+		expect((await claimDaily(await plusBearer('88'))).status).toBe(200)
+		const [plus] = await pendingSelections('88')
+		const extra = plus?.Subscriber_GiftDrop3
+		expect(extra).toMatchObject({ Rarity: 50 })
+		expect(
+			[plus?.GiftDrop1, plus?.GiftDrop2, plus?.GiftDrop3].map((o) => o?.AvatarItemDesc)
+		).not.toContain(extra?.AvatarItemDesc)
+		expect(await selectReward('88', plus?.RewardSelectionId, extra?.GiftDropId)).toMatchObject({
+			Success: true,
+		})
+		const items = await exports.default.fetch(`${ORIGIN}/api/avatar/v4/items`, {
+			headers: await bearer('88'),
+		})
+		expect(
+			((await items.json()) as Array<{ avatarItemDesc: string }>).map((i) => i.avatarItemDesc)
+		).toContain(extra?.AvatarItemDesc)
+		expect(await pendingSelections('88')).toEqual([])
+	})
+
+	test('a quest pays its item on the podium only: the reward asked for after it offers none', async () => {
+		await drainFrames()
+		const res = await exports.default.fetch(`${ORIGIN}/api/gamerewards/v1/request`, {
+			method: 'POST',
+			headers: { ...(await bearer('89')), 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: 'rewardType=PostQuestActivity&Message=Quest%20complete&giftContext=Quest_Goblin_S',
+		})
+		expect(res.status).toBe(200)
+		expect(await pendingSelections('89')).toEqual([])
+		// XP and tokens only: no box carries an item.
+		for (const box of await giftBoxes('89')) {
+			if (box.Message?.startsWith('Level')) continue
+			expect(box.AvatarItemDesc).toBe('')
+		}
+		expect((await drainFrames()).map((f) => f.notificationType)).not.toContain(
+			NotificationType.RewardSelectionReceived
+		)
+		// Stunt Runner's manager is a quest manager: its run ends on the podium too, so no pick.
+		const stunt = await exports.default.fetch(`${ORIGIN}/api/gamerewards/v1/request`, {
+			method: 'POST',
+			headers: { ...(await bearer('89')), 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: 'rewardType=PostQuestActivity&giftContext=StuntRunner_TheMainEvent_S',
+		})
+		expect(stunt.status).toBe(200)
+		expect(await pendingSelections('89')).toEqual([])
+	})
+
+	test('the quest podium (gifts/generate) pays the rank’s own cosmetic, once per rank per hour', async () => {
+		const generate = async (sub: string, giftContext: string, message = 'S Rank!') => {
+			const res = await exports.default.fetch(`${ORIGIN}/api/avatar/v2/gifts/generate`, {
+				method: 'POST',
+				headers: { ...(await bearer(sub)), 'Content-Type': 'application/x-www-form-urlencoded' },
+				body: `GiftContext=${giftContext}&Message=${encodeURIComponent(message)}`,
+			})
+			expect(res.status).toBe(200)
+			return (await res.json()) as {
+				Id: number
+				AvatarItemDesc: string
+				GiftContext: number
+				Currency: number
+				Message: string
+			}
+		}
+		const owned = async (sub: string) => {
+			const items = await exports.default.fetch(`${ORIGIN}/api/avatar/v4/items`, {
+				headers: await bearer(sub),
+			})
+			return ((await items.json()) as Array<{ avatarItemDesc: string }>).map(
+				(i) => i.avatarItemDesc
+			)
+		}
+		const descs = (key: keyof typeof questRewards) =>
+			new Set(questRewards[key].map((r) => r.AvatarItemDesc))
+		const sOnly = [...descs('Quest_Goblin_S')].filter((d) => !descs('Quest_Goblin_A').has(d))
+		expect(sOnly).toHaveLength(8)
+
+		// An S-rank Golden Trophy: one of the eight S-only cosmetics, in a STORED box (a real id,
+		// so the client can consume it) under the rank's context, and owned.
+		const podium = await generate('91', '4003')
+		expect(sOnly).toContain(podium.AvatarItemDesc)
+		expect(podium).toMatchObject({ GiftContext: 4003, Message: 'S Rank!', Currency: 0 })
+		expect(podium.Id).toBeGreaterThan(0)
+		expect((await giftBoxes('91')).map((b) => b.Id)).toContain(podium.Id)
+		expect(await owned('91')).toContain(podium.AvatarItemDesc)
+
+		// Asking again inside the hour pays the old token gift — unstored, no item.
+		const again = await generate('91', '4003')
+		expect(again).toMatchObject({ Id: 0, AvatarItemDesc: '', GiftContext: 4003 })
+		expect(again.Currency).toBeGreaterThan(0)
+
+		// Isle of Lost Skulls fully completed (rank X, posted by NAME): its single X item.
+		const xOnly = [...descs('Quest_Pirate1_X')].filter((d) => !descs('Quest_Pirate1_S').has(d))
+		expect(xOnly).toHaveLength(1)
+		const skulls = await generate('91', 'Quest_Pirate1_X', 'Full clear!')
+		expect(skulls).toMatchObject({ AvatarItemDesc: xOnly[0], GiftContext: 4104 })
+
+		// With the X item owned, the next X run pays one of the lower ranks' items instead.
+		await env.DB.prepare(
+			"DELETE FROM reward_status WHERE account_id = 91 AND reward_type = '$podium'"
+		).run()
+		const next = await generate('91', '4104')
+		expect(next.AvatarItemDesc).not.toBe(xOnly[0])
+		expect(descs('Quest_Pirate1_S')).toContain(next.AvatarItemDesc)
+
+		// Crescendo of the Blood Moon (reconstructed tables): S pays a Midnight/Amber piece, SS
+		// (posted by name) a piece of the Dracula set.
+		const sCrescendo = [...descs('Quest_Dracula1_S')].filter(
+			(d) => !descs('Quest_Dracula1_A').has(d)
+		)
+		expect(sCrescendo).toHaveLength(3)
+		const crescendoS = await generate('93', '4203')
+		expect(crescendoS).toMatchObject({ GiftContext: 4203 })
+		expect(sCrescendo).toContain(crescendoS.AvatarItemDesc)
+		const dracula = [...descs('Quest_Dracula1_SS')].filter((d) => !descs('Quest_Dracula1_S').has(d))
+		expect(dracula).toHaveLength(3)
+		const crescendoSS = await generate('93', 'Quest_Dracula1_SS', 'SS Rank!')
+		expect(crescendoSS).toMatchObject({ GiftContext: 4206 })
+		expect(dracula).toContain(crescendoSS.AvatarItemDesc)
+
+		// Stunt Runner ends on the same podium: S pays a Stunt Green/Red piece, SS (by name) the
+		// Feathered Hair.
+		const sStunt = [...descs('StuntRunner_TheMainEvent_S')].filter(
+			(d) => !descs('StuntRunner_TheMainEvent_A').has(d)
+		)
+		expect(sStunt).toHaveLength(4)
+		const stuntS = await generate('191', '11004')
+		expect(stuntS).toMatchObject({ GiftContext: 11004 })
+		expect(sStunt).toContain(stuntS.AvatarItemDesc)
+		const feathered = [...descs('StuntRunner_TheMainEvent_SS')].filter(
+			(d) => !descs('StuntRunner_TheMainEvent_S').has(d)
+		)
+		expect(feathered).toHaveLength(1)
+		expect(await generate('191', 'StuntRunner_TheMainEvent_SS', 'SS Rank!')).toMatchObject({
+			AvatarItemDesc: feathered[0],
+			GiftContext: 11007,
+		})
+
+		// A context that isn't a quest rank keeps the token gift.
+		expect(await generate('91', '50', 'Level up')).toMatchObject({ Id: 0, AvatarItemDesc: '' })
 	})
 
 	test('PostGameActivity/PostQuestActivity pay 250 tokens, up to 1250 per player per 24h', async () => {
@@ -9514,13 +9948,15 @@ describe('econ endpoints', () => {
 			NotificationType.PlayerProgressionLevelUpdate
 		)
 
-		// An activity with a prize still hands it over, in a box carrying no XP.
-		expect((await request('rewardType=PostQuestActivity&giftContext=Quest_Goblin_S')).status).toBe(
+		// An activity with a prize still offers it — as a selection, with no XP box beside it.
+		expect((await request('rewardType=PostQuestActivity&giftContext=Discgolf_Lake')).status).toBe(
 			200
 		)
-		const quest = (await rewardBoxes()).at(-1)
-		expect(quest).toMatchObject({ GiftContext: 4003, Xp: 0 })
-		expect(quest?.AvatarItemDesc).not.toBe('')
+		expect(await rewardBoxes()).toHaveLength(boxesAtCap)
+		expect((await pendingSelections('85')).at(-1)).toMatchObject({
+			GiftContext: 3001,
+			RewardType: 3,
+		})
 		expect(await xp()).toEqual({ Level: 3, XP: 0 })
 
 		// FirstActivityOfDay's XP is a bonus on top of the cap.
@@ -10128,7 +10564,9 @@ describe('econ endpoints', () => {
 			'POST /api/CampusCard/v1/UpdateAndGetSubscription',
 			'POST /api/avatar/v1/lockeditems/bulk',
 			'POST /api/avatar/v2/gifts/consume',
+			'POST /api/avatar/v2/gifts/generate',
 			'POST /api/avatar/v2/set',
+			'POST /api/avatar/v3/gifts/generate',
 			'POST /api/avatar/v3/saved/set',
 			'POST /api/avatar/v4/saved/set',
 			'POST /api/challenge/v2/updateProgress',
@@ -10141,6 +10579,7 @@ describe('econ endpoints', () => {
 			'POST /api/equipment/v1/update',
 			'POST /api/freegifts/v1/sendmultiple',
 			'POST /api/gamerewards/v1/request',
+			'POST /api/gamerewards/v1/select',
 			'POST /api/influencerpartnerprogram/remove',
 			'POST /api/influencerpartnerprogram/support',
 			'POST /api/itemWishlists/v1/isonwishlist/bulk',
