@@ -100,9 +100,18 @@ const UPLOAD_SUBFOLDER: Record<number, string> = {
 	14: 'avatarunityasset',
 }
 
+/** Parse a posted FileType only when the complete value is a decimal integer. */
+function parseFileType(fileType: string): number | undefined {
+	const value = fileType.trim()
+	if (!/^\d+$/.test(value)) return undefined
+	const parsed = Number(value)
+	return Number.isSafeInteger(parsed) ? parsed : undefined
+}
+
 /** Resolve the storage subfolder for a posted FileType, or `undefined` when unknown. */
 function subfolderForFileType(fileType: string): string | undefined {
-	return UPLOAD_SUBFOLDER[Number.parseInt(fileType, 10)]
+	const parsed = parseFileType(fileType)
+	return parsed === undefined ? undefined : UPLOAD_SUBFOLDER[parsed]
 }
 
 /**
@@ -148,7 +157,8 @@ function maxImageUploadBytes(value: unknown, limit: number): number {
 }
 
 function extensionForFileType(fileType: string): string {
-	return UPLOAD_EXTENSION[Number.parseInt(fileType, 10)] ?? ''
+	const parsed = parseFileType(fileType)
+	return parsed === undefined ? '' : (UPLOAD_EXTENSION[parsed] ?? '')
 }
 
 /**
